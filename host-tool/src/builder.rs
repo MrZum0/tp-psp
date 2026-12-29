@@ -101,13 +101,58 @@ pub fn find_bundled_eboot() -> Option<PathBuf> {
     None
 }
 
-fn extended_path(psp_bin: &Path) -> String {
-    let cur = env::var("PATH").unwrap_or_default();
-    if cfg!(target_os = "macos") {
-        format!("{}{PATH_SEP}/opt/homebrew/bin{PATH_SEP}{cur}", psp_bin.display())
-    } else {
-        format!("{}{PATH_SEP}{cur}", psp_bin.display())
+fn extra_search_dirs(psp_bin: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![psp_bin.to_path_buf()];
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = env::var(home_var) {
+            let cargo_bin = PathBuf::from(&home).join(".cargo").join("bin");
+            if cargo_bin.is_dir() {
+                dirs.push(cargo_bin);
+            }
+        }
     }
+    if cfg!(target_os = "macos") {
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            dirs.push(PathBuf::from(d));
+        }
+    } else if !cfg!(windows) {
+        for d in ["/usr/local/bin", "/usr/bin", "/bin"] {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    dirs
+}
+
+fn extended_path(psp_bin: &Path) -> String {
+    let mut parts: Vec<String> = extra_search_dirs(psp_bin)
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if let Ok(cur) = env::var("PATH") {
+        if !cur.is_empty() {
+            parts.push(cur);
+        }
+    }
+    parts.join(PATH_SEP)
+}
+
+fn resolve_tool(name: &str, psp_bin: &Path) -> PathBuf {
+    let bin_name = format!("{name}{EXE_EXT}");
+    for dir in extra_search_dirs(psp_bin) {
+        let cand = dir.join(&bin_name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    if let Ok(cur) = env::var("PATH") {
+        for dir in env::split_paths(&cur) {
+            let cand = dir.join(&bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
 }
 
 fn python_command() -> &'static str {
@@ -122,10 +167,17 @@ pub fn locate_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
         }
         bail!("--repo-root '{}' does not contain psp-runtime/CMakeLists.txt", p.display());
     }
-    let cwd = env::current_dir()?;
-    for ancestor in cwd.ancestors() {
-        if ancestor.join("psp-runtime/CMakeLists.txt").is_file() {
-            return Ok(ancestor.to_path_buf());
+    if let Ok(env_root) = env::var("TP_PSP_REPO_ROOT") {
+        let p = PathBuf::from(env_root);
+        if p.join("psp-runtime/CMakeLists.txt").is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("psp-runtime/CMakeLists.txt").is_file() {
+                return Ok(ancestor.to_path_buf());
+            }
         }
     }
     if let Ok(exe) = env::current_exe() {
@@ -135,7 +187,11 @@ pub fn locate_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
             }
         }
     }
-    bail!("Could not locate tp-psp repo root (pass --repo-root <path>)")
+    bail!(
+        "Could not locate tp-psp source checkout (psp-runtime/CMakeLists.txt). \
+         Leave 'Rebuild EBOOT.PBP from source' unchecked to use the bundled EBOOT.PBP, \
+         or pass --repo-root <path> / set TP_PSP_REPO_ROOT."
+    )
 }
 
 /// Build `libtp_psp_accel.a`, cross-compile `psp-runtime`, and pack `EBOOT.PBP` with `MEMSIZE=1`.
@@ -154,10 +210,12 @@ pub fn build_psp_runtime(
 
     // 1. Build Rust mipsel-sony-psp VFPU/DSP staticlib via build_psp_lib.py
     println!("[1/3] Building Rust PSP VFPU acceleration library (AndrewAltimit/rust-psp vfpu_asm!)...");
-    let status = Command::new(python_command())
+    let python_exe = resolve_tool(python_command(), &psp_bin);
+    let status = Command::new(&python_exe)
         .arg(rust_accel_dir.join("build_psp_lib.py"))
         .arg(&rust_accel_lib)
         .env("PATH", &path_env)
+        .env("PSPDEV", psp_bin.parent().unwrap())
         .status()
         .context("failed to run rust-accel/build_psp_lib.py")?;
     if !status.success() {
@@ -191,7 +249,8 @@ pub fn build_psp_runtime(
         }
     }
 
-    let bld = Command::new(format!("cmake{EXE_EXT}"))
+    let cmake_exe = resolve_tool("cmake", &psp_bin);
+    let bld = Command::new(&cmake_exe)
         .args([
             "--build",
             build_dir.to_str().unwrap(),

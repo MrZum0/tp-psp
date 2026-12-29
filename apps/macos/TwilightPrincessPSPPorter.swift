@@ -365,12 +365,40 @@ final class PorterViewModel: ObservableObject {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 
+    private func enrichedEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        let extraPaths = [
+            "\(home)/.cargo/bin",
+            "\(home)/pspdev/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin"
+        ]
+        let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        var merged: [String] = []
+        for p in extraPaths + existing where !p.isEmpty && !merged.contains(p) {
+            merged.append(p)
+        }
+        env["PATH"] = merged.joined(separator: ":")
+        if env["PSPDEV"] == nil {
+            let candidate = "\(home)/pspdev"
+            if FileManager.default.fileExists(atPath: candidate) {
+                env["PSPDEV"] = candidate
+            }
+        }
+        return env
+    }
+
     private func runProcessCapture(executable: String, args: [String]) async -> (exitCode: Int32, stdout: String, stderr: String) {
-        await withCheckedContinuation { cont in
+        let env = enrichedEnvironment()
+        return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: executable)
                 proc.arguments = args
+                proc.environment = env
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 proc.standardOutput = outPipe
@@ -389,11 +417,13 @@ final class PorterViewModel: ObservableObject {
     }
 
     private func runProcessStreaming(executable: String, args: [String], onLine: @escaping @Sendable (String) -> Void) async -> Int32 {
-        await withCheckedContinuation { cont in
+        let env = enrichedEnvironment()
+        return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: executable)
                 proc.arguments = args
+                proc.environment = env
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 proc.standardError = pipe
@@ -408,6 +438,12 @@ final class PorterViewModel: ObservableObject {
                     try proc.run()
                     proc.waitUntilExit()
                     pipe.fileHandleForReading.readabilityHandler = nil
+                    let tail = pipe.fileHandleForReading.readDataToEndOfFile()
+                    if !tail.isEmpty, let str = String(data: tail, encoding: .utf8) {
+                        for line in str.components(separatedBy: .newlines) where !line.isEmpty {
+                            onLine(line)
+                        }
+                    }
                     cont.resume(returning: proc.terminationStatus)
                 } catch {
                     onLine("Error launching engine: \(error.localizedDescription)")
@@ -734,8 +770,13 @@ struct InstallerConverterView: View {
 
                         Toggle("Pre-decompress Yaz0 archives (faster PSP loading)", isOn: $vm.decompressYaz0)
                         Toggle("Also create installable .zip archive", isOn: $vm.createZip)
-                        Toggle("Rebuild EBOOT.PBP from source (requires PSPDEV)", isOn: $vm.rebuildRuntimeFromSource)
-                            .disabled(vm.bundledEbootPath == nil)
+                        Toggle(
+                            vm.bundledEbootPath != nil
+                                ? "Rebuild EBOOT.PBP from source (optional — bundled runtime ready)"
+                                : "Rebuild EBOOT.PBP from source (requires PSPDEV)",
+                            isOn: $vm.rebuildRuntimeFromSource
+                        )
+                        .disabled(vm.bundledEbootPath == nil)
                         Toggle("Allow non-TP GameCube disc IDs", isOn: $vm.allowAnyDisc)
                             .font(.caption)
                     }

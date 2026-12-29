@@ -13,11 +13,33 @@ from pathlib import Path
 CRATE_DIR = Path(__file__).resolve().parent
 
 
+def ensure_tool_paths() -> None:
+    """Ensure ~/.cargo/bin, ~/pspdev/bin, and Homebrew/local bins are on PATH (e.g. macOS Finder .app launches)."""
+    home = Path.home()
+    extra = [
+        home / ".cargo" / "bin",
+        Path(os.environ.get("PSPDEV", str(home / "pspdev"))) / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    cur_parts = os.environ.get("PATH", "").split(os.pathsep)
+    merged: list[str] = []
+    for p in extra:
+        s = str(p)
+        if p.is_dir() and s not in merged:
+            merged.append(s)
+    for part in cur_parts:
+        if part and part not in merged:
+            merged.append(part)
+    os.environ["PATH"] = os.pathsep.join(merged)
+
+
 def find_nightly_toolchain() -> str:
     env_tc = os.environ.get("TP_PSP_RUST_NIGHTLY")
     if env_tc:
         return env_tc
-    out = subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+    rustup = shutil.which("rustup") or str(Path.home() / ".cargo" / "bin" / "rustup")
+    out = subprocess.check_output([rustup, "toolchain", "list"], text=True)
     for line in out.splitlines():
         name = line.split()[0]
         if name.startswith("nightly"):
@@ -26,13 +48,15 @@ def find_nightly_toolchain() -> str:
 
 
 def main() -> None:
+    ensure_tool_paths()
     out_lib = Path(sys.argv[1]) if len(sys.argv) > 1 else CRATE_DIR / "build" / "libtp_psp_accel.a"
     out_lib.parent.mkdir(parents=True, exist_ok=True)
 
     toolchain = find_nightly_toolchain()
+    cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
     print(f"[rust-accel] Building mipsel-sony-psp staticlib with {toolchain}...")
     cmd = [
-        "cargo",
+        cargo,
         f"+{toolchain}",
         "build",
         "--release",
