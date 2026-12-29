@@ -1,3 +1,15 @@
+diff --git a/include/d/actor/d_a_e_mm.h b/include/d/actor/d_a_e_mm.h
+index edb1325..07a339d 100644
+--- a/include/d/actor/d_a_e_mm.h
++++ b/include/d/actor/d_a_e_mm.h
+@@ -2,6 +2,7 @@
+ #define D_A_E_MM_H
+ 
+ #include "f_op/f_op_actor_mng.h"
++#include "m_Do/m_Do_ext.h"
+ #include "d/d_bg_s_acch.h"
+ #include "d/d_cc_d.h"
+ #include "d/d_cc_uty.h"
 diff --git a/include/helpers/endian.h b/include/helpers/endian.h
 index b4c0ad6..fef3bd4 100644
 --- a/include/helpers/endian.h
@@ -31,17 +43,41 @@ index b4c0ad6..fef3bd4 100644
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
 diff --git a/libs/JSystem/src/JKernel/JKRHeap.cpp b/libs/JSystem/src/JKernel/JKRHeap.cpp
-index 3c329e0..0f8d3d4 100644
+index 3c329e0..d7484e5 100644
 --- a/libs/JSystem/src/JKernel/JKRHeap.cpp
 +++ b/libs/JSystem/src/JKernel/JKRHeap.cpp
-@@ -42,12 +42,18 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
+@@ -42,12 +42,42 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
  // We can't do this as we're (currently) using true OS threads. So use a true thread local.
  // On Linux/GCC, thread_local in a shared library requires global-dynamic TLS model
  // (the default local-exec is incompatible with -fPIC). MSVC and macOS/Clang handle this automatically.
 +// On Sony PSP (TARGET_PSP), GCC emutls calls pthread_key_create which aborts unless pthread_init() ran,
 +// so use a direct static pointer just like GCN.
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+static JKRHeap* sCurrentHeap;
++#include <pspthreadman.h>
++namespace {
++struct PspHeapSlot {
++    SceUID thid;
++    JKRHeap* heap;
++};
++static PspHeapSlot s_pspHeapSlots[16];
++static JKRHeap* s_pspFallbackHeap = nullptr;
++
++inline JKRHeap*& psp_current_heap_ref() {
++    const SceUID tid = sceKernelGetThreadId();
++    for (int i = 0; i < 16; ++i) {
++        if (s_pspHeapSlots[i].thid == tid) {
++            return s_pspHeapSlots[i].heap;
++        }
++        if (s_pspHeapSlots[i].thid == 0) {
++            s_pspHeapSlots[i].thid = tid;
++            s_pspHeapSlots[i].heap = s_pspFallbackHeap;
++            return s_pspHeapSlots[i].heap;
++        }
++    }
++    return s_pspFallbackHeap;
++}
++} // namespace
++#define sCurrentHeap (psp_current_heap_ref())
 +#else
  #if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
  #define TLS_GLOBAL_DYNAMIC __attribute__((tls_model("global-dynamic")))
@@ -53,6 +89,79 @@ index 3c329e0..0f8d3d4 100644
  #else
  JKRHeap* JKRHeap::sCurrentHeap;
  #endif
+diff --git a/libs/JSystem/src/JUtility/JUTXfb.cpp b/libs/JSystem/src/JUtility/JUTXfb.cpp
+index ac66621..56572aa 100644
+--- a/libs/JSystem/src/JUtility/JUTXfb.cpp
++++ b/libs/JSystem/src/JUtility/JUTXfb.cpp
+@@ -67,7 +67,14 @@ void JUTXfb::initiate(u16 width, u16 height, JKRHeap* pHeap, JUTXfb::EXfbNumber
+         pHeap = JKRGetSystemHeap();
+     }
+ 
++#if TARGET_PSP
++    // PSP GU renders directly into eDRAM; avoid wasting ~1.1 MiB of ZeldaHeap on unused CPU XFBs.
++    (void)width;
++    (void)height;
++    int size = 64;
++#else
+     int size = (u16)((u16)width + 0xf & ~0xf) * height * 2;
++#endif
+ 
+     mBuffer[0] = JKR_NEW_ARRAY_ARGS(u8, size, pHeap, 0x20);
+     mXfbAllocated[0] = true;
+diff --git a/sdk/include/mods/api.h b/sdk/include/mods/api.h
+index 3015130..33a52d6 100644
+--- a/sdk/include/mods/api.h
++++ b/sdk/include/mods/api.h
+@@ -204,7 +204,9 @@ typedef struct MOD_META_ALIGN ModMetaExport {
+     ModMetaServiceId service_id;
+ } ModMetaExport;
+ 
++#if UINTPTR_MAX == UINT64_MAX
+ static_assert(sizeof(ModMetaExport) == 16 + MOD_META_SERVICE_ID_SIZE);
++#endif
+ 
+ /* Hook on a function named at link time: `target` carries the &fn relocation. */
+ typedef struct MOD_META_ALIGN ModMetaHookFn {
+@@ -214,7 +216,9 @@ typedef struct MOD_META_ALIGN ModMetaHookFn {
+     void* resolved; /* runtime only */
+ } ModMetaHookFn;
+ 
++#if UINTPTR_MAX == UINT64_MAX
+ static_assert(sizeof(ModMetaHookFn) == 24);
++#endif
+ 
+ /*
+  * Hook on a member function: `pmf` holds the compiler's pointer-to-member representation
+@@ -230,7 +234,9 @@ typedef struct MOD_META_ALIGN ModMetaHookMem {
+     void* resolved; /* runtime only */
+ } ModMetaHookMem;
+ 
++#if UINTPTR_MAX == UINT64_MAX
+ static_assert(sizeof(ModMetaHookMem) == 32);
++#endif
+ 
+ /*
+  * Extended member-function hook record. The Microsoft x64 ABI uses a 24-byte member pointer for
+@@ -251,7 +257,9 @@ typedef struct MOD_META_ALIGN ModMetaHookMemExt {
+     void* resolved; /* runtime only */
+ } ModMetaHookMemExt;
+ 
++#if UINTPTR_MAX == UINT64_MAX
+ static_assert(sizeof(ModMetaHookMemExt) == 24);
++#endif
+ 
+ /*
+  * Hook on a function by symbol name, for targets that cannot be named in C++ (file-local statics,
+@@ -264,7 +272,9 @@ typedef struct MOD_META_ALIGN ModMetaHookName {
+     void* resolved; /* runtime only */
+ } ModMetaHookName;
+ 
++#if UINTPTR_MAX == UINT64_MAX
+ static_assert(sizeof(ModMetaHookName) == 16);
++#endif
+ 
+ typedef struct ModMeta {
+     uint32_t struct_size;
 diff --git a/src/dusk/config_var.hpp b/src/dusk/config_var.hpp
 index c4d3ac1..e4138f0 100644
 --- a/src/dusk/config_var.hpp
@@ -66,3 +175,108 @@ index c4d3ac1..e4138f0 100644
      || std::is_same_v<T, s64>
      || std::is_same_v<T, u64>;
  
+diff --git a/src/f_pc/f_pc_profile.cpp b/src/f_pc/f_pc_profile.cpp
+index 34eafc1..cbe3f73 100644
+--- a/src/f_pc/f_pc_profile.cpp
++++ b/src/f_pc/f_pc_profile.cpp
+@@ -21,6 +21,10 @@ DUSK_GAME_DATA process_profile_definition DUSK_CONST* DUSK_CONST* DUSK_CONST g_f
+ process_profile_definition** g_fpcPf_ProfileList_p;
+ #endif
+ 
++#if TARGET_PSP
++extern process_profile_definition DUSK_CONST* tp_psp_get_stub_actor_profile(s16 i_profname);
++#endif
++
+ process_profile_definition DUSK_CONST* fpcPf_Get(s16 i_profname) {
+ #if TARGET_PC
+     // Check if a mod has registered an actor with i_profname. Fallback to the profile list if it
+@@ -36,5 +40,11 @@ process_profile_definition DUSK_CONST* fpcPf_Get(s16 i_profname) {
+ #endif
+ 
+     int index = i_profname;
+-    return g_fpcPf_ProfileList_p[index];
++    process_profile_definition DUSK_CONST* prof = g_fpcPf_ProfileList_p[index];
++#if TARGET_PSP
++    if (prof == nullptr) {
++        return tp_psp_get_stub_actor_profile(i_profname);
++    }
++#endif
++    return prof;
+ }
+diff --git a/src/m_Do/m_Do_audio.cpp b/src/m_Do/m_Do_audio.cpp
+index 9be3b5d..8220817 100644
+--- a/src/m_Do/m_Do_audio.cpp
++++ b/src/m_Do/m_Do_audio.cpp
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "m_Do/m_Do_audio.h"
++#include "JSystem/JKernel/JKRAram.h"
+ #include "JSystem/JKernel/JKRExpHeap.h"
+ #include "JSystem/JKernel/JKRMemArchive.h"
+ #include "JSystem/JKernel/JKRSolidHeap.h"
+@@ -127,7 +128,10 @@ static void mDoAud_Create() {
+ #endif
+         if (g_mDoAud_audioHeap != NULL) {
+             s32 groupID = JKRGetCurrentHeap()->changeGroupID(5);
+-#if PLATFORM_GCN
++#if TARGET_PSP
++            const u32 pspAramTotal = ARGetSize();
++            const int audioMemSize = static_cast<int>((pspAramTotal > 0x680000) ? (pspAramTotal - 0x620000) : (pspAramTotal / 3));
++#elif PLATFORM_GCN
+             const int audioMemSize = 0xA00000;
+ #else
+             const int audioMemSize = 0xB00000;
+diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
+index 3d0acca..a35e215 100644
+--- a/src/m_Do/m_Do_machine.cpp
++++ b/src/m_Do/m_Do_machine.cpp
+@@ -853,7 +853,7 @@ int mDoMch_Create() {
+     arenaSize -= 0xC800;
+     #endif
+ 
+-#if TARGET_PC
++#if TARGET_PC && !TARGET_PSP
+     // Change heap sizes to account for 64bit pointers & extra memory available.
+     arenaSize = 32 * 1024 * 1024;
+     commandHeapSize *= 2;
+@@ -863,6 +863,15 @@ int mDoMch_Create() {
+     archiveHeapSize *= 2;
+     j2dHeapSize *= 2;
+     gameHeapSize *= 20; // NOTE: increased from 2 to 20 to try to solve heap alloc crashes. maybe do a better fix later
++#elif TARGET_PSP
++    // Sony PSP is 32-bit like GameCube: use retail 32-bit heap sizes so the entire
++    // engine fits cleanly inside PSP 64 MiB (MEMSIZE=1) user RAM.
++    {
++        const u32 fixedHeaps = archiveHeapSize + j2dHeapSize + gameHeapSize +
++                               commandHeapSize + dbPrintHeapSize + 0x40000;
++        const u32 totalArena = ((uintptr_t)OSGetArenaHi() - (uintptr_t)OSGetArenaLo()) - 0x100;
++        arenaSize = (totalArena > fixedHeaps + 0x200000) ? (totalArena - fixedHeaps) : 0x400000;
++    }
+ #endif
+ 
+     JFWSystem::setSysHeapSize(arenaSize);
+@@ -872,12 +881,23 @@ int mDoMch_Create() {
+         // Fakematch to force arenaSize into a register for debug.
+     }
+ 
++#if TARGET_PSP
++    JFWSystem::setFifoBufSize(0x1000);
++    {
++        const u32 pspAramTotal = ARGetSize();
++        // Reserve 6.125 MiB for JKRAramHeap (AlAnm, fmapres, dmapres, main2D, msgres)
++        // and assign remaining virtual ARAM to Z2AudioLib.
++        const u32 pspAramAudio = (pspAramTotal > 0x680000) ? (pspAramTotal - 0x620000) : (pspAramTotal / 3);
++        JFWSystem::setAramAudioBufSize(pspAramAudio);
++    }
++#else
+     JFWSystem::setFifoBufSize(0xA0000);
+     #if DEBUG
+     JFWSystem::setAramAudioBufSize(0xB00000);
+     #else
+     JFWSystem::setAramAudioBufSize(0xA00000);
+     #endif
++#endif
+     JFWSystem::setAramGraphBufSize(-1);
+ 
+     #if DEBUG

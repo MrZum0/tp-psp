@@ -37,6 +37,7 @@ std::string make_save_path(const char* fileName) {
 extern "C" {
 
 void CARDInit(const char* /*game*/, const char* /*maker*/) {}
+void CARDSetLoadType(CARDFileType /*type*/) {}
 
 s32 CARDProbeEx(s32 chan, s32* memSize, s32* sectorSize) {
     if (chan != 0) return CARD_RESULT_NOCARD;

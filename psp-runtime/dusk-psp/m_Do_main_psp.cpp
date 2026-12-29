@@ -1,23 +1,23 @@
 /*
  * m_Do_main_psp.cpp
- * Sony PSP Entry Point & Runtime Bootstrap for Twilight Princess (Dusklight PSP).
+ * Sony PSP Entry Point & Full Twilight Princess (Dusklight) Runtime Engine Loop.
  *
- * Configures:
- * - PSP_MODULE_INFO("TP_PSP", 0, 1, 0) + THREAD_ATTR_VFPU
- * - MEMSIZE=1 (64 MiB Large Memory Mode on PSP-2000/3000/Go/Street/PPSSPP)
- * - 333 MHz CPU / 166 MHz Bus clock boost (modeled on z2442/oot-PSP)
- * - Home-button Exit Callback thread
- * - Verification of `data/tp_data.pak` (TPPK), `data/dol_sections.bin` (TPDL),
- *   and `data/tex_cache.ptx` (TPTX)
- * - Rust VFPU self-test, Dusklight core (JKernel/JMath/JSupport/SSystem/m_Do_mtx/f_pc)
- *   initialization, and interactive 60 FPS GX -> SCE GU 3D runtime harness
+ * Boots the real upstream TwilitRealm/dusklight engine on Sony PSP (64 MiB MEMSIZE=1):
+ *   OSInit -> DVDInit -> dusk::registerSettings (PSP-optimized defaults)
+ *   -> mDoMch_Create (JFWSystem, 32-bit GC-tuned heaps, JKRAram, mDoDvdThd, CARD)
+ *   -> mDoGph_Create (JFWDisplay, JUTFader, J2DPrint)
+ *   -> mDoCPd_c::create (PSP sceCtrl -> GameCube PAD)
+ *   -> fapGm_Create -> fopAcM_initManager -> cDyl_InitAsync (fpcNm_LOGO_SCENE_e)
+ *   -> Real main01() loop: fapGm_Execute() (d_s_logo -> d_s_title -> d_s_name -> d_s_play)
+ *      + mDoGph_Painter() -> Dolphin GX/GD -> Sony PSP Hardware GE/GU + Rust Allegrex VFPU!
  */
+
+#include <tp_psp_preinclude.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 
 #include <aurora/aurora.h>
 #include <dolphin/ai.h>
@@ -29,7 +29,25 @@
 #include <dolphin/os.h>
 #include <dolphin/pad.h>
 #include <dolphin/vi.h>
+
+#include <JSystem/JFramework/JFWSystem.h>
+#include <JSystem/JKernel/JKRHeap.h>
+#include <JSystem/JKernel/JKRSolidHeap.h>
+#include <JSystem/JUtility/JUTConsole.h>
+#include <c/c_dylink.h>
+#include <d/d_com_inf_game.h>
+#include <f_ap/f_ap_game.h>
+#include <f_op/f_op_actor_mng.h>
+#include <m_Do/m_Do_audio.h>
+#include <m_Do/m_Do_controller_pad.h>
+#include <m_Do/m_Do_graphic.h>
+#include <m_Do/m_Do_machine.h>
+#include <m_Do/m_Do_main.h>
+
 #include <dusk/game_clock.h>
+#include <dusk/interp/frame_interpolation.h>
+#include <dusk/main.h>
+#include <dusk/settings.h>
 #include <dusk/version.hpp>
 #include <tp_psp_accel.h>
 
@@ -38,7 +56,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 1, 0);
+PSP_MODULE_INFO("TP_PSP", 0, 3, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-2048);
 
@@ -50,19 +68,16 @@ bool tp_psp_dvd_is_ready(void);
 void tp_psp_gx_begin_frame(void);
 void tp_psp_gx_finish_draw(void);
 void tp_psp_gx_present_frame(void);
-
-#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
-int tp_dusklight_core_step(void);
-void tp_dusklight_core_init(void);
-#endif
 }
 
 namespace {
 
 volatile bool g_exitRequested = false;
+constexpr int kPspAudioHeapSize = 0x14D800; // Exact GameCube retail 1.3 MiB audio heap
 
 int exit_callback(int /*arg1*/, int /*arg2*/, void* /*common*/) {
     g_exitRequested = true;
+    dusk::IsRunning = false;
     sceKernelExitGame();
     return 0;
 }
@@ -93,90 +108,69 @@ bool verify_rust_vfpu_kernel() {
            std::fabs(dst.z - 30.0f) < 0.01f;
 }
 
-void draw_golden_prism(float cx, float cy, float cz, float halfW, float halfH, float halfD) {
-    // 3D beveled triangular golden prism (front, back, and 3 side faces) via Dolphin GX -> PSP GU
-    const float topX = cx,         topY = cy + halfH;
-    const float blX  = cx - halfW, blY  = cy - halfH;
-    const float brX  = cx + halfW, brY  = cy - halfH;
-    const float fz   = cz + halfD;
-    const float bz   = cz - halfD;
-
-    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 24);
-    // Front face (bright gold)
-    GXPosition3f32(topX, topY, fz); GXColor4u8(255, 236, 110, 255);
-    GXPosition3f32(blX,  blY,  fz); GXColor4u8(236, 184,  48, 255);
-    GXPosition3f32(brX,  brY,  fz); GXColor4u8(244, 198,  58, 255);
-
-    // Back face (warm amber)
-    GXPosition3f32(topX, topY, bz); GXColor4u8(245, 206,  72, 255);
-    GXPosition3f32(brX,  brY,  bz); GXColor4u8(196, 142,  28, 255);
-    GXPosition3f32(blX,  blY,  bz); GXColor4u8(210, 156,  34, 255);
-
-    // Left bevel quad (2 triangles)
-    GXPosition3f32(topX, topY, fz); GXColor4u8(255, 224,  92, 255);
-    GXPosition3f32(topX, topY, bz); GXColor4u8(190, 138,  26, 255);
-    GXPosition3f32(blX,  blY,  bz); GXColor4u8(168, 116,  20, 255);
-    GXPosition3f32(topX, topY, fz); GXColor4u8(255, 224,  92, 255);
-    GXPosition3f32(blX,  blY,  bz); GXColor4u8(168, 116,  20, 255);
-    GXPosition3f32(blX,  blY,  fz); GXColor4u8(224, 168,  38, 255);
-
-    // Right bevel quad (2 triangles)
-    GXPosition3f32(topX, topY, fz); GXColor4u8(248, 210,  78, 255);
-    GXPosition3f32(brX,  brY,  fz); GXColor4u8(204, 148,  30, 255);
-    GXPosition3f32(brX,  brY,  bz); GXColor4u8(152, 102,  16, 255);
-    GXPosition3f32(topX, topY, fz); GXColor4u8(248, 210,  78, 255);
-    GXPosition3f32(brX,  brY,  bz); GXColor4u8(152, 102,  16, 255);
-    GXPosition3f32(topX, topY, bz); GXColor4u8(184, 130,  24, 255);
-
-    // Bottom bevel quad (2 triangles)
-    GXPosition3f32(blX, blY, fz); GXColor4u8(190, 135, 24, 255);
-    GXPosition3f32(blX, blY, bz); GXColor4u8(130,  86, 14, 255);
-    GXPosition3f32(brX, brY, bz); GXColor4u8(130,  86, 14, 255);
-    GXPosition3f32(blX, blY, fz); GXColor4u8(190, 135, 24, 255);
-    GXPosition3f32(brX, brY, bz); GXColor4u8(130,  86, 14, 255);
-    GXPosition3f32(brX, brY, fz); GXColor4u8(190, 135, 24, 255);
-    GXEnd();
+void load_copydate() {
+    DVDFileInfo fi{};
+    if (DVDOpen("/str/Final/Release/COPYDATE", &fi)) {
+        const u32 len = fi.length < (sizeof(mDoMain::COPYDATE_STRING) - 1)
+                            ? fi.length
+                            : static_cast<u32>(sizeof(mDoMain::COPYDATE_STRING) - 1);
+        alignas(32) char buf[64]{};
+        const u32 alignedLen = (len + 31u) & ~31u;
+        DVDReadPrio(&fi, buf, static_cast<s32>(alignedLen), 0, 2);
+        DVDClose(&fi);
+        std::memcpy(mDoMain::COPYDATE_STRING, buf, len);
+        mDoMain::COPYDATE_STRING[len] = '\0';
+        OSReport("[BOOT] COPYDATE=[%s]\n", mDoMain::COPYDATE_STRING);
+    }
 }
 
-void render_interactive_preview_scene(float yaw, float pitch, float dist) {
-    // 3D hardware-transformed Twilight Triforce Crest rendered through
-    // Dolphin GX -> PSP GU + Rust Allegrex VFPU matrix pipeline.
-    Mtx44 proj{};
-    C_MTXPerspective(proj, 48.0f, 480.0f / 272.0f, 0.5f, 100.0f);
-    GXSetProjection(proj, GX_PERSPECTIVE);
-
-    Mtx view{}, rotY{}, rotX{}, mv{}, tmp{};
-    Point3d cam{0.0f, 0.0f, dist};
-    Vec up{0.0f, 1.0f, 0.0f};
-    Point3d target{0.0f, 0.0f, 0.0f};
-    C_MTXLookAt(view, &cam, &up, &target);
-    C_MTXRotRad(rotY, 'y', yaw);
-    C_MTXRotRad(rotX, 'x', pitch);
-    C_MTXConcat(rotX, rotY, tmp);
-    C_MTXConcat(view, tmp, mv);
-    GXLoadPosMtxImm(mv, GX_PNMTX0);
-    GXSetCurrentMtx(GX_PNMTX0);
-
-    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
-    GXSetCullMode(GX_CULL_NONE);
-    GXSetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
-
-    // Three interlocking golden 3D triangles (clean-room Twilight Crest)
-    draw_golden_prism( 0.00f,  0.72f, 0.0f, 0.68f, 0.62f, 0.22f);
-    draw_golden_prism(-0.74f, -0.58f, 0.0f, 0.68f, 0.62f, 0.22f);
-    draw_golden_prism( 0.74f, -0.58f, 0.0f, 0.68f, 0.62f, 0.22f);
+void apply_psp_optimized_settings() {
+    dusk::registerSettings();
+    auto& s = dusk::getSettings();
+    // Tune post-processing & memory-heavy PC features for Sony PSP hardware
+    s.game.bloomMode.setValue(dusk::BloomMode::Off);
+    s.game.depthOfFieldMode.setValue(dusk::DepthOfFieldMode::Off);
+    s.game.disableWaterRefraction.setValue(true);
+    s.game.enableFrameInterpolation.setValue(dusk::FrameInterpMode::Off);
+    s.game.enableTextureReplacements.setValue(false);
+    s.game.enableHighQualityMinimapTextures.setValue(false);
+    s.game.hideTvSettingsScreen.setValue(true);
+    s.game.enableDiscordPresence.setValue(false);
+    s.game.enableAchievementToasts.setValue(false);
+    s.game.enableControllerToasts.setValue(false);
+    s.audio.enableReverb.setValue(false);
+    s.video.enableVsync.setValue(true);
 }
 
 } // namespace
 
+extern "C" void tp_dusklight_core_stats(u32* outHeapFreeBytes, u32* outTicks) {
+    static u32 s_frameTicks = 0;
+    ++s_frameTicks;
+    if (outHeapFreeBytes) {
+        JKRHeap* root = JKRHeap::getRootHeap();
+        *outHeapFreeBytes = root ? static_cast<u32>(root->getTotalFreeSize()) : 0;
+    }
+    if (outTicks) {
+        *outTicks = s_frameTicks;
+    }
+}
+
+extern "C" const char* tp_dusklight_stage_name(void) {
+    const char* s = dComIfGp_getStartStageName();
+    return (s && s[0]) ? s : "BOOT/LOGO";
+}
+
 int main(int argc, char* argv[]) {
     setup_callbacks();
-    // Boost PSP to maximum supported retail clock (333 MHz CPU / 166 MHz Bus)
+    // Boost PSP to maximum retail clock (333 MHz CPU / 166 MHz Bus)
     scePowerSetClockFrequency(333, 333, 166);
 
     OSInit();
     DVDInit();
     dusk::version::init();
+    apply_psp_optimized_settings();
+
     VIInit();
     PADInit();
     CARDInit("GZ2E", "01");
@@ -196,65 +190,82 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    char copydate[32] = "TP-PSP READY";
-    DVDFileInfo fi{};
-    if (DVDOpen("/str/Final/Release/COPYDATE", &fi)) {
-        const u32 n = fi.length < 31 ? fi.length : 31;
-        DVDReadPrio(&fi, copydate, static_cast<s32>(n), 0, 2);
-        copydate[n] = '\0';
-        DVDClose(&fi);
+    load_copydate();
+    char banner[160];
+    std::snprintf(banner, sizeof(banner),
+                  "VFPU=%s | COPYDATE=%s | Booting Twilight Princess Engine...",
+                  vfpuOk ? "OK" : "ERR", mDoMain::COPYDATE_STRING);
+    tp_psp_hud_show_boot_banner(banner);
+    sceKernelDelayThread(450000);
+
+    // Initialize Sony PSP Hardware GE/GU + TPTX texture cache
+    GXInit(nullptr, 0);
+    GXSetCopyClear(GXColor{0, 0, 0, 255}, 0xFFFFFF);
+
+    // ---------------------------------------------------------------------
+    // Full Upstream Twilight Princess (`main01`) Initialization Sequence
+    // ---------------------------------------------------------------------
+    OSReport("[BOOT] mDoMch_Create()...\n");
+    mDoMch_Create();
+
+    OSReport("[BOOT] mDoGph_Create()...\n");
+    mDoGph_Create();
+
+    OSReport("[BOOT] mDoCPd_c::create()...\n");
+    mDoCPd_c::create();
+
+    if (JUTConsole* console = JFWSystem::getSystemConsole()) {
+        console->setOutput(JUTConsole::OUTPUT_NONE);
     }
 
-    char banner[128];
-    std::snprintf(banner, sizeof(banner), "VFPU=%s | COPYDATE=%s | Starting GU & Dusklight Core...",
-                  vfpuOk ? "OK" : "ERR", copydate);
-    tp_psp_hud_show_boot_banner(banner);
-    sceKernelDelayThread(900000);
+    OSReport("[BOOT] fapGm_Create()...\n");
+    fapGm_Create();
 
-    GXInit(nullptr, 0);
-    GXSetCopyClear(GXColor{18, 22, 48, 255}, 0xFFFFFF);
+    OSReport("[BOOT] fopAcM_initManager()...\n");
+    fopAcM_initManager();
 
-#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
-    tp_dusklight_core_init();
-#endif
+    OSReport("[BOOT] cDyl_InitAsync()...\n");
+    cDyl_InitAsync();
 
-    float yaw = 0.0f;
-    float pitch = 0.18f;
-    float dist = 5.4f;
-    PADStatus pads[PAD_MAX_CONTROLLERS]{};
+    g_mDoAud_audioHeap = JKRCreateSolidHeap(kPspAudioHeapSize, JKRGetCurrentHeap(), false);
+    if (g_mDoAud_audioHeap) {
+        OSReport("[BOOT] Audio solid heap created: %d KiB\n", kPspAudioHeapSize / 1024);
+    } else {
+        OSReport("[BOOT] Audio solid heap OOM; setting audio init flag to allow boot\n");
+        mDoAud_zelAudio_c::onInitFlag();
+    }
 
-    while (!g_exitRequested) {
-        dusk::game_clock::advance();
-        PADRead(pads);
+    OSReport("[BOOT] Entering real Twilight Princess main01 loop!\n");
+    dusk::game_clock::initialize();
 
-        // Interactive camera controls (Analog Stick + D-Pad C-Stick + L/R zoom)
-        yaw += 0.018f
-             + (static_cast<float>(pads[0].stickX) / 100.0f) * 0.055f
-             + (static_cast<float>(pads[0].substickX) / 96.0f) * 0.045f;
-        pitch += (static_cast<float>(pads[0].stickY) / 100.0f) * 0.035f
-               + (static_cast<float>(pads[0].substickY) / 96.0f) * 0.035f;
-        if (pitch > 1.2f) pitch = 1.2f;
-        if (pitch < -1.2f) pitch = -1.2f;
-
-        if (pads[0].button & PAD_TRIGGER_L) dist -= 0.06f;
-        if (pads[0].button & PAD_TRIGGER_R) dist += 0.06f;
-        if (dist < 3.0f) dist = 3.0f;
-        if (dist > 10.0f) dist = 10.0f;
-
-        if (aurora_begin_frame()) {
-#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
-            if (tp_dusklight_core_step() == 0) {
-                render_interactive_preview_scene(yaw, pitch, dist);
-            }
-#else
-            render_interactive_preview_scene(yaw, pitch, dist);
-#endif
-            // Finish GE 3D rasterization, draw RGB565 HUD directly onto draw buffer, then swap!
-            tp_psp_gx_finish_draw();
-            tp_psp_hud_render_on_drawbuf(pads[0].button, pads[0].stickX, pads[0].stickY,
-                                         pads[0].substickX, pads[0].substickY);
-            tp_psp_gx_present_frame();
+    while (!g_exitRequested && dusk::IsRunning) {
+        if (!aurora_begin_frame()) {
+            continue;
         }
+
+        VIWaitForRetrace();
+        mDoGph_gInf_c::updateRenderSize();
+
+        dusk::game_clock::advance();
+        dusk::interp::begin_frame(0.0f);
+        dusk::game_clock::begin_sim_tick();
+
+        mDoCPd_c::read();
+        fapGm_Execute();
+        mDoAud_Execute();
+
+        dusk::game_clock::commit_sim_tick();
+
+        // Finish PSP GE 3D rasterization, optionally draw Start+Select RGB565 telemetry HUD, then swap
+        tp_psp_gx_finish_draw();
+        const auto& pad0 = mDoCPd_c::getCpadInfo(PAD_1);
+        tp_psp_hud_render_on_drawbuf(
+            static_cast<uint16_t>(pad0.mButtonFlags),
+            static_cast<int8_t>(pad0.mMainStickPosX * 100.0f),
+            static_cast<int8_t>(pad0.mMainStickPosY * 100.0f),
+            static_cast<int8_t>(pad0.mCStickPosX * 96.0f),
+            static_cast<int8_t>(pad0.mCStickPosY * 96.0f));
+        tp_psp_gx_present_frame();
     }
 
     aurora_shutdown();

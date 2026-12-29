@@ -2,7 +2,7 @@
 
 A cross-platform desktop installer/converter (**native Apple Silicon macOS `.app` / `.dmg`**, **Linux GUI + CLI**, and **Windows GUI + Installer + CLI**), Rust Allegrex VFPU acceleration library, and Sony PSP hardware backend that takes a legally obtained GameCube ROM of *The Legend of Zelda: Twilight Princess* (`GZ2E01` / `GZ2P01` / `GZ2J01`), optimizes and packages its assets for PSP Memory Stick & 2 MiB eDRAM, cross-compiles the PSP runtime from [`TwilitRealm/dusklight`](https://github.com/TwilitRealm/dusklight) + [`AndrewAltimit/rust-psp`](https://github.com/AndrewAltimit/rust-psp), and emits a ready-to-deploy `PSP/GAME/TP_PSP/` folder (and optional `.zip` archive).
 
-> **AI Assistance Disclaimer:** Significant portions of this repository — including the desktop GUI applications, Rust host asset-conversion pipeline, Rust PSP VFPU acceleration crate, Sony PSP Dolphin/GU hardware backend, packaging scripts, and documentation — were designed and written with **AI coding assistance** (Google Antigravity / Gemini) under human direction. While the host tool, unit tests, synthetic GameCube ROM pipeline, Rust `mipsel-sony-psp` VFPU code generation, and Dusklight core cross-compilation into `EBOOT.PBP` have been locally built and verified, full retail-ROM playthrough behavior on physical PSP hardware and PPSSPP has **not** yet been certified end-to-end. Please review code carefully, treat this as an active experimental project, and note that upstream [`TwilitRealm/dusklight`](https://github.com/TwilitRealm/dusklight) does not accept primarily AI-generated pull requests.
+> **AI Assistance Disclaimer:** Significant portions of this repository — including the desktop GUI applications, Rust host asset-conversion pipeline, Rust PSP VFPU acceleration crate, Sony PSP Dolphin/GU hardware backend, packaging scripts, and documentation — were designed and written with **AI coding assistance** (Google Antigravity / Gemini) under human direction. While the host tool, unit tests, synthetic GameCube ROM pipeline, Rust `mipsel-sony-psp` VFPU code generation, and full upstream Dusklight engine (`JSYSTEM` + `SSYSTEM` + `DOLZEL` + `Z2AudioLib` + all 756 `REL` actors, 792/792 strong profiles) cross-compilation into `EBOOT.PBP` have been locally built and verified, full retail-ROM playthrough behavior on physical PSP hardware and PPSSPP has **not** yet been certified end-to-end. Please review code carefully, treat this as an active experimental project, and note that upstream [`TwilitRealm/dusklight`](https://github.com/TwilitRealm/dusklight) does not accept primarily AI-generated pull requests.
 
 > **Commercial Asset Policy:** This repository contains **zero** copyrighted Nintendo assets, ROM dumps, or artwork. You must supply your own GameCube `.iso`, `.gcm`, or `.ciso` dump of *Twilight Princess*.
 
@@ -51,7 +51,8 @@ tp-psp/
 │   ├── linux/                  # Freedesktop `.desktop` entry & user-level `./install.sh`
 │   └── windows/                # Inno Setup 6 script (`tp-psp.iss`) for Windows x64 Setup `.exe`
 ├── psp-runtime/
-│   ├── CMakeLists.txt          # Cross-compiles Dusklight core + aurora-psp + dusk-psp + Rust VFPU -> EBOOT.PBP
+│   ├── CMakeLists.txt          # Cross-compiles full Dusklight engine (792 profiles) + aurora-psp + Rust VFPU -> EBOOT.PBP
+│   ├── cmake/                  # ImportDusklightFiles.cmake (imports JSYSTEM, SSYSTEM, DOLZEL, Z2AudioLib, all 756 RELs)
 │   ├── rust-accel/             # Rust `mipsel-sony-psp` staticlib using AndrewAltimit/rust-psp `vfpu_asm!`
 │   │   ├── src/mtx.rs          # Hardware VFPU 3x4/4x4 matrix multiply (`vmmul.q`), transform (`vdot.q`), `vrot.p`, `vrsq.s`, skinning
 │   │   ├── src/mem.rs          # Clean-room MIT 64-byte VFPU block memcpy (`lv.q`/`sv.q`) & 16x8 GU texture swizzle
@@ -62,20 +63,21 @@ tp-psp/
 │   │   ├── abi_bridge.S        # MIPS EABI32 (PSPDEV GCC) <-> O32 (Rust LLVM) safe stack-frame bridge
 │   │   └── build_psp_lib.py    # Builds `libtp_psp_accel.a` and patches ELF ABI flags cleanly
 │   ├── aurora-psp/             # Sony PSP Dolphin SDK & Aurora Hardware Backends
-│   │   ├── gx_psp.cpp          # GameCube GX -> SCE GU renderer, display-list executor, applied GU-state cache, LRU eDRAM/TPTX cache
+│   │   ├── gx_psp.cpp          # GameCube GX -> SCE GU renderer, display-list decoder, skinning, TEV tinting, LRU eDRAM/TPTX cache
+│   │   ├── gd_psp.cpp          # Dolphin GD display-list builder & aurora::gx::dl reader
 │   │   ├── mtx_psp.cpp         # Dolphin MTX/VEC/QUAT routed directly to Rust VFPU kernels
 │   │   ├── dvd_psp.cpp         # Dolphin DVD backed by flat-indexed `TPPK` packfile & streaming `TPDL` DOL store
-│   │   ├── os_psp.cpp          # Dolphin OS threads/mutexes/msgq/cache/arena on `sceKernel*`
+│   │   ├── os_psp.cpp          # Dolphin OS threads, recursive OSMutex, msgq, cache, on-screen OSPanic & dynamic Arena on `sceKernel*`
 │   │   ├── pad_psp.cpp         # GameCube PAD mapped to PSP `sceCtrl*` with `controls.ini` & C-stick combos
 │   │   ├── vi_psp.cpp          # Dolphin VI synced to PSP `sceDisplayWaitVblankStart` (480x272)
 │   │   ├── card_psp.cpp        # Dolphin CARD memory card mapped to `ms0:/PSP/SAVEDATA/TP_PSP_00/*.gci`
-│   │   ├── audio_psp.cpp       # Dolphin AI/AR/ARQ/DSP + `sceAudio` stereo thread + Rust ADPCM mixer
+│   │   ├── audio_psp.cpp       # Dolphin AI/AR/ARQ/DSP + live 48 kHz PSP `sceAudioSRC` stereo thread running DuskDsp + virtual ARAM
 │   │   ├── aurora_psp.cpp      # Minimal Aurora lifecycle & graphics hooks
-│   │   └── psp_hud.cpp         # Boot diagnostics & toggleable FPS / eDRAM / GX telemetry HUD (Start + Select)
-│   ├── dusk-psp/               # Slim PSP Dusklight runtime glue & entry point (333 MHz boost, MEMSIZE=1)
+│   │   └── psp_hud.cpp         # Boot diagnostics & toggleable stage / FPS / eDRAM / GX telemetry HUD (Start + Select)
+│   ├── dusk-psp/               # Real Twilight Princess `main01()` loop, 792-profile linker table, and PSP Dusklight services
 │   └── include/                # High-priority PSP compatibility header shims & shared `tp_psp_pak.h` format
 ├── patches/
-│   └── dusklight-psp-compat.patch  # Minimal 32-bit MIPS little-endian patch for upstream Dusklight
+│   └── dusklight-psp-compat.patch  # Minimal 32-bit MIPS little-endian & PSP memory-budget patch for upstream Dusklight
 └── scripts/
     ├── bootstrap-vendor.sh     # Shallow-clones upstream Dusklight, Aurora, and rust-psp into vendor/
     ├── build-macos-app.sh      # Builds native Apple Silicon `.app` bundle + `.dmg` installer
@@ -91,7 +93,7 @@ tp-psp/
 - **Rust VFPU Integration (`AndrewAltimit/rust-psp`):** Compiles `psp-runtime/rust-accel` directly to `mipsel-sony-psp` using `rust-psp`'s `vfpu_asm!` macro, emitting real Allegrex VFPU opcodes (`vmmul.q`, `vdot.q`, `vrot.p`, `vrsq.s`, `vcrsp.t`, `lv.q`/`sv.q`) linked into PSPDEV GCC C++23 via an explicit EABI32↔O32 MIPS stack trampoline (`abi_bridge.S`).
 - **Pre-Converted & Swizzled Texture Cache (`TPTX`):** GameCube `CMPR` textures within the profile resolution cap are losslessly block-swapped straight into Sony PSP hardware `GU_PSM_DXT1` (8× smaller than RGBA8888). Other formats are downscaled to power-of-2 (`256px` for Slim/PPSSPP, `128px` for PSP-1000, `512px` for HQ), packed into 16-bit `GU_PSM_5650`/`5551`/`4444`, and pre-swizzled to PSP GE 16×8 tile layout on Mac for O(1) runtime VRAM streaming.
 - **PSP Memory Budgeting:** Packaged with `MEMSIZE=1` (PSP-2000/3000/Go/Street/PPSSPP 64 MiB user memory), 16-bit RGB565 double framebuffers + 16-bit depth buffer (816 KiB of 2 MiB eDRAM, leaving ~1.23 MiB eDRAM managed by a Rust coalescing allocator + LRU RAM fallback), and streaming `TPDL` DOL section lookups so the full 4 MiB `main.dol` does not sit resident in RAM.
-- **Upstream Dusklight Engine Linked:** Cross-compiles real upstream `TwilitRealm/dusklight` C++23 modules (`JKernel`, `JMath`, `JSupport`, `SSystem`, `m_Do_mtx`, `f_pc`) directly for MIPS Allegrex (`psp-g++ -std=gnu++23 -Os -G0 -fsigned-char`).
+- **Full Upstream Dusklight Engine Linked (`v0.3.0`):** Cross-compiles the entire upstream `TwilitRealm/dusklight` C++23 engine (`JSYSTEM` 21 libraries, `SSYSTEM`, `DOLZEL`, `Z2AudioLib`, `DuskDsp`, and all 756 `REL_FILES` actors — **792/792 strong process profiles, 0 `emutls` symbols, 13.19 MiB total RAM footprint**) directly for MIPS Allegrex (`psp-g++ -std=gnu++23 -Os -G0 -fsigned-char`) and boots the real `main01()` engine loop (`mDoMch_Create` → `mDoGph_Create` → `fapGm_Create` → `cDyl_InitAsync` → `fapGm_Execute` + `mDoAud_Execute`).
 
 ---
 
@@ -213,16 +215,16 @@ tp-psp verify /tmp/tp_out/PSP/GAME/TP_PSP
 
 ---
 
-## Current Scope & Status
+## Current Scope & Status (`v0.3.0`)
 
-- **Working & Verified on Apple Silicon:**
-  - Native ARM64 GameCube ROM validator/reader (`.iso`, `.gcm`, `.ciso`), FST & `main.dol` parser, Yaz0 codec, RARC parser, GX->PSP GU texture transcoder (`CMPR->DXT1`, `5650`/`5551`/`4444`, 16×8 swizzle), audio/THP indexer, `TPPK`/`TPDL`/`TPTX` packagers, procedural XMB art, and ZIP packager.
+- **Working & Verified Locally:**
+  - Native ARM64 GameCube ROM validator/reader (`.iso`, `.gcm`, `.ciso`), FST & `main.dol` parser, Yaz0 codec, RARC parser, GX->PSP GU texture transcoder (`CMPR->DXT1`, `5650`/`5551`/`4444`, 16×8 swizzle), audio/THP indexer, `TPPK`/`TPDL`/`TPTX` packagers, UMD ISO/CSO/ZSO disc image converter, procedural XMB art, and ZIP packager.
   - Rust `mipsel-sony-psp` VFPU/DSP/Yaz0/VRAM acceleration crate (`libtp_psp_accel.a`) verified with `psp-objdump` to emit hardware Allegrex VFPU opcodes.
-  - Cross-compiled `EBOOT.PBP` (`MEMSIZE=1` PRX) linking upstream Dusklight core (`JKernel`, `JMath`, `JSupport`, `SSystem`, `m_Do_mtx`, `f_pc`) with the complete `aurora-psp` hardware backend.
-- **Open Roadmap (Gameplay Parity):**
-  - Expanding linked upstream Dusklight modules from core engine to full `DOLZEL_FILES` + `Z2AudioLib` + dynamic PRX overlays for the 757 `REL_FILES` actors.
-  - Multi-pass TEV material compilation for complex Twilight Realm / water shaders (following `shim80/dusklight-psp`'s bounded GU pass plan model).
-  - Full PPSSPP & physical PSP-2000/3000 hardware gameplay certification from intro through ending.
+  - **Full Twilight Princess Engine `EBOOT.PBP` (`v0.3.0`):** Compiles and strongly links **100% of upstream Dusklight** (`JSYSTEM` + `SSYSTEM` + `DOLZEL` + `Z2AudioLib` + all 756 `REL` actor modules = **792/792 strong profiles**, `0` weak profiles, `0` `emutls` symbols, **13.19 MiB** static RAM footprint) with `MEMSIZE=1` (64 MiB PSP Slim/3000/Go/PPSSPP high-memory), real `main01()` loop, live 48 kHz `DuskDsp` → PSP `sceAudioSRC` audio thread, recursive `OSMutex`, per-thread `JKRHeap`, dynamic 22 MiB Arena + 10 MiB Virtual ARAM budgeting, Dolphin `GD` display-list builder, per-vertex `PNMTXIDX` skinning, and `GX` → `SCE GU` rendering.
+- **Open Roadmap (Runtime Tuning & Full Playthrough Certification):**
+  - Live retail-ROM testing and bug fixing across PPSSPP and physical PSP-2000/3000 hardware (boot logos → title screen → Ordon Village → dungeons → ending).
+  - Multi-pass TEV material compilation & lighting/shadow/water shader accuracy for Sony PSP GE fixed-function hardware (following `shim80/dusklight-psp`'s bounded GU pass plan model).
+  - Performance profiling & frame-time optimization (30 FPS target, Allegrex CPU DSP voice capping, dynamic VRAM/ARAM pressure tuning in large Hyrule Field rooms).
 
 ---
 

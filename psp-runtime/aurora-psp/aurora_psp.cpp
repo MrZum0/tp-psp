@@ -23,6 +23,10 @@ AuroraStats lastFrameAuroraStats{};
 float frameUsagePct = 0.0f;
 } // namespace dusk
 
+namespace aurora::texture {
+bool has_replacement(const GXTexObj*, const GXTlutObj*) { return false; }
+} // namespace aurora::texture
+
 extern "C" {
 
 AuroraInfo aurora_initialize(int /*argc*/, char* /*argv*/[], const AuroraConfig* /*config*/) {
@@ -53,5 +57,15 @@ bool aurora_begin_frame(void) {
 void aurora_end_frame(void) {
     tp_psp_gx_end_frame();
 }
+
+void AuroraGetRenderSize(u32* width, u32* height) {
+    if (width) *width = 480;
+    if (height) *height = 272;
+}
+
+void aurora_set_pause_on_focus_lost(bool /*value*/) {}
+void aurora_set_background_input(bool /*value*/) {}
+void aurora_set_resampler(AuroraSampler /*sampler*/) {}
+void aurora_set_timescale(float /*scale*/) {}
 
 } // extern "C"

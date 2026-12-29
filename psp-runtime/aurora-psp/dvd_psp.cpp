@@ -36,6 +36,7 @@ constexpr const char* kLooseRoot = "data/files";
 
 SceUID g_pakFd = -1;
 SceUID g_dolFd = -1;
+SceUID g_dvdSema = -1;
 TppkHeader g_pakHeader{};
 TpdlHeader g_dolHeader{};
 std::vector<TppkEntry> g_entries;
@@ -49,17 +50,23 @@ int32_t g_currentDir = 0;
 
 bool read_exact(SceUID fd, uint32_t offset, void* dst, uint32_t size) {
     if (fd < 0) return false;
-    if (sceIoLseek32(fd, static_cast<SceOff>(offset), PSP_SEEK_SET) < 0) return false;
-    uint8_t* out = static_cast<uint8_t*>(dst);
-    uint32_t rem = size;
-    while (rem > 0) {
-        const uint32_t chunk = rem > 0x10000u ? 0x10000u : rem;
-        const int n = sceIoRead(fd, out, chunk);
-        if (n <= 0) return false;
-        out += n;
-        rem -= static_cast<uint32_t>(n);
+    if (g_dvdSema >= 0) sceKernelWaitSema(g_dvdSema, 1, nullptr);
+    bool ok = true;
+    if (sceIoLseek32(fd, static_cast<SceOff>(offset), PSP_SEEK_SET) < 0) {
+        ok = false;
+    } else {
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        uint32_t rem = size;
+        while (rem > 0) {
+            const uint32_t chunk = rem > 0x10000u ? 0x10000u : rem;
+            const int n = sceIoRead(fd, out, chunk);
+            if (n <= 0) { ok = false; break; }
+            out += n;
+            rem -= static_cast<uint32_t>(n);
+        }
     }
-    return true;
+    if (g_dvdSema >= 0) sceKernelSignalSema(g_dvdSema, 1);
+    return ok;
 }
 
 std::string normalize_dvd_path(const char* path) {
@@ -109,6 +116,9 @@ bool tp_psp_dol_read_va(uint32_t vaddr, void* dst, uint32_t size) {
 
 void DVDInit(void) {
     if (g_dvdReady) return;
+    if (g_dvdSema < 0) {
+        g_dvdSema = sceKernelCreateSema("tp_dvd", 0, 1, 1, nullptr);
+    }
 
     std::memset(&g_diskId, 0, sizeof(g_diskId));
     std::memcpy(g_diskId.gameName, "GZ2E", 4);
@@ -154,6 +164,17 @@ s32 DVDConvertPathToEntrynum(const char* pathPtr) {
         return it->second;
     }
     return -1;
+}
+
+BOOL DVDConvertEntrynumToPath(s32 entrynum, char* path, u32 maxlen) {
+    if (!g_dvdReady || !path || maxlen == 0 || entrynum < 0 ||
+        static_cast<size_t>(entrynum) >= g_entries.size()) {
+        return FALSE;
+    }
+    const char* s = &g_strings[g_entries[static_cast<size_t>(entrynum)].path_off];
+    std::strncpy(path, s, maxlen - 1);
+    path[maxlen - 1] = '\0';
+    return TRUE;
 }
 
 BOOL DVDFastOpen(s32 entrynum, DVDFileInfo* fileInfo) {

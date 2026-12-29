@@ -206,6 +206,7 @@ BOOL PADReset(u32 /*mask*/) { return TRUE; }
 BOOL PADRecalibrate(u32 /*mask*/) { return TRUE; }
 void PADSetSpec(u32 /*spec*/) {}
 u32 PADGetSpec(void) { return PAD_SPEC_5; }
+void PADSetAnalogMode(u32 /*mode*/) {}
 
 /* Minimal Dolphin SI stubs */
 u32 SIProbe(s32 chan) { return (chan == 0) ? 0x09000000u : 0x00000000u; }

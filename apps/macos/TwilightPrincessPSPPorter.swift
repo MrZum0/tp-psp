@@ -645,7 +645,7 @@ struct RootContentView: View {
                         Text("TP-PSP Porter")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text("Apple Silicon • v0.2.0")
+                        Text("Apple Silicon • v0.3.0")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

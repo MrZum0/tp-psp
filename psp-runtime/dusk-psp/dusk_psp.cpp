@@ -8,12 +8,17 @@
  * - dusk::ImGuiConsole (triggers PSP HUD telemetry)
  */
 
+#include <tp_psp_preinclude.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
 
+#include <DynamicLink.h>
+#include <JSystem/JKernel/JKRArchive.h>
+#include <JSystem/JKernel/JKRDvdRipper.h>
 #include <dolphin/dvd.h>
 #include <dolphin/os.h>
 #include <dusk/dvd_asset.hpp>
@@ -107,16 +112,40 @@ bool LoadRelAsset(void* dst, const char* dvdPath, std::initializer_list<OffsetVe
     }
     if (!found && offset.size() > 0) off = offset.begin()->mOffset;
 
-    DVDFileInfo fi{};
-    if (!DVDOpen(dvdPath, &fi)) return false;
-    const s32 n = DVDReadPrio(&fi, dst, size, static_cast<s32>(off), 2);
-    DVDClose(&fi);
-    return n == size;
+    void* p = JKRDvdRipper::loadToMainRAM(dvdPath, static_cast<u8*>(dst),
+                                          EXPAND_SWITCH_UNKNOWN1, static_cast<u32>(size),
+                                          nullptr, JKRDvdRipper::ALLOC_DIRECTION_FORWARD,
+                                          off, nullptr, nullptr);
+    return p != nullptr;
 }
 
-bool LoadArchivedRelAsset(void* /*dst*/, u32 /*memType*/, const char* /*relFileName*/,
-                          std::initializer_list<OffsetVersion> /*offset*/, s32 /*size*/) {
-    return false;
+bool LoadArchivedRelAsset(void* dst, u32 memType, const char* relFileName,
+                          std::initializer_list<OffsetVersion> offset, s32 size) {
+    if (!dst || !relFileName || size <= 0) return false;
+    uint32_t off = 0;
+    const auto gv = version::getGameVersion();
+    bool found = false;
+    for (const auto& ov : offset) {
+        if (ov.mGameVersion == gv) { off = ov.mOffset; found = true; break; }
+    }
+    if (!found && offset.size() > 0) off = offset.begin()->mOffset;
+
+    static bool s_mountAttempted = false;
+    if (!DynamicModuleControl::sArchive && !s_mountAttempted) {
+        s_mountAttempted = true;
+        DynamicModuleControl::initialize();
+    }
+    if (!DynamicModuleControl::sArchive) {
+        OSReport("[DVD] LoadArchivedRelAsset: RELS.arc not mounted\n");
+        return false;
+    }
+    const u8* rel = static_cast<const u8*>(DynamicModuleControl::sArchive->getResource(memType, relFileName));
+    if (!rel) {
+        OSReport("[DVD] LoadArchivedRelAsset: %s not found\n", relFileName);
+        return false;
+    }
+    std::memcpy(dst, rel + off, static_cast<size_t>(size));
+    return true;
 }
 
 /* --- dusk::game_clock --- */

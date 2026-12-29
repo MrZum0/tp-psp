@@ -10,11 +10,13 @@ set(DUSKLIGHT_ROOT "${TP_REPO_ROOT}/vendor/dusklight" CACHE PATH "Path to Twilit
 set(AURORA_ROOT "${TP_REPO_ROOT}/vendor/aurora" CACHE PATH "Path to encounter/aurora checkout")
 set(RUST_ACCEL_LIB "${CMAKE_CURRENT_LIST_DIR}/rust-accel/build/libtp_psp_accel.a" CACHE FILEPATH "Prebuilt Rust VFPU staticlib")
 
-option(TP_PSP_LINK_DUSKLIGHT_CORE "Compile and link upstream Dusklight core engine modules (JKernel, JMath, JSupport, SSystem, m_Do_mtx, f_pc)" ON)
+option(TP_PSP_LINK_FULL_DUSKLIGHT "Compile and link full upstream Dusklight engine (JSYSTEM + SSYSTEM + DOLZEL + Z2AudioLib)" ON)
+option(TP_PSP_BUILD_ALL_RELS "Also compile and statically link all 756 Twilight Princess REL actor modules" ON)
 
-# Common PSP Allegrex GCC flags (matching dusklight-psp & oot-PSP lessons:
-# -fsigned-char matches PowerPC char signedness; -G0 prevents GP-relative overflow;
-# -ffunction-sections/-fdata-sections enables --gc-sections dead-code stripping)
+# Common PSP Allegrex GCC flags:
+# -Os keeps code footprint tight for 64 MiB PSP; -G0 avoids GP-relative overflow;
+# -fsigned-char matches PowerPC char signedness; -ffunction-sections/-fdata-sections
+# enables --gc-sections dead-code stripping.
 set(TP_PSP_COMMON_FLAGS
     -Os
     -G0
@@ -31,6 +33,23 @@ set(TP_PSP_COMMON_FLAGS
     -Wno-write-strings
     -Wno-format
     -Wno-missing-field-initializers
+    -Wno-switch
+    -Wno-reorder
+    -Wno-narrowing
+    -Wno-parentheses
+    -Wno-overloaded-virtual
+    -Wno-delete-non-virtual-dtor
+    -Wno-nonnull-compare
+    -Wno-type-limits
+    -Wno-address
+    -Wno-strict-aliasing
+    -Wno-class-memaccess
+    -Wno-stringop-truncation
+    -Wno-stringop-overflow
+    -Wno-array-bounds
+    -Wno-maybe-uninitialized
+    -Wno-attributes
+    -Wno-invalid-offsetof
 )
 
 set(TP_PSP_COMPILE_DEFS
@@ -51,6 +70,7 @@ set(TP_PSP_COMPILE_DEFS
 # High-priority PSP override headers MUST appear BEFORE vendor/dusklight and vendor/aurora!
 set(TP_PSP_INCLUDE_DIRS
     "${CMAKE_CURRENT_LIST_DIR}/include"
+    "${CMAKE_CURRENT_LIST_DIR}/include/dolphin"
     "${CMAKE_CURRENT_LIST_DIR}/rust-accel/include"
     "${DUSKLIGHT_ROOT}/include"
     "${DUSKLIGHT_ROOT}/assets/GZ2E01"
@@ -73,6 +93,7 @@ add_library(aurora_psp STATIC
     aurora-psp/card_psp.cpp
     aurora-psp/audio_psp.cpp
     aurora-psp/gx_psp.cpp
+    aurora-psp/gd_psp.cpp
     aurora-psp/aurora_psp.cpp
     aurora-psp/psp_hud.cpp
 )
@@ -81,102 +102,133 @@ target_compile_definitions(aurora_psp PUBLIC ${TP_PSP_COMPILE_DEFS})
 target_compile_options(aurora_psp PRIVATE ${TP_PSP_COMMON_FLAGS})
 
 # -------------------------------------------------------------------------
-# 2. Upstream TwilitRealm/dusklight Core Engine Modules (compiled for PSP!)
+# 2. Full Upstream TwilitRealm/dusklight Engine (JSYSTEM + SSYSTEM + DOLZEL + Z2AudioLib)
 # -------------------------------------------------------------------------
-if (TP_PSP_LINK_DUSKLIGHT_CORE AND EXISTS "${DUSKLIGHT_ROOT}/src/m_Do/m_Do_mtx.cpp")
-    set(DUSKLIGHT_CORE_SOURCES
-        # Dusklight portable helpers
-        "${DUSKLIGHT_ROOT}/src/helpers/cast.cpp"
-        "${DUSKLIGHT_ROOT}/src/helpers/offset_ptr.cpp"
-        # JSystem JMath & JSupport
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JMath/JMATrigonometric.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JMath/JMath.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JMath/random.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JSupport/JSUInputStream.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JSupport/JSUList.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JSupport/JSUMemoryStream.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JSupport/JSUOutputStream.cpp"
-        # JSystem JKernel (heaps, disposer, Yaz0/SZP decompressor, RARC memory archives)
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRDisposer.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRHeap.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRExpHeap.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRSolidHeap.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRAssertHeap.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRDecomp.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRFile.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRFileFinder.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRFileLoader.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRArchivePri.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRArchivePub.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRMemArchive.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRDvdFile.cpp"
-        "${DUSKLIGHT_ROOT}/libs/JSystem/src/JKernel/JKRDvdRipper.cpp"
-        # SSystem SComponent math, geometry, lists, collision primitives
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_angle.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_counter.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_lib.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_list.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_list_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m2d.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_aab.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_cir.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_cps.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_cyl.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_lin.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_pla.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_sph.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_m3d_g_tri.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_malloc.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_math.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_node.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_node_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_phase.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_sxyz.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_tag.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_tag_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_tree.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_tree_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/SSystem/SComponent/c_xyz.cpp"
-        # Twilight Princess matrix stack & process manager (f_pc)
-        "${DUSKLIGHT_ROOT}/src/m_Do/m_Do_mtx.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_base.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_create_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_create_req.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_create_tag.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_creator.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_delete_tag.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_deletor.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_draw.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_draw_priority.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_executor.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_layer.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_layer_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_layer_tag.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_leaf.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_line.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_line_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_line_tag.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_load.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_manager.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_method.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_method_iter.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_method_tag.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_node.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_node_req.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_pause.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_priority.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_profile.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_searcher.cpp"
-        "${DUSKLIGHT_ROOT}/src/f_pc/f_pc_stdcreate_req.cpp"
-        # Bridge
-        dusk-psp/dusklight_bridge.cpp
+if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/ImportDusklightFiles.cmake")
+    tp_import_dusklight_files("${DUSKLIGHT_ROOT}")
+
+    # Curated core gameplay REL actors required from Title Screen through Ordon/Hyrule gameplay
+    set(TP_PSP_ESSENTIAL_RELS
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_title.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_bg.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_bg_obj.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_set_bgobj.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_vrbox.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_vrbox2.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_midna.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_dmidna.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_horse.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_demo00.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_demo_item.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_movie_player.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_grass.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_door_knob00.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_door_shutter.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_door_dbdoor00.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_dshutter.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tbox.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tbox2.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_scene_exit.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_scene_exit2.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_suspend.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_disappear.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_ep.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_hitobj.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_path_line.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_arrow.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_boomerang.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_nbomb.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_crod.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_spinner.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_mg_rod.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_obj_life_container.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_obj_yousei.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_obj_carry.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_obj_movebox.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_obj_swpush.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_attention.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_camera.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_chkpoint.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_event.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_evt.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_evtarea.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_evtmsg.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_howl.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_kmsg.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_lantern.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_mist.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_msg.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_push.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_telop.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_gstart.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_setrestart.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_tag_chgrestart.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag00.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag04.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag05.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag10.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag11.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag14.cpp"
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_kytag17.cpp"
     )
 
-    add_library(dusklight_core STATIC ${DUSKLIGHT_CORE_SOURCES})
-    target_include_directories(dusklight_core PUBLIC ${TP_PSP_INCLUDE_DIRS})
-    target_compile_definitions(dusklight_core PUBLIC ${TP_PSP_COMPILE_DEFS} TP_PSP_LINK_DUSKLIGHT_CORE=1)
-    target_compile_options(dusklight_core PRIVATE ${TP_PSP_COMMON_FLAGS} "SHELL:-include tp_psp_preinclude.h")
+    if (TP_PSP_BUILD_ALL_RELS)
+        set(TP_PSP_SELECTED_RELS ${DUSKLIGHT_REL_SOURCES})
+    else ()
+        set(TP_PSP_SELECTED_RELS ${TP_PSP_ESSENTIAL_RELS})
+    endif ()
+
+    # JSystem + SSystem + Dolphin GF
+    add_library(dusklight_jsystem STATIC
+        ${DUSKLIGHT_JSYSTEM_SOURCES}
+        ${DUSKLIGHT_SSYSTEM_SOURCES}
+        ${DUSKLIGHT_DOLPHIN_SOURCES}
+        "${DUSKLIGHT_ROOT}/src/helpers/batch.cpp"
+        "${DUSKLIGHT_ROOT}/src/helpers/cast.cpp"
+        "${DUSKLIGHT_ROOT}/src/helpers/offset_ptr.cpp"
+        "${DUSKLIGHT_ROOT}/src/helpers/string.cpp"
+        "${DUSKLIGHT_ROOT}/src/dusk/extras.c"
+        "${DUSKLIGHT_ROOT}/src/dusk/audio/Adpcm.cpp"
+        "${DUSKLIGHT_ROOT}/src/dusk/audio/DuskDsp.cpp"
+    )
+    target_include_directories(dusklight_jsystem PUBLIC ${TP_PSP_INCLUDE_DIRS})
+    target_compile_definitions(dusklight_jsystem PUBLIC ${TP_PSP_COMPILE_DEFS} TP_PSP_FULL_ENGINE=1)
+    target_compile_options(dusklight_jsystem PRIVATE
+        ${TP_PSP_COMMON_FLAGS}
+        $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
+    )
+
+    # DOLZEL + Z2AudioLib + Dusk settings + Profile Table as OBJECT library so all 24
+    # DOLZEL scene/overlap profiles (LOGO_SCENE, NAME_SCENE, ROOM_SCENE, OVERLAP0..11, etc.)
+    # bind strongly into g_fpcPfLst_ProfileList[] with zero weak/missing scenes!
+    add_library(dusklight_dolzel OBJECT
+        ${DUSKLIGHT_DOLZEL_SOURCES}
+        ${DUSKLIGHT_Z2AUDIO_SOURCES}
+        "${DUSKLIGHT_ROOT}/src/d/actor/d_a_alink_dusk.cpp"
+        "${DUSKLIGHT_ROOT}/src/dusk/settings.cpp"
+        "${DUSKLIGHT_ROOT}/src/dusk/layout.cpp"
+        dusk-psp/psp_profile_lst.cpp
+        dusk-psp/dusk_psp_services.cpp
+    )
+    target_include_directories(dusklight_dolzel PUBLIC ${TP_PSP_INCLUDE_DIRS})
+    target_compile_definitions(dusklight_dolzel PUBLIC ${TP_PSP_COMPILE_DEFS} TP_PSP_FULL_ENGINE=1)
+    target_compile_options(dusklight_dolzel PRIVATE
+        ${TP_PSP_COMMON_FLAGS}
+        $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
+    )
+
+    # REL Actor Modules as OBJECT library so every compiled actor's strong g_profile_*
+    # overrides its weak reference in g_fpcPfLst_ProfileList[] directly at link time!
+    add_library(dusklight_rels OBJECT
+        ${TP_PSP_SELECTED_RELS}
+    )
+    target_include_directories(dusklight_rels PUBLIC ${TP_PSP_INCLUDE_DIRS})
+    target_compile_definitions(dusklight_rels PUBLIC ${TP_PSP_COMPILE_DEFS} TP_PSP_FULL_ENGINE=1)
+    target_compile_options(dusklight_rels PRIVATE
+        ${TP_PSP_COMMON_FLAGS}
+        $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
+    )
 endif ()
 
 # -------------------------------------------------------------------------
@@ -185,19 +237,27 @@ endif ()
 add_executable(tp_psp
     dusk-psp/dusk_psp.cpp
     dusk-psp/m_Do_main_psp.cpp
+    $<$<TARGET_EXISTS:dusklight_dolzel>:$<TARGET_OBJECTS:dusklight_dolzel>>
+    $<$<TARGET_EXISTS:dusklight_rels>:$<TARGET_OBJECTS:dusklight_rels>>
 )
 target_include_directories(tp_psp PRIVATE ${TP_PSP_INCLUDE_DIRS})
 target_compile_definitions(tp_psp PRIVATE ${TP_PSP_COMPILE_DEFS})
 target_compile_options(tp_psp PRIVATE ${TP_PSP_COMMON_FLAGS})
 target_link_options(tp_psp PRIVATE -Wl,--gc-sections)
 
-if (TARGET dusklight_core)
-    target_compile_definitions(tp_psp PRIVATE TP_PSP_LINK_DUSKLIGHT_CORE=1)
-    target_link_libraries(tp_psp PRIVATE dusklight_core)
+if (TARGET dusklight_jsystem)
+    target_compile_definitions(tp_psp PRIVATE TP_PSP_FULL_ENGINE=1)
+    target_link_libraries(tp_psp PRIVATE
+        -Wl,--start-group
+        dusklight_jsystem
+        aurora_psp
+        -Wl,--end-group
+    )
+else ()
+    target_link_libraries(tp_psp PRIVATE aurora_psp)
 endif ()
 
 target_link_libraries(tp_psp PRIVATE
-    aurora_psp
     "${RUST_ACCEL_LIB}"
     pspgu
     pspgum
@@ -216,6 +276,8 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
+        VERSION "00.30"
+        MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX
     )

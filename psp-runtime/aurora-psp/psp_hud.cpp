@@ -25,9 +25,8 @@ uint32_t tp_psp_gx_get_tptx_count(void);
 uint32_t tp_psp_gx_get_draw_buffer_offset(void);
 void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
                              uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
-#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
 void tp_dusklight_core_stats(uint32_t* outHeapFreeBytes, uint32_t* outTicks);
-#endif
+const char* tp_dusklight_stage_name(void);
 
 static uint64_t s_lastFpsTimeUs = 0;
 static uint32_t s_framesInWindow = 0;
@@ -141,32 +140,26 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
     tp_rust_vram_stats(&vramUsed, &vramFree);
 
     uint32_t heapFree = 0, coreTicks = 0;
-#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
     tp_dusklight_core_stats(&heapFree, &coreTicks);
-#endif
+    const char* stageName = tp_dusklight_stage_name();
 
     char btnStr[48];
     format_gc_buttons(gcButtons, btnStr, sizeof(btnStr));
 
     pspDebugScreenSetTextColor(0x0060D8FFu);
-    pspDebugScreenSetXY(1, 1);
-    pspDebugScreenPrintf("TWILIGHT PRINCESS PSP  [%s | %u FST | %u TPTX]  %.1f FPS",
-                         gameId, entries, tp_psp_gx_get_tptx_count(), s_measuredFps);
+    pspDebugScreenSetXY(1, 0);
+    pspDebugScreenPrintf("TP-PSP v0.3.0 [%s | Stage:%s | %u TPTX] %.1f FPS",
+                         gameId, stageName ? stageName : "BOOT", tp_psp_gx_get_tptx_count(), s_measuredFps);
 
     pspDebugScreenSetTextColor(0x0090FF90u);
-    pspDebugScreenSetXY(1, 2);
-    pspDebugScreenPrintf("VFPU=OK | GX Draws:%u Vtx:%u | eDRAM:%uK | JKernel:%uK f_pc:%u",
+    pspDebugScreenSetXY(1, 1);
+    pspDebugScreenPrintf("Draws:%u Vtx:%u | eDRAM:%uK | Heap:%uK | Tick:%u",
                          draws, verts, vramFree / 1024, heapFree / 1024, coreTicks);
 
-    pspDebugScreenSetTextColor(0x00E8E8E8u);
-    pspDebugScreenSetXY(1, 30);
-    pspDebugScreenPrintf("Stick(%d,%d) Cam(%d,%d) GC:%s",
-                         static_cast<int>(stickX), static_cast<int>(stickY),
-                         static_cast<int>(cstickX), static_cast<int>(cstickY), btnStr);
-
-    pspDebugScreenSetTextColor(0x00A0C8E0u);
+    pspDebugScreenSetTextColor(0x00D0E0F0u);
     pspDebugScreenSetXY(1, 32);
-    pspDebugScreenPrintf("Stick/D-Pad: Orbit | L/R: Zoom | Start+Select: Toggle HUD | HOME: Exit");
+    pspDebugScreenPrintf("Stick(%d,%d) GC:%s | Start+Select: Hide HUD",
+                         static_cast<int>(stickX), static_cast<int>(stickY), btnStr);
 }
 
 void tp_psp_hud_tick_frame(void) {

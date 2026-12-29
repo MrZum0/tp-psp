@@ -485,4 +485,11 @@ MtxPtr MTXGetStackPtr(const MtxStack* sPtr) {
     return sPtr ? sPtr->stackPtr : nullptr;
 }
 
+/* --- Paired-Single Vector Aliases (backed by our Rust Allegrex VFPU implementations) --- */
+void PSVECNormalize(const Vec* src, Vec* unit) { C_VECNormalize(src, unit); }
+f32 PSVECMag(const Vec* v) { return C_VECMag(v); }
+f32 PSVECSquareMag(const Vec* v) { return C_VECSquareMag(v); }
+f32 PSVECDistance(const Vec* a, const Vec* b) { return C_VECDistance(a, b); }
+f32 PSVECSquareDistance(const Vec* a, const Vec* b) { return C_VECSquareDistance(a, b); }
+
 } // extern "C"

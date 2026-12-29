@@ -13,6 +13,7 @@
 #include <dolphin/os.h>
 #include <dusk/os.h>
 
+#include <pspdebug.h>
 #include <pspiofilemgr.h>
 #include <pspkernel.h>
 #include <psprtc.h>
@@ -41,6 +42,28 @@ SceUID g_logFd = -1;
 bool g_osInited = false;
 OSThread g_mainThread{};
 
+constexpr int kMaxTrackedThreads = 16;
+struct TrackedThread {
+    SceUID thid;
+    OSThread* ost;
+};
+TrackedThread g_threads[kMaxTrackedThreads]{};
+
+void register_thread(SceUID thid, OSThread* ost) {
+    for (int i = 0; i < kMaxTrackedThreads; ++i) {
+        if (g_threads[i].thid == thid) { g_threads[i].ost = ost; return; }
+    }
+    for (int i = 0; i < kMaxTrackedThreads; ++i) {
+        if (g_threads[i].thid == 0) { g_threads[i] = {thid, ost}; return; }
+    }
+}
+
+void unregister_thread(SceUID thid) {
+    for (int i = 0; i < kMaxTrackedThreads; ++i) {
+        if (g_threads[i].thid == thid) { g_threads[i] = {0, nullptr}; return; }
+    }
+}
+
 void log_write_raw(const char* text) {
     if (!text) return;
     if (g_logFd < 0) {
@@ -63,8 +86,11 @@ int psp_thread_entry(SceSize /*args*/, void* argp) {
     void* param = t->arg;
     OSThread* ost = t->osThread;
     delete t;
+    const SceUID self = sceKernelGetThreadId();
+    register_thread(self, ost);
     void* ret = fn ? fn(param) : nullptr;
     if (ost) ost->val = ret;
+    unregister_thread(self);
     return 0;
 }
 
@@ -78,32 +104,35 @@ void OSInit(void) {
     if (g_osInited) return;
     g_osInited = true;
     g_bootTimeUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+    g_mainThread.priority = 16;
+    register_thread(sceKernelGetThreadId(), &g_mainThread);
 
-    // Probe usable malloc heap on PSP while reserving >= 6 MiB headroom for
-    // TPTX/TPPK tables, GU vertex buffers, audio buffers, and C++ STL.
-    // Note: PSP_HEAP_SIZE_KB(-2048) claims user RAM into newlib's malloc pool
-    // before main(), so we probe malloc() directly rather than sceKernelMaxFreeMemSize().
-    const size_t headroomBytes = 6 * 1024 * 1024;
+    // Probe usable malloc heap on PSP while reserving >= 13.5 MiB headroom on 64 MiB PSP
+    // (for 10 MiB Virtual ARAM + TPPK/TPTX indices + GU fallback + STL), or 5 MiB on 32 MiB PSP-1000.
+    const size_t headroomPasses[] = { 13 * 1024 * 1024 + 512 * 1024, 5 * 1024 * 1024 };
     const size_t candidates[] = {
         22 * 1024 * 1024,
+        20 * 1024 * 1024,
+        18 * 1024 * 1024,
         16 * 1024 * 1024,
         12 * 1024 * 1024,
         8 * 1024 * 1024,
         4 * 1024 * 1024,
     };
     size_t target = 0;
-    for (size_t cand : candidates) {
-        void* probeHeadroom = std::malloc(headroomBytes);
-        if (!probeHeadroom) {
-            continue;
+    for (size_t headroomBytes : headroomPasses) {
+        for (size_t cand : candidates) {
+            void* probeHeadroom = std::malloc(headroomBytes);
+            if (!probeHeadroom) continue;
+            void* probeArena = std::malloc(cand);
+            std::free(probeHeadroom);
+            if (probeArena) {
+                g_arenaBase = probeArena;
+                target = cand;
+                break;
+            }
         }
-        void* probeArena = std::malloc(cand);
-        std::free(probeHeadroom);
-        if (probeArena) {
-            g_arenaBase = probeArena;
-            target = cand;
-            break;
-        }
+        if (g_arenaBase) break;
     }
     if (!g_arenaBase) {
         target = 2 * 1024 * 1024;
@@ -191,14 +220,24 @@ BOOL OSDisableInterrupts(void) { return TRUE; }
 BOOL OSEnableInterrupts(void) { return TRUE; }
 BOOL OSRestoreInterrupts(BOOL level) { return level; }
 
-OSThread* OSGetCurrentThread(void) { return &g_mainThread; }
+OSThread* OSGetCurrentThread(void) {
+    const SceUID self = sceKernelGetThreadId();
+    for (int i = 0; i < kMaxTrackedThreads; ++i) {
+        if (g_threads[i].thid == self && g_threads[i].ost) {
+            return g_threads[i].ost;
+        }
+    }
+    return &g_mainThread;
+}
 
 BOOL OSCreateThread(OSThread* thread, void* (*func)(void*), void* param, void* /*stack*/,
                     u32 stackSize, OSPriority priority, u16 /*attr*/) {
     if (!thread || !func) return FALSE;
     std::memset(thread, 0, sizeof(OSThread));
     thread->priority = priority;
-    const int pspPrio = 0x20 + (priority < 32 ? priority : 31);
+    int pspPrio = 0x18 + (priority < 32 ? priority : 31);
+    if (pspPrio < 0x14) pspPrio = 0x14;
+    if (pspPrio > 0x40) pspPrio = 0x40;
     const int sz = stackSize < 0x10000 ? 0x10000 : static_cast<int>(stackSize);
     SceUID thid = sceKernelCreateThread("tp_worker", psp_thread_entry, pspPrio, sz,
                                         PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
@@ -216,6 +255,8 @@ s32 OSResumeThread(OSThread* thread) {
     if (thid >= 0 && tramp) {
         thread->specific[1] = nullptr;
         sceKernelStartThread(thid, sizeof(tramp), &tramp);
+        // Yield briefly so worker threads (JKRDecomp/JKRAram/mDoDvdThd) initialize their queues
+        sceKernelDelayThread(1000);
     }
     return 1;
 }
@@ -233,30 +274,58 @@ BOOL OSJoinThread(OSThread* thread, void** val) {
 }
 void OSSetCurrentThreadName(const char* /*name*/) {}
 
+/* Recursive Dolphin OSMutex backed by a PSP semaphore + owner thread ID + depth counter.
+ * Dolphin's JKRHeap / JKRArchive / mDoDvdThd require recursive mutex semantics! */
 void OSInitMutex(OSMutex* mutex) {
     if (!mutex) return;
     std::memset(mutex, 0, sizeof(OSMutex));
     const SceUID sema = sceKernelCreateSema("tp_mtx", 0, 1, 1, nullptr);
     mutex->thread = reinterpret_cast<OSThread*>(static_cast<intptr_t>(sema));
+    mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(-1)); // owner SceUID
+    mutex->count = 0;
 }
 
 void OSLockMutex(OSMutex* mutex) {
     if (!mutex) return;
+    const SceUID self = sceKernelGetThreadId();
+    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->queue.head));
+    if (owner == self) {
+        ++mutex->count;
+        return;
+    }
     const SceUID sema = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
     if (sema >= 0) sceKernelWaitSema(sema, 1, nullptr);
+    mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(self));
+    mutex->count = 1;
 }
 
 void OSUnlockMutex(OSMutex* mutex) {
     if (!mutex) return;
+    const SceUID self = sceKernelGetThreadId();
+    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->queue.head));
+    if (owner != self) return;
+    if (--mutex->count > 0) return;
+    mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(-1));
     const SceUID sema = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
     if (sema >= 0) sceKernelSignalSema(sema, 1);
 }
 
 BOOL OSTryLockMutex(OSMutex* mutex) {
     if (!mutex) return FALSE;
+    const SceUID self = sceKernelGetThreadId();
+    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->queue.head));
+    if (owner == self) {
+        ++mutex->count;
+        return TRUE;
+    }
     const SceUID sema = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
     if (sema < 0) return FALSE;
-    return sceKernelPollSema(sema, 1) >= 0 ? TRUE : FALSE;
+    if (sceKernelPollSema(sema, 1) >= 0) {
+        mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(self));
+        mutex->count = 1;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 void OSInitCond(OSCond* cond) {
@@ -269,8 +338,13 @@ void OSWaitCond(OSCond* /*cond*/, OSMutex* mutex) {
 }
 void OSSignalCond(OSCond* /*cond*/) {}
 
+static SceUID g_mqSema = -1;
+
 void OSInitMessageQueue(OSMessageQueue* mq, OSMessage* msgArray, s32 msgCount) {
     if (!mq) return;
+    if (g_mqSema < 0) {
+        g_mqSema = sceKernelCreateSema("tp_mq", 0, 1, 1, nullptr);
+    }
     std::memset(mq, 0, sizeof(OSMessageQueue));
     mq->msgArray = msgArray;
     mq->msgCount = msgCount;
@@ -278,30 +352,53 @@ void OSInitMessageQueue(OSMessageQueue* mq, OSMessage* msgArray, s32 msgCount) {
 
 BOOL OSSendMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
-    while (mq->usedCount >= mq->msgCount) {
+    for (;;) {
+        if (g_mqSema >= 0) sceKernelWaitSema(g_mqSema, 1, nullptr);
+        if (mq->usedCount < mq->msgCount) {
+            const s32 idx = (mq->firstIndex + mq->usedCount) % mq->msgCount;
+            mq->msgArray[idx] = msg;
+            mq->usedCount++;
+            if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+            return TRUE;
+        }
+        if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
         sceKernelDelayThread(500);
     }
-    const s32 idx = (mq->firstIndex + mq->usedCount) % mq->msgCount;
-    mq->msgArray[idx] = msg;
-    mq->usedCount++;
-    return TRUE;
 }
 
 BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
-    while (mq->usedCount <= 0) {
+    for (;;) {
+        if (g_mqSema >= 0) sceKernelWaitSema(g_mqSema, 1, nullptr);
+        if (mq->usedCount > 0) {
+            if (msg) *msg = mq->msgArray[mq->firstIndex];
+            mq->firstIndex = (mq->firstIndex + 1) % mq->msgCount;
+            mq->usedCount--;
+            if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+            return TRUE;
+        }
+        if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
         sceKernelDelayThread(500);
     }
-    if (msg) *msg = mq->msgArray[mq->firstIndex];
-    mq->firstIndex = (mq->firstIndex + 1) % mq->msgCount;
-    mq->usedCount--;
-    return TRUE;
 }
 
 BOOL OSJamMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
-    return OSSendMessage(mq, msg, flags);
+    if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
+    for (;;) {
+        if (g_mqSema >= 0) sceKernelWaitSema(g_mqSema, 1, nullptr);
+        if (mq->usedCount < mq->msgCount) {
+            mq->firstIndex = (mq->firstIndex + mq->msgCount - 1) % mq->msgCount;
+            mq->msgArray[mq->firstIndex] = msg;
+            mq->usedCount++;
+            if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+            return TRUE;
+        }
+        if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+        if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
+        sceKernelDelayThread(500);
+    }
 }
 
 void OSReport(const char* fmt, ...) {
@@ -322,9 +419,61 @@ void OSPanic(const char* file, int line, const char* fmt, ...) {
     va_end(ap);
     std::snprintf(full, sizeof(full), "[PANIC] %s:%d: %s\n", file ? file : "?", line, buf);
     log_write_raw(full);
-    sceKernelDelayThread(3000000);
-    sceKernelExitGame();
-    for (;;) { sceKernelDelayThread(100000); }
+    pspDebugScreenInit();
+    pspDebugScreenSetTextColor(0xFF4040FF);
+    pspDebugScreenPrintf("\n  === TWILIGHT PRINCESS PSP DIAGNOSTIC PANIC ===\n\n");
+    pspDebugScreenSetTextColor(0xFFFFFFFF);
+    pspDebugScreenPrintf("  Location: %s:%d\n", file ? file : "unknown", line);
+    pspDebugScreenPrintf("  Message:  %s\n\n", buf);
+    pspDebugScreenPrintf("  Full log saved to tp_psp.log.\n");
+    pspDebugScreenPrintf("  Press HOME to exit.\n");
+    for (;;) {
+        sceKernelDelayThread(100000);
+    }
+}
+
+/* --- Additional Dolphin OS / Thread / Alarm / PPC / MIPS32 Atomic Support --- */
+OSTime OSGetSystemTime(void) { return OSGetTime(); }
+OSTime OSGetNativeTime(void) { return OSGetTime(); }
+void OSCreateAlarm(OSAlarm* alarm) { if (alarm) std::memset(alarm, 0, sizeof(OSAlarm)); }
+void OSSetAlarm(OSAlarm* /*alarm*/, OSTime /*tick*/, OSAlarmHandler /*handler*/) {}
+void OSCancelAlarm(OSAlarm* /*alarm*/) {}
+void OSDetachThread(OSThread* /*thread*/) {}
+s32 OSDisableScheduler(void) { return 0; }
+s32 OSEnableScheduler(void) { return 0; }
+OSContext* OSGetCurrentContext(void) {
+    static OSContext ctx{};
+    return &ctx;
+}
+BOOL OSGetResetSwitchState(void) { return FALSE; }
+u32 OSGetStackPointer(void) {
+    u32 sp = 0;
+    __asm__ volatile("move %0, $sp" : "=r"(sp));
+    return sp;
+}
+OSPriority OSGetThreadPriority(OSThread* thread) { return thread ? thread->priority : 16; }
+void OSInitThreadQueue(OSThreadQueue* queue) { if (queue) std::memset(queue, 0, sizeof(OSThreadQueue)); }
+BOOL OSIsThreadTerminated(OSThread* /*thread*/) { return FALSE; }
+void OSSetSaveRegion(void* /*start*/, void* /*end*/) {}
+OSSwitchThreadCallback OSSetSwitchThreadCallback(OSSwitchThreadCallback /*cb*/) { return nullptr; }
+void OSSleepThread(OSThreadQueue* /*queue*/) { sceKernelDelayThread(1000); }
+void OSWakeupThread(OSThreadQueue* /*queue*/) {}
+void LCEnable(void) {}
+void LCDisable(void) {}
+void PPCSync(void) { __asm__ volatile("sync" ::: "memory"); }
+
+/* Interrupt-safe 64-bit atomics for Allegrex MIPS32 (no native 64-bit LL/SC) */
+uint64_t __atomic_load_8(const volatile void* mem, int /*model*/) {
+    const unsigned int intr = sceKernelCpuSuspendIntr();
+    const uint64_t val = *reinterpret_cast<const volatile uint64_t*>(mem);
+    sceKernelCpuResumeIntr(intr);
+    return val;
+}
+
+void __atomic_store_8(volatile void* mem, uint64_t val, int /*model*/) {
+    const unsigned int intr = sceKernelCpuSuspendIntr();
+    *reinterpret_cast<volatile uint64_t*>(mem) = val;
+    sceKernelCpuResumeIntr(intr);
 }
 
 u32 OSGetConsoleType(void) { return OS_CONSOLE_RETAIL1; }
