@@ -280,8 +280,8 @@ pub fn write_tptx(out_path: &Path, textures: &[ConvertedPspTexture]) -> Result<u
     Ok(written as u64)
 }
 
-/// Encode an RGB/RGBA image buffer into a spec-compliant PNG file using `flate2` + `crc32fast`.
-fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+/// Encode an RGBA image buffer into spec-compliant PNG bytes using `flate2` + `crc32fast`.
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -312,7 +312,11 @@ fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(
     let idat = z.finish()?;
     write_chunk(&mut out, b"IDAT", &idat);
     write_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
 
+fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let out = encode_png_rgba(width, height, rgba)?;
     fs::write(path, out)?;
     Ok(())
 }
@@ -373,30 +377,301 @@ pub fn generate_psp_xmb_art(icon_path: &Path, pic1_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write default `controls.ini` (compatible with `pad_psp.cpp` and modeled on `oot-PSP`).
-pub fn write_default_controls_ini(path: &Path) -> Result<()> {
-    let contents = "\
+/// Write customizable `controls.ini` (compatible with `pad_psp.cpp` and modeled on `oot-PSP`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ControlsConfig {
+    pub cross: String,
+    pub circle: String,
+    pub square: String,
+    pub triangle: String,
+    pub ltrigger: String,
+    pub rtrigger: String,
+    pub select: String,
+    pub start: String,
+    pub deadzone: u8,
+    pub dpad_camera: bool,
+    pub invert_cam_x: bool,
+    pub invert_cam_y: bool,
+}
+
+impl Default for ControlsConfig {
+    fn default() -> Self {
+        Self {
+            cross: "A".into(),
+            circle: "B".into(),
+            square: "X".into(),
+            triangle: "Y".into(),
+            ltrigger: "L".into(),
+            rtrigger: "R".into(),
+            select: "Z".into(),
+            start: "Start".into(),
+            deadzone: 18,
+            dpad_camera: true,
+            invert_cam_x: false,
+            invert_cam_y: false,
+        }
+    }
+}
+
+pub fn write_controls_ini(path: &Path, cfg: &ControlsConfig) -> Result<()> {
+    let contents = format!(
+        "\
 # Twilight Princess PSP Controls Configuration
 # Actions: A, B, X, Y, L, R, Z, Start
-cross = A
-circle = B
-square = X
-triangle = Y
-ltrigger = L
-rtrigger = R
-select = Z
-start = Start
+cross = {}
+circle = {}
+square = {}
+triangle = {}
+ltrigger = {}
+rtrigger = {}
+select = {}
+start = {}
 
 # Analog stick circular deadzone (0..64)
-deadzone = 18
+deadzone = {}
 
 # 1 = D-Pad controls GameCube C-Stick camera (hold Select + D-Pad for GC D-Pad)
 # 0 = D-Pad maps directly to GameCube D-Pad
-dpad_camera = 1
-invert_cam_x = 0
-invert_cam_y = 0
-";
+dpad_camera = {}
+invert_cam_x = {}
+invert_cam_y = {}
+",
+        cfg.cross,
+        cfg.circle,
+        cfg.square,
+        cfg.triangle,
+        cfg.ltrigger,
+        cfg.rtrigger,
+        cfg.select,
+        cfg.start,
+        cfg.deadzone.min(64),
+        if cfg.dpad_camera { 1 } else { 0 },
+        if cfg.invert_cam_x { 1 } else { 0 },
+        if cfg.invert_cam_y { 1 } else { 0 },
+    );
     fs::write(path, contents)?;
+    Ok(())
+}
+
+pub fn write_controls_guide_txt(path: &Path, cfg: &ControlsConfig) -> Result<()> {
+    let dpad_desc = if cfg.dpad_camera {
+        "Camera Orbit (GameCube C-Stick)  |  Hold Select + D-Pad = GameCube D-Pad (Map / Midna)"
+    } else {
+        "GameCube D-Pad (Map / Midna / Quick Actions)"
+    };
+    let text = format!(
+        "\
+========================================================================
+  THE LEGEND OF ZELDA: TWILIGHT PRINCESS (PSP PORT) — CONTROLS GUIDE
+========================================================================
+
+  [ L Trigger: {l:<5} ]                              [ R Trigger: {r:<5} ]
+  +--------------------------------------------------------------------+
+  |                                                                    |
+  |     [Up]                                             ( /\\: {tri:<5} ) |
+  | [Lt]    [Rt]          +----------------------+     ( []: {sq:<5} )   |
+  |    [Down]             |    480 x 272 PSP     |       ( O: {cir:<5} )   |
+  |                       |   TWILIGHT PRINCESS  |     ( X: {crs:<5} )     |
+  |   ( Analog )          +----------------------+                     |
+  |    Movement            [Select:{sel:<5}] [Start:{st:<5}]                |
+  +--------------------------------------------------------------------+
+
+1. ACTIVE BUTTON MAPPING (from your controls.ini)
+------------------------------------------------------------------------
+  PSP Control          GameCube Button     In-Game Role (Twilight Princess)
+  ----------------------------------------------------------------------
+  Analog Nub           Main Control Stick  Move Link / Wolf Link / Epona / Aim
+  Cross (X)            {crs:<18}  Action / Talk / Roll / Climb / Dash (Wolf)
+  Circle (O)           {cir:<18}  Sword Slash / Spin Attack / Bite (Wolf)
+  Square ([])          {sq:<18}  Equipped Item Slot X / Dig (Wolf)
+  Triangle (/\\)        {tri:<18}  Equipped Item Slot Y / Sense (Wolf)
+  L Trigger            {l:<18}  Z-Target / Lock-On / Center Camera
+  R Trigger            {r:<18}  Shield / Crouch / Iron Boots / Crawl
+  Select               {sel:<18}  Z Button (Call Midna / Transform / Hints)
+  Start                {st:<18}  Pause / Inventory / Item Assignment / Save
+  D-Pad                {dpad_desc}
+
+2. CAMERA CONTROL TIPS (SINGLE-STICK PSP ADAPTATION)
+------------------------------------------------------------------------
+  * Free Camera Orbit: Use the PSP D-Pad to rotate and pitch the camera
+    (mapped directly to the GameCube C-Stick).
+  * Instant Snap-Behind: Tap L Trigger while not locking onto an enemy
+    to immediately center the camera behind Link.
+  * GameCube D-Pad Shortcuts (Minimap Toggle / Midna Advice): Hold Select
+    and press any D-Pad direction (Up/Down/Left/Right).
+  * First-Person Look: Press D-Pad Up while standing still or target with
+    bow/slingshot/clawshot; aim smoothly with the PSP Analog Nub.
+
+3. COMBAT & WOLF LINK QUICK REFERENCE
+------------------------------------------------------------------------
+  * Lock-On & Sidestep : Hold L Trigger + Analog Left/Right + Cross to dodge
+  * Shield Bash        : Hold L Trigger + R Trigger + Cross (when unlocked)
+  * Spin Attack        : Hold Circle then release (or rotate Analog + Circle)
+  * Wolf Sense         : Press Triangle (or assigned Y slot) as Wolf Link
+  * Wolf Dig           : Press Square (or assigned X slot) on soft ground
+  * Midna Jump         : Hold L Trigger near a jump prompt + Cross
+
+4. PSP SYSTEM SHORTCUTS
+------------------------------------------------------------------------
+  * Start + Select     : Toggle Live PSP Performance HUD
+                         (FPS, GX Draw Calls, Vertices, State Skips, eDRAM)
+  * HOME / PS Button   : Open PSP System Menu / Exit safely to XMB
+
+5. CUSTOMIZING CONTROLS
+------------------------------------------------------------------------
+  Edit `controls.ini` in the same folder as EBOOT.PBP (or use the Controls
+  tab inside the Twilight Princess PSP Porter app before exporting).
+  Current deadzone: {dz} | D-Pad Camera: {dc} | Invert Cam X/Y: {ix}/{iy}
+",
+        l = cfg.ltrigger,
+        r = cfg.rtrigger,
+        tri = cfg.triangle,
+        sq = cfg.square,
+        cir = cfg.circle,
+        crs = cfg.cross,
+        sel = cfg.select,
+        st = cfg.start,
+        dpad_desc = dpad_desc,
+        dz = cfg.deadzone,
+        dc = if cfg.dpad_camera { "ON" } else { "OFF" },
+        ix = if cfg.invert_cam_x { "ON" } else { "OFF" },
+        iy = if cfg.invert_cam_y { "ON" } else { "OFF" },
+    );
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// Render a clean-room square app icon into RGBA bytes.
+pub fn render_square_app_icon_rgba(size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let corner_r = s * 0.22;
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            // Smooth macOS squircle-like rounded rect alpha mask
+            let dx = (fx - s * 0.5).abs() - (s * 0.5 - corner_r);
+            let dy = (fy - s * 0.5).abs() - (s * 0.5 - corner_r);
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - corner_r;
+            let alpha = (0.5 - dist).clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+
+            let nx = fx / s;
+            let ny = fy / s;
+            let radial = ((nx - 0.5).powi(2) + (ny - 0.56).powi(2)).sqrt();
+            let glow = (1.0 - radial * 1.9).clamp(0.0, 1.0);
+
+            // Deep Twilight Indigo -> Warm Dusk Amber backdrop
+            let mut r = 16.0 + 42.0 * ny + 185.0 * glow * glow;
+            let mut g = 20.0 + 38.0 * ny + 145.0 * glow * glow;
+            let mut b = 44.0 + 48.0 * (1.0 - ny) + 46.0 * glow;
+
+            // Crisp golden outer border ring
+            if dist > -s * 0.032 && dist <= -s * 0.01 {
+                r = 228.0;
+                g = 186.0;
+                b = 84.0;
+            }
+
+            // Three geometric golden triangles (clean-room Twilight crest)
+            let in_tri = |cx: f32, cy: f32, h: f32| -> bool {
+                let dty = ny - cy;
+                if dty < 0.0 || dty > h { return false; }
+                let half_w = (dty / h) * (h * 0.58);
+                (nx - cx).abs() <= half_w
+            };
+            if in_tri(0.50, 0.20, 0.28)
+                || in_tri(0.338, 0.50, 0.28)
+                || in_tri(0.662, 0.50, 0.28)
+            {
+                let shade = 0.86 + 0.14 * (1.0 - ny);
+                r = 252.0 * shade;
+                g = 214.0 * shade;
+                b = 82.0 * shade;
+            }
+
+            // Subtle PSP pill silhouette accent bar at bottom
+            let pill_y = (ny - 0.845).abs();
+            let pill_x = (nx - 0.50).abs();
+            if pill_y < 0.022 && pill_x < 0.18 {
+                r = 128.0;
+                g = 224.0;
+                b = 255.0;
+            }
+
+            let o = ((y * size + x) * 4) as usize;
+            rgba[o] = r.clamp(0.0, 255.0) as u8;
+            rgba[o + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[o + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[o + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgba
+}
+
+/// Generate a high-resolution clean-room square app icon PNG (for macOS .icns, Linux desktop, Windows .ico).
+pub fn generate_square_app_icon_png(path: &Path, size: u32) -> Result<()> {
+    let rgba = render_square_app_icon_rgba(size);
+    write_png_rgba(path, size, size, &rgba)?;
+    Ok(())
+}
+
+/// Write a standard multi-resolution Apple macOS `.icns` icon container (PNG chunks, macOS 10.8+).
+pub fn write_macos_icns(icns_path: &Path) -> Result<()> {
+    // (OSType, pixel_size): standard Apple ICNS PNG icon types including Retina @2x slots
+    let entries: &[(&[u8; 4], u32)] = &[
+        (b"icp4", 16),
+        (b"icp5", 32),
+        (b"ic11", 32),
+        (b"icp6", 64),
+        (b"ic12", 64),
+        (b"ic07", 128),
+        (b"ic08", 256),
+        (b"ic13", 256),
+        (b"ic09", 512),
+        (b"ic14", 512),
+        (b"ic10", 1024),
+    ];
+
+    let mut body = Vec::new();
+    for (tag, sz) in entries {
+        let rgba = render_square_app_icon_rgba(*sz);
+        let png = encode_png_rgba(*sz, *sz, &rgba)?;
+        let chunk_len = (8 + png.len()) as u32;
+        body.extend_from_slice(*tag);
+        body.extend_from_slice(&chunk_len.to_be_bytes());
+        body.extend_from_slice(&png);
+    }
+
+    let total_len = (8 + body.len()) as u32;
+    let mut icns = Vec::with_capacity(total_len as usize);
+    icns.extend_from_slice(b"icns");
+    icns.extend_from_slice(&total_len.to_be_bytes());
+    icns.extend_from_slice(&body);
+    fs::write(icns_path, icns)?;
+    Ok(())
+}
+
+/// Write a minimal Windows `.ico` containing an embedded 256x256 PNG (supported since Windows Vista).
+pub fn write_windows_ico_from_png(png_256_path: &Path, ico_path: &Path) -> Result<()> {
+    let png = fs::read(png_256_path)?;
+    let mut ico = Vec::with_capacity(22 + png.len());
+    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // ICONDIR: reserved=0, type=1(ICO), count=1
+    ico.push(0); // width 0 => 256
+    ico.push(0); // height 0 => 256
+    ico.push(0); // color count
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes()); // offset of PNG payload
+    ico.extend_from_slice(&png);
+    fs::write(ico_path, ico)?;
     Ok(())
 }
 

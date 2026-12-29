@@ -27,6 +27,15 @@ backend inspired by and integrating with the following open-source projects:
      RAM fallback, deterministic host-side texture format/swizzle conversion,
      applied GU-state caching, and runtime telemetry counters. No source code
      from `shim80/dusklight-psp` was copied into this repository.
+6. **Desktop GUI Dependencies (`egui` / `eframe` / `rfd`)** (MIT / Apache-2.0)
+   - Used by `desktop-gui` to provide native graphical installers/converters
+     for Linux and Windows (macOS uses native Apple SwiftUI + AppKit).
+
+## AI Assistance Disclosure
+
+Significant portions of this repository were authored with AI coding assistance
+(Google Antigravity / Gemini) under human direction and review. See the
+AI Assistance Disclaimer in `README.md` for full scope and verification status.
 
 ## Commercial Asset Policy
 

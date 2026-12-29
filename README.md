@@ -1,8 +1,24 @@
 # `tp-psp` — Twilight Princess (GameCube) to Sony PSP Porting Tool
 
-A native **Apple Silicon macOS (`arm64`)** porting toolkit, Rust Allegrex VFPU acceleration library, and Sony PSP hardware backend that takes a legally obtained GameCube ROM of *The Legend of Zelda: Twilight Princess* (`GZ2E01` / `GZ2P01` / `GZ2J01`), optimizes and packages its assets for PSP Memory Stick & 2 MiB eDRAM, cross-compiles the PSP runtime from [`TwilitRealm/dusklight`](https://github.com/TwilitRealm/dusklight) + [`AndrewAltimit/rust-psp`](https://github.com/AndrewAltimit/rust-psp), and emits a ready-to-deploy `PSP/GAME/TP_PSP/` folder (and optional `.zip` archive).
+A cross-platform desktop installer/converter (**native Apple Silicon macOS `.app` / `.dmg`**, **Linux GUI + CLI**, and **Windows GUI + Installer + CLI**), Rust Allegrex VFPU acceleration library, and Sony PSP hardware backend that takes a legally obtained GameCube ROM of *The Legend of Zelda: Twilight Princess* (`GZ2E01` / `GZ2P01` / `GZ2J01`), optimizes and packages its assets for PSP Memory Stick & 2 MiB eDRAM, cross-compiles the PSP runtime from [`TwilitRealm/dusklight`](https://github.com/TwilitRealm/dusklight) + [`AndrewAltimit/rust-psp`](https://github.com/AndrewAltimit/rust-psp), and emits a ready-to-deploy `PSP/GAME/TP_PSP/` folder (and optional `.zip` archive).
+
+> **AI Assistance Disclaimer:** Significant portions of this repository — including the desktop GUI applications, Rust host asset-conversion pipeline, Rust PSP VFPU acceleration crate, Sony PSP Dolphin/GU hardware backend, packaging scripts, and documentation — were designed and written with **AI coding assistance** (Google Antigravity / Gemini) under human direction. While the host tool, unit tests, synthetic GameCube ROM pipeline, Rust `mipsel-sony-psp` VFPU code generation, and Dusklight core cross-compilation into `EBOOT.PBP` have been locally built and verified, full retail-ROM playthrough behavior on physical PSP hardware and PPSSPP has **not** yet been certified end-to-end. Please review code carefully, treat this as an active experimental project, and note that upstream [`TwilitRealm/dusklight`](https://github.com/TwilitRealm/dusklight) does not accept primarily AI-generated pull requests.
 
 > **Commercial Asset Policy:** This repository contains **zero** copyrighted Nintendo assets, ROM dumps, or artwork. You must supply your own GameCube `.iso`, `.gcm`, or `.ciso` dump of *Twilight Princess*.
+
+---
+
+## Desktop Applications (macOS, Linux, Windows)
+
+Every platform includes an intuitive graphical installer/converter featuring drag-and-drop GameCube ROM detection, hardware profile selection (`PSP Slim/3000/PPSSPP 64 MB`, `PSP-1000 Fat 32 MB`, `PPSSPP HQ`), live progress logging, an **interactive visual PSP Controls Guide & `controls.ini` remapper**, and a one-click `EBOOT.PBP` / `TPPK` verifier:
+
+| Platform | Desktop Application | Packaging / Build Script |
+|---|---|---|
+| **macOS (Apple Silicon `arm64`)** | Native SwiftUI + AppKit `Twilight Princess PSP Porter.app` + `.dmg` (bundles `tp-psp` & prebuilt `EBOOT.PBP`) | [`scripts/build-macos-app.sh`](scripts/build-macos-app.sh) |
+| **Linux (`x86_64` / `aarch64`)** | Native Rust GUI (`tp-psp-gui`) + CLI (`tp-psp`) + `.desktop` launcher & `.tar.gz` bundle | [`scripts/package-linux.sh`](scripts/package-linux.sh) |
+| **Windows (`x86_64`)** | Native Rust GUI (`tp-psp-gui.exe`) + CLI (`tp-psp.exe`) + Portable `.zip` + Inno Setup `.exe` installer | [`scripts/package-windows.ps1`](scripts/package-windows.ps1) & [`installers/windows/tp-psp.iss`](installers/windows/tp-psp.iss) |
+
+For the complete PSP button mapping, single-stick camera tips, Wolf Link/Midna controls, and `controls.ini` reference, see **[docs/CONTROLS.md](docs/CONTROLS.md)** (also built directly into the desktop app's **Controls Guide** tab and exported into every ported `TP_PSP/CONTROLS_GUIDE.txt`).
 
 ---
 
@@ -10,17 +26,29 @@ A native **Apple Silicon macOS (`arm64`)** porting toolkit, Rust Allegrex VFPU a
 
 ```text
 tp-psp/
-├── host-tool/                  # Native Apple Silicon (aarch64-apple-darwin) Rust CLI (`tp-psp`)
+├── apps/macos/                 # Native Apple Silicon macOS SwiftUI + AppKit app bundle sources
+│   ├── TwilightPrincessPSPPorter.swift
+│   └── Info.plist
+├── desktop-gui/                # Cross-platform Rust GUI (`tp-psp-gui`) for Linux, Windows, and macOS
+│   ├── Cargo.toml
+│   └── src/main.rs             # Drag-and-drop installer, interactive PSP controller diagram, remapper, verifier
+├── docs/
+│   └── CONTROLS.md             # Full Twilight Princess PSP Controls Guide (Human/Wolf Link, camera, HUD, controls.ini)
+├── host-tool/                  # Cross-platform Rust library (`tp_psp`) & CLI (`tp-psp`)
 │   └── src/
+│       ├── lib.rs              # Shared library API powering CLI + all desktop GUI apps
 │       ├── gcm.rs              # GameCube ISO / GCM / CISO reader, FST & main.dol parser
 │       ├── yaz0.rs             # Nintendo Yaz0 decompressor & compressor
 │       ├── rarc.rs             # GameCube RARC (.arc) archive parser & builder
 │       ├── gx_tex.rs           # GX -> PSP GU transcoder (CMPR->DXT1, 5650/5551/4444 + 16x8 swizzle)
 │       ├── audio_thp.rs        # GameCube .ast / .baa audio & .thp movie header indexer
-│       ├── pak.rs              # TPPK / TPDL / TPTX writers, clean-room PNG XMB art & ZIP packager
-│       ├── builder.rs          # PSPDEV + Rust nightly cross-build driver & deep EBOOT.PBP verifier
+│       ├── pak.rs              # TPPK / TPDL / TPTX writers, procedural icons (PNG/ICO/ICNS), controls.ini & ZIP
+│       ├── builder.rs          # Cross-platform PSPDEV + Rust nightly build driver & deep EBOOT.PBP verifier
 │       ├── synth.rs            # Clean-room synthetic GameCube GZ2E01 ISO generator for E2E tests
-│       └── main.rs             # Multi-threaded (rayon) CLI: inspect | convert | build-runtime | port | verify | synth-rom
+│       └── main.rs             # Multi-threaded CLI: inspect | convert | build-runtime | port | verify | synth-rom | generate-icon
+├── installers/
+│   ├── linux/                  # Freedesktop `.desktop` entry & user-level `./install.sh`
+│   └── windows/                # Inno Setup 6 script (`tp-psp.iss`) for Windows x64 Setup `.exe`
 ├── psp-runtime/
 │   ├── CMakeLists.txt          # Cross-compiles Dusklight core + aurora-psp + dusk-psp + Rust VFPU -> EBOOT.PBP
 │   ├── rust-accel/             # Rust `mipsel-sony-psp` staticlib using AndrewAltimit/rust-psp `vfpu_asm!`
@@ -48,7 +76,10 @@ tp-psp/
 ├── patches/
 │   └── dusklight-psp-compat.patch  # Minimal 32-bit MIPS little-endian patch for upstream Dusklight
 └── scripts/
-    └── bootstrap-vendor.sh     # Shallow-clones upstream Dusklight, Aurora, and rust-psp into vendor/
+    ├── bootstrap-vendor.sh     # Shallow-clones upstream Dusklight, Aurora, and rust-psp into vendor/
+    ├── build-macos-app.sh      # Builds native Apple Silicon `.app` bundle + `.dmg` installer
+    ├── package-linux.sh        # Builds Linux GUI + CLI + `.desktop` + `.tar.gz` bundle
+    └── package-windows.ps1     # Builds Windows GUI + CLI + portable `.zip` + Inno Setup `.exe`
 ```
 
 ---
@@ -83,18 +114,51 @@ tp-psp/
 
 ## Quick Start
 
-### 1. Bootstrap upstream reference trees (`dusklight`, `aurora`, `rust-psp`)
+### Option A — Build & Run the Desktop GUI Apps
+
+#### macOS (Apple Silicon `arm64`) — Native SwiftUI `.app` & `.dmg`
+```bash
+# Optional: bootstrap upstream Dusklight/Aurora/rust-psp so EBOOT.PBP is bundled inside the .app
+./scripts/bootstrap-vendor.sh
+
+# Builds dist/macos/Twilight Princess PSP Porter.app and .dmg installer
+./scripts/build-macos-app.sh
+open "dist/macos/Twilight Princess PSP Porter.app"
+```
+
+#### Linux (`x86_64` / `aarch64`) — Native Rust GUI + Desktop Installer
+```bash
+# Debian/Ubuntu GUI prerequisites
+sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+# Build GUI, CLI, icon, .desktop file, and tarball in dist/linux/
+./scripts/package-linux.sh
+
+# Launch directly or install into ~/.local/share/applications
+./dist/linux/Twilight-Princess-PSP-Porter-linux-$(uname -m)/install.sh
+```
+
+#### Windows (`x86_64`) — Native Rust GUI + Portable ZIP + Setup `.exe`
+```powershell
+# Builds dist\windows\Twilight-Princess-PSP-Porter-windows-x64.zip
+# (and Setup .exe automatically if Inno Setup 6 ISCC.exe is installed)
+.\scripts\package-windows.ps1
+```
+
+### Option B — Command-Line Workflow (All Platforms)
+
+#### 1. Bootstrap upstream reference trees (`dusklight`, `aurora`, `rust-psp`)
 ```bash
 ./scripts/bootstrap-vendor.sh
 ```
 
-### 2. Build the native Apple Silicon `tp-psp` CLI
+#### 2. Build the `tp-psp` CLI
 ```bash
 cd host-tool
 cargo build --release
 ```
 
-### 3. Port your GameCube Twilight Princess ROM to PSP
+#### 3. Port your GameCube Twilight Princess ROM to PSP
 ```bash
 ./host-tool/target/release/tp-psp port /path/to/twilight_princess_gc.iso \
   -o ./dist \
@@ -127,6 +191,8 @@ tp-psp verify /tmp/tp_out/PSP/GAME/TP_PSP
 ---
 
 ## Default PSP Controls (`controls.ini`)
+
+> See **[docs/CONTROLS.md](docs/CONTROLS.md)** for the full illustrated Sony PSP controls guide, Human Link & Wolf Link combat breakdown, single-stick camera tips, Hidden Skills, and `controls.ini` remapping instructions (also built directly into the desktop app's **PSP Controls Guide** tab).
 
 | PSP Input | GameCube Action |
 |---|---|

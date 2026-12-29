@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Twilight Princess PSP Porter
+GenericName=GameCube to PSP Game Porter
+Comment=Port Zelda: Twilight Princess (GameCube) to Sony PSP with GUI & Controls Guide
+Exec=tp-psp-gui
+Icon=tp-psp-porter
+Terminal=false
+Categories=Game;Utility;
+Keywords=Zelda;Twilight Princess;PSP;GameCube;Dusklight;
+StartupNotify=true

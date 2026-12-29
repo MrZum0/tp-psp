@@ -22,34 +22,96 @@ pub struct BuiltRuntime {
     pub rust_accel_path: PathBuf,
 }
 
+#[cfg(windows)]
+const EXE_EXT: &str = ".exe";
+#[cfg(not(windows))]
+const EXE_EXT: &str = "";
+
+#[cfg(windows)]
+const PATH_SEP: &str = ";";
+#[cfg(not(windows))]
+const PATH_SEP: &str = ":";
+
 fn find_pspdev_bin() -> Result<PathBuf> {
+    let gxx = format!("psp-g++{EXE_EXT}");
     if let Ok(pspdev) = env::var("PSPDEV") {
         let bin = PathBuf::from(pspdev).join("bin");
-        if bin.join("psp-g++").is_file() {
+        if bin.join(&gxx).is_file() {
             return Ok(bin);
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        let bin = PathBuf::from(home).join("pspdev/bin");
-        if bin.join("psp-g++").is_file() {
-            return Ok(bin);
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = env::var(home_var) {
+            let bin = PathBuf::from(home).join("pspdev").join("bin");
+            if bin.join(&gxx).is_file() {
+                return Ok(bin);
+            }
         }
     }
-    for candidate in ["/opt/homebrew/opt/pspdev/bin", "/usr/local/pspdev/bin"] {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["C:\\pspdev\\bin", "C:\\msys64\\usr\\local\\pspdev\\bin"]
+    } else if cfg!(target_os = "macos") {
+        &["/opt/homebrew/opt/pspdev/bin", "/usr/local/pspdev/bin"]
+    } else {
+        &["/usr/local/pspdev/bin", "/opt/pspdev/bin"]
+    };
+    for candidate in candidates {
         let bin = PathBuf::from(candidate);
-        if bin.join("psp-g++").is_file() {
+        if bin.join(&gxx).is_file() {
             return Ok(bin);
         }
     }
     bail!(
         "PSPDEV toolchain (psp-g++, psp-cmake, pack-pbp, mksfoex) not found.\n\
-         Install PSPDEV for Apple Silicon macOS and export PSPDEV=~/pspdev."
+         Install PSPDEV and export PSPDEV (or pass --prebuilt-eboot <path/to/EBOOT.PBP>)."
     )
+}
+
+pub fn has_pspdev_toolchain() -> bool {
+    find_pspdev_bin().is_ok()
+}
+
+/// Locate a prebuilt `EBOOT.PBP` shipped inside the macOS .app bundle, Linux/Windows app folder,
+/// or local `psp-runtime/build/EBOOT.PBP`.
+pub fn find_bundled_eboot() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidates = [
+                // macOS .app: Contents/Resources/bin/tp-psp -> Contents/Resources/runtime/EBOOT.PBP
+                dir.join("../runtime/EBOOT.PBP"),
+                // macOS .app: Contents/MacOS/app -> Contents/Resources/runtime/EBOOT.PBP
+                dir.join("../Resources/runtime/EBOOT.PBP"),
+                // Linux / Windows portable folder next to executable
+                dir.join("runtime/EBOOT.PBP"),
+                dir.join("EBOOT.PBP"),
+            ];
+            for c in candidates {
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    if let Ok(root) = locate_repo_root(None) {
+        let built = root.join("psp-runtime/build/EBOOT.PBP");
+        if built.is_file() {
+            return Some(built);
+        }
+    }
+    None
 }
 
 fn extended_path(psp_bin: &Path) -> String {
     let cur = env::var("PATH").unwrap_or_default();
-    format!("{}:/opt/homebrew/bin:{cur}", psp_bin.display())
+    if cfg!(target_os = "macos") {
+        format!("{}{PATH_SEP}/opt/homebrew/bin{PATH_SEP}{cur}", psp_bin.display())
+    } else {
+        format!("{}{PATH_SEP}{cur}", psp_bin.display())
+    }
+}
+
+fn python_command() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
 }
 
 /// Locate the repository root containing `psp-runtime/`.
@@ -92,7 +154,7 @@ pub fn build_psp_runtime(
 
     // 1. Build Rust mipsel-sony-psp VFPU/DSP staticlib via build_psp_lib.py
     println!("[1/3] Building Rust PSP VFPU acceleration library (AndrewAltimit/rust-psp vfpu_asm!)...");
-    let status = Command::new("python3")
+    let status = Command::new(python_command())
         .arg(rust_accel_dir.join("build_psp_lib.py"))
         .arg(&rust_accel_lib)
         .env("PATH", &path_env)
@@ -105,7 +167,12 @@ pub fn build_psp_runtime(
     // 2. Configure & build Dusklight Core + aurora-psp + dusk-psp via psp-cmake + Ninja
     println!("[2/3] Cross-compiling Dusklight core + aurora-psp + dusk-psp (psp-g++ C++23, {jobs} jobs)...");
     if !build_dir.join("build.ninja").is_file() {
-        let cfg = Command::new(psp_bin.join("psp-cmake"))
+        let psp_cmake = if cfg!(windows) && psp_bin.join("psp-cmake.bat").is_file() {
+            psp_bin.join("psp-cmake.bat")
+        } else {
+            psp_bin.join("psp-cmake")
+        };
+        let cfg = Command::new(psp_cmake)
             .args([
                 "-S",
                 runtime_dir.to_str().unwrap(),
@@ -124,7 +191,7 @@ pub fn build_psp_runtime(
         }
     }
 
-    let bld = Command::new("cmake")
+    let bld = Command::new(format!("cmake{EXE_EXT}"))
         .args([
             "--build",
             build_dir.to_str().unwrap(),
@@ -153,7 +220,7 @@ pub fn build_psp_runtime(
     let pic1_path = build_dir.join("PIC1.PNG");
     generate_psp_xmb_art(&icon_path, &pic1_path)?;
 
-    let sfo_status = Command::new(psp_bin.join("mksfoex"))
+    let sfo_status = Command::new(psp_bin.join(format!("mksfoex{EXE_EXT}")))
         .args(["-d", "MEMSIZE=1", title, sfo_path.to_str().unwrap()])
         .env("PATH", &path_env)
         .status()
@@ -169,7 +236,7 @@ pub fn build_psp_runtime(
         fs::create_dir_all(parent)?;
     }
 
-    let pbp_status = Command::new(psp_bin.join("pack-pbp"))
+    let pbp_status = Command::new(psp_bin.join(format!("pack-pbp{EXE_EXT}")))
         .args([
             final_eboot.to_str().unwrap(),
             sfo_path.to_str().unwrap(),
@@ -196,7 +263,7 @@ pub fn build_psp_runtime(
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct VerificationReport {
     pub eboot_bytes: usize,
     pub sfo_title: String,

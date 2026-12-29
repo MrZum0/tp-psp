@@ -1,6 +1,7 @@
 # Build outputs
 /target/
 /host-tool/target/
+/desktop-gui/target/
 /psp-runtime/build/
 /psp-runtime/rust-accel/target/
 /psp-runtime/rust-accel/build/
