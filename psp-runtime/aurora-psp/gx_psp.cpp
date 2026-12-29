@@ -55,6 +55,8 @@ constexpr uint32_t kVramTexSize = kVramTotal - kVramTexBase;
 constexpr size_t kGeListBytes = 512 * 1024;
 alignas(64) uint32_t g_geList[2][kGeListBytes / 4];
 int g_geListIdx = 0;
+uint32_t g_drawBufOffset = 0;
+uint32_t g_dispBufOffset = kFbSize;
 
 // Vertex emitted to PSP GU: GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_NORMAL_32BITF | GU_VERTEX_32BITF
 struct PspVertex {
@@ -346,10 +348,13 @@ void gx_mtx34_to_psp(const Mtx src, ScePspFMatrix4* dst) {
 }
 
 void gx_mtx44_to_psp(const Mtx44 src, ScePspFMatrix4* dst) {
-    dst->x.x = src[0][0]; dst->x.y = src[1][0]; dst->x.z = src[2][0]; dst->x.w = src[3][0];
-    dst->y.x = src[0][1]; dst->y.y = src[1][1]; dst->y.z = src[2][1]; dst->y.w = src[3][1];
-    dst->z.x = src[0][2]; dst->z.y = src[1][2]; dst->z.z = src[2][2]; dst->z.w = src[3][2];
-    dst->w.x = src[0][3]; dst->w.y = src[1][3]; dst->w.z = src[2][3]; dst->w.w = src[3][3];
+    // Convert row-major GameCube GX 4x4 projection to column-major PSP GU 4x4.
+    // GameCube GX maps [near, far] -> z_ndc in [-1, 0], whereas PSP GU clips z_ndc in [-1, +1].
+    // Applying z' = 2*z_gc + w_gc maps [-1, 0] -> [-1, +1] for full 16-bit depth precision.
+    dst->x.x = src[0][0]; dst->x.y = src[1][0]; dst->x.z = 2.0f * src[2][0] + src[3][0]; dst->x.w = src[3][0];
+    dst->y.x = src[0][1]; dst->y.y = src[1][1]; dst->y.z = 2.0f * src[2][1] + src[3][1]; dst->y.w = src[3][1];
+    dst->z.x = src[0][2]; dst->z.y = src[1][2]; dst->z.z = 2.0f * src[2][2] + src[3][2]; dst->z.w = src[3][2];
+    dst->w.x = src[0][3]; dst->w.y = src[1][3]; dst->w.z = 2.0f * src[2][3] + src[3][3]; dst->w.w = src[3][3];
 }
 
 int map_gx_compare(GXCompare c) {
@@ -765,23 +770,37 @@ void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* sta
     if (tptxHits) *tptxHits = g_lastFrameStats.texTptxHits;
 }
 
+uint32_t tp_psp_gx_get_tptx_count(void) {
+    return static_cast<uint32_t>(g_tptx.entries.size());
+}
+
+uint32_t tp_psp_gx_get_draw_buffer_offset(void) {
+    return g_drawBufOffset;
+}
+
 void tp_psp_gx_begin_frame(void) {
     if (!g_gx.initialized || g_gx.frameActive) return;
     g_geListIdx ^= 1;
     sceGuStart(GU_DIRECT, g_geList[g_geListIdx]);
     sceGuClearColor(g_gx.clearColorAbgr);
-    sceGuClearDepth(0);
+    sceGuClearDepth(65535);
     sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
     g_guCache.valid = false;
     g_gx.frameActive = true;
 }
 
-void tp_psp_gx_end_frame(void) {
+void tp_psp_gx_finish_draw(void) {
     if (!g_gx.initialized || !g_gx.frameActive) return;
     sceGuFinish();
     sceGuSync(0, 0);
+}
+
+void tp_psp_gx_present_frame(void) {
+    if (!g_gx.initialized || !g_gx.frameActive) return;
     sceDisplayWaitVblankStart();
-    sceGuSwapBuffers();
+    void* prevDraw = sceGuSwapBuffers();
+    g_dispBufOffset = g_drawBufOffset;
+    g_drawBufOffset = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(prevDraw));
     g_gx.frameActive = false;
 
     g_lastFrameStats = g_stats;
@@ -790,23 +809,38 @@ void tp_psp_gx_end_frame(void) {
     g_stats.frameIndex = nextFrame;
 }
 
+void tp_psp_gx_end_frame(void) {
+    if (!g_gx.initialized || !g_gx.frameActive) return;
+    tp_psp_gx_finish_draw();
+    tp_psp_gx_present_frame();
+}
+
 GXFifoObj* GXInit(void* /*base*/, u32 /*size*/) {
     if (!g_gx.initialized) {
+        g_drawBufOffset = 0;
+        g_dispBufOffset = kFbSize;
         sceGuInit();
         sceGuStart(GU_DIRECT, g_geList[0]);
-        sceGuDrawBuffer(GU_PSM_5650, reinterpret_cast<void*>(0), kBufWidth);
-        sceGuDispBuffer(kScrWidth, kScrHeight, reinterpret_cast<void*>(kFbSize), kBufWidth);
+        sceGuDrawBuffer(GU_PSM_5650, reinterpret_cast<void*>(g_drawBufOffset), kBufWidth);
+        sceGuDispBuffer(kScrWidth, kScrHeight, reinterpret_cast<void*>(g_dispBufOffset), kBufWidth);
         sceGuDepthBuffer(reinterpret_cast<void*>(kFbSize * 2), kBufWidth);
         sceGuOffset(2048 - (kScrWidth / 2), 2048 - (kScrHeight / 2));
         sceGuViewport(2048, 2048, kScrWidth, kScrHeight);
-        sceGuDepthRange(65535, 0);
+        sceGuDepthRange(0, 65535);
         sceGuScissor(0, 0, kScrWidth, kScrHeight);
         sceGuEnable(GU_SCISSOR_TEST);
         sceGuDepthFunc(GU_LEQUAL);
         sceGuEnable(GU_DEPTH_TEST);
+        sceGuDisable(GU_LIGHTING);
+        sceGuDisable(GU_TEXTURE_2D);
+        sceGuAmbientColor(0xFFFFFFFFu);
+        sceGuColor(0xFFFFFFFFu);
         sceGuFrontFace(GU_CCW);
         sceGuShadeModel(GU_SMOOTH);
         sceGuEnable(GU_CLIP_PLANES);
+        sceGuClearColor(g_gx.clearColorAbgr);
+        sceGuClearDepth(65535);
+        sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
         sceGuFinish();
         sceGuSync(0, 0);
         sceDisplayWaitVblankStart();

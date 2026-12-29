@@ -79,21 +79,34 @@ void OSInit(void) {
     g_osInited = true;
     g_bootTimeUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
 
-    // Probe maximum free user memory on PSP.
-    // On PSP-2000/3000/PPSSPP with MEMSIZE=1, up to ~32-44 MiB remains after code/BSS.
-    // Reserve 4 MiB headroom for PSP OS, GU display lists, audio buffers, and STL allocations.
-    const SceSize maxFree = sceKernelMaxFreeMemSize();
-    const size_t reserve = 4 * 1024 * 1024;
-    size_t target = (maxFree > reserve) ? (static_cast<size_t>(maxFree) - reserve) : (4 * 1024 * 1024);
-    // Cap to GameCube's 22 MiB usable main arena if plenty of RAM exists
-    if (target > 22 * 1024 * 1024) {
-        target = 22 * 1024 * 1024;
+    // Probe usable malloc heap on PSP while reserving >= 6 MiB headroom for
+    // TPTX/TPPK tables, GU vertex buffers, audio buffers, and C++ STL.
+    // Note: PSP_HEAP_SIZE_KB(-2048) claims user RAM into newlib's malloc pool
+    // before main(), so we probe malloc() directly rather than sceKernelMaxFreeMemSize().
+    const size_t headroomBytes = 6 * 1024 * 1024;
+    const size_t candidates[] = {
+        22 * 1024 * 1024,
+        16 * 1024 * 1024,
+        12 * 1024 * 1024,
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+    };
+    size_t target = 0;
+    for (size_t cand : candidates) {
+        void* probeHeadroom = std::malloc(headroomBytes);
+        if (!probeHeadroom) {
+            continue;
+        }
+        void* probeArena = std::malloc(cand);
+        std::free(probeHeadroom);
+        if (probeArena) {
+            g_arenaBase = probeArena;
+            target = cand;
+            break;
+        }
     }
-    target &= ~static_cast<size_t>(0xFFF);
-
-    g_arenaBase = std::malloc(target);
-    if (!g_arenaBase && target > 8 * 1024 * 1024) {
-        target = 8 * 1024 * 1024;
+    if (!g_arenaBase) {
+        target = 2 * 1024 * 1024;
         g_arenaBase = std::malloc(target);
     }
     if (g_arenaBase) {
@@ -103,9 +116,9 @@ void OSInit(void) {
         g_arenaLo = reinterpret_cast<void*>(alignedLo);
         g_arenaHi = reinterpret_cast<void*>(alignedHi);
     }
-    OSReport("[OS] PSP Arena initialized: %u KiB (maxFree=%u KiB)\n",
+    OSReport("[OS] PSP Arena initialized: %u KiB (kernelFree=%u KiB)\n",
              static_cast<unsigned>(g_arenaBytes / 1024),
-             static_cast<unsigned>(maxFree / 1024));
+             static_cast<unsigned>(sceKernelMaxFreeMemSize() / 1024));
 }
 
 void* OSGetArenaLo(void) { return g_arenaLo; }

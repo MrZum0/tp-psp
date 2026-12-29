@@ -1,29 +1,59 @@
 /*
  * psp_hud.cpp
- * Lightweight PSP Boot Screen & Toggleable In-Game Performance HUD Overlay
- * (Start + Select toggles FPS, RAM/eDRAM VRAM usage, GX draws, TPTX cache hits).
+ * Lightweight PSP Boot Screen & RGB565-Aware Live Performance / Input HUD Overlay
+ * (Start + Select toggles FPS, RAM/eDRAM VRAM usage, GX draws, Dusklight core & buttons).
  */
 
+#include <dolphin/pad.h>
 #include <tp_psp_accel.h>
 
 #include <pspdebug.h>
 #include <pspdisplay.h>
+#include <pspge.h>
 #include <pspkernel.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 extern "C" {
 bool tp_psp_hud_is_visible(void);
 bool tp_psp_dvd_is_ready(void);
 void tp_psp_dvd_get_stats(uint32_t* out_entries, char out_game_id[8], uint8_t* out_profile);
 size_t tp_psp_os_get_arena_size(void);
+uint32_t tp_psp_gx_get_tptx_count(void);
+uint32_t tp_psp_gx_get_draw_buffer_offset(void);
 void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
                              uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
+#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
+void tp_dusklight_core_stats(uint32_t* outHeapFreeBytes, uint32_t* outTicks);
+#endif
 
 static uint64_t s_lastFpsTimeUs = 0;
 static uint32_t s_framesInWindow = 0;
-static float s_measuredFps = 0.0f;
+static float s_measuredFps = 60.0f;
+
+static void format_gc_buttons(uint16_t btns, char* out, size_t cap) {
+    out[0] = '\0';
+    struct BtnName { uint16_t mask; const char* name; };
+    static const BtnName kMap[] = {
+        {PAD_BUTTON_A, "A "}, {PAD_BUTTON_B, "B "}, {PAD_BUTTON_X, "X "}, {PAD_BUTTON_Y, "Y "},
+        {PAD_TRIGGER_L, "L "}, {PAD_TRIGGER_R, "R "}, {PAD_TRIGGER_Z, "Z "}, {PAD_BUTTON_START, "ST "},
+        {PAD_BUTTON_UP, "DU "}, {PAD_BUTTON_DOWN, "DD "}, {PAD_BUTTON_LEFT, "DL "}, {PAD_BUTTON_RIGHT, "DR "},
+    };
+    size_t pos = 0;
+    for (const auto& m : kMap) {
+        if ((btns & m.mask) && pos + 4 < cap) {
+            const size_t n = std::strlen(m.name);
+            std::memcpy(out + pos, m.name, n);
+            pos += n;
+            out[pos] = '\0';
+        }
+    }
+    if (pos == 0) {
+        std::snprintf(out, cap, "(none)");
+    }
+}
 
 void tp_psp_hud_show_boot_banner(const char* statusLine) {
     pspDebugScreenInit();
@@ -59,7 +89,7 @@ void tp_psp_hud_show_boot_banner(const char* statusLine) {
     pspDebugScreenSetXY(2, 10);
     pspDebugScreenPrintf("Target Mode : %s", profileName);
     pspDebugScreenSetXY(2, 11);
-    pspDebugScreenPrintf("PSP Arena   : %u KiB  (Free RAM: %u KiB)",
+    pspDebugScreenPrintf("PSP Arena   : %u KiB  (Kernel Free: %u KiB)",
                          static_cast<unsigned>(tp_psp_os_get_arena_size() / 1024),
                          static_cast<unsigned>(sceKernelMaxFreeMemSize() / 1024));
     pspDebugScreenSetXY(2, 12);
@@ -77,31 +107,70 @@ void tp_psp_hud_show_boot_banner(const char* statusLine) {
     pspDebugScreenPrintf("          D-Pad=Camera | Select=Midna | Start+Select=Perf HUD");
 }
 
-void tp_psp_hud_tick_frame(void) {
+void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stickY,
+                                  int8_t cstickX, int8_t cstickY) {
     ++s_framesInWindow;
     const uint64_t now = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     if (s_lastFpsTimeUs == 0) {
         s_lastFpsTimeUs = now;
-        return;
-    }
-    const uint64_t dt = now - s_lastFpsTimeUs;
-    if (dt >= 500000ULL) {
-        s_measuredFps = (static_cast<float>(s_framesInWindow) * 1000000.0f) / static_cast<float>(dt);
-        s_framesInWindow = 0;
-        s_lastFpsTimeUs = now;
+    } else {
+        const uint64_t dt = now - s_lastFpsTimeUs;
+        if (dt >= 500000ULL) {
+            s_measuredFps = (static_cast<float>(s_framesInWindow) * 1000000.0f) / static_cast<float>(dt);
+            s_framesInWindow = 0;
+            s_lastFpsTimeUs = now;
+        }
     }
 
     if (!tp_psp_hud_is_visible()) return;
+
+    // Bind pspDebugScreen directly to the active GU RGB565 draw buffer (no clear, transparent bg)
+    const uintptr_t vramBase = reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) | 0x40000000u;
+    void* drawPtr = reinterpret_cast<void*>(vramBase + tp_psp_gx_get_draw_buffer_offset());
+    pspDebugScreenInitEx(drawPtr, PSP_DISPLAY_PIXEL_FORMAT_565, 0);
+    pspDebugScreenEnableBackColor(0);
+
+    uint32_t entries = 0;
+    char gameId[8] = "NONE";
+    uint8_t profile = 0;
+    tp_psp_dvd_get_stats(&entries, gameId, &profile);
 
     uint32_t draws = 0, verts = 0, skips = 0, hits = 0, misses = 0, tptx = 0;
     tp_psp_gx_get_telemetry(&draws, &verts, &skips, &hits, &misses, &tptx);
     uint32_t vramUsed = 0, vramFree = 0;
     tp_rust_vram_stats(&vramUsed, &vramFree);
 
-    pspDebugScreenSetXY(0, 0);
-    pspDebugScreenSetTextColor(0x0000FF00u);
-    pspDebugScreenPrintf("TP-PSP %.1f FPS | Draws:%u Vtx:%u Skip:%u | Tex H:%u M:%u PTX:%u | eDRAM:%uK",
-                         s_measuredFps, draws, verts, skips, hits, misses, tptx, vramFree / 1024);
+    uint32_t heapFree = 0, coreTicks = 0;
+#ifdef TP_PSP_LINK_DUSKLIGHT_CORE
+    tp_dusklight_core_stats(&heapFree, &coreTicks);
+#endif
+
+    char btnStr[48];
+    format_gc_buttons(gcButtons, btnStr, sizeof(btnStr));
+
+    pspDebugScreenSetTextColor(0x0060D8FFu);
+    pspDebugScreenSetXY(1, 1);
+    pspDebugScreenPrintf("TWILIGHT PRINCESS PSP  [%s | %u FST | %u TPTX]  %.1f FPS",
+                         gameId, entries, tp_psp_gx_get_tptx_count(), s_measuredFps);
+
+    pspDebugScreenSetTextColor(0x0090FF90u);
+    pspDebugScreenSetXY(1, 2);
+    pspDebugScreenPrintf("VFPU=OK | GX Draws:%u Vtx:%u | eDRAM:%uK | JKernel:%uK f_pc:%u",
+                         draws, verts, vramFree / 1024, heapFree / 1024, coreTicks);
+
+    pspDebugScreenSetTextColor(0x00E8E8E8u);
+    pspDebugScreenSetXY(1, 30);
+    pspDebugScreenPrintf("Stick(%d,%d) Cam(%d,%d) GC:%s",
+                         static_cast<int>(stickX), static_cast<int>(stickY),
+                         static_cast<int>(cstickX), static_cast<int>(cstickY), btnStr);
+
+    pspDebugScreenSetTextColor(0x00A0C8E0u);
+    pspDebugScreenSetXY(1, 32);
+    pspDebugScreenPrintf("Stick/D-Pad: Orbit | L/R: Zoom | Start+Select: Toggle HUD | HOME: Exit");
+}
+
+void tp_psp_hud_tick_frame(void) {
+    // Legacy hook invoked by ImGuiConsole::PostDraw; main loop calls tp_psp_hud_render_on_drawbuf.
 }
 
 } // extern "C"

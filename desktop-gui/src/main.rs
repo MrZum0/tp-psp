@@ -20,6 +20,7 @@ use tp_psp::builder::{
     VerificationReport, find_bundled_eboot, has_pspdev_toolchain, verify_port_directory,
 };
 use tp_psp::pak::{ControlsConfig, TargetProfile, render_square_app_icon_rgba};
+use tp_psp::psp_disc::{DiscConvertReport, PspDiscFormat, convert_psp_disc};
 use tp_psp::{InspectReport, PortOptions, PortOutcome, inspect_rom, run_full_port, synth};
 
 // Twilight Princess dark color palette
@@ -39,14 +40,47 @@ const GC_ACTIONS: [&str; 8] = ["A", "B", "X", "Y", "L", "R", "Z", "Start"];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppTab {
     Installer,
+    DiscConverter,
     Controls,
     Verify,
     About,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscExportChoice {
+    None,
+    Cso,
+    Zso,
+    Iso,
+}
+
+impl DiscExportChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Folder only (PSP/GAME/TP_PSP)",
+            Self::Cso => "CSO — Compressed UMD (PPSSPP / CFW)",
+            Self::Zso => "ZSO — Fast LZ4 UMD",
+            Self::Iso => "ISO — Uncompressed UMD",
+        }
+    }
+    fn ext(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Cso => Some("cso"),
+            Self::Zso => Some("zso"),
+            Self::Iso => Some("iso"),
+        }
+    }
+}
+
 enum WorkerEvent {
     Log(String, f32),
     Finished(Result<PortOutcome, String>),
+}
+
+enum DiscWorkerEvent {
+    Log(String),
+    Finished(Result<DiscConvertReport, String>),
 }
 
 struct PorterApp {
@@ -58,8 +92,20 @@ struct PorterApp {
     profile: TargetProfile,
     decompress_yaz0: bool,
     create_zip: bool,
+    disc_export_choice: DiscExportChoice,
     rebuild_from_source: bool,
     allow_any_disc: bool,
+
+    // Standalone PSP Disc Converter state (Folder / ISO / CSO / ZSO)
+    disc_input_path: String,
+    disc_output_path: String,
+    disc_target_format: PspDiscFormat,
+    disc_is_running: bool,
+    disc_logs: Vec<String>,
+    disc_status: String,
+    disc_worker_rx: Option<Receiver<DiscWorkerEvent>>,
+    disc_last_output: Option<PathBuf>,
+    disc_last_success: bool,
 
     // ROM inspection & PSP storage detection
     inspect_report: Option<InspectReport>,
@@ -76,6 +122,7 @@ struct PorterApp {
     worker_rx: Option<Receiver<WorkerEvent>>,
     last_ported_dir: Option<PathBuf>,
     last_zip_path: Option<PathBuf>,
+    last_disc_image_path: Option<PathBuf>,
     last_success: bool,
 
     // Controls guide & remapper
@@ -104,8 +151,19 @@ impl PorterApp {
             profile: TargetProfile::Slim64Mb,
             decompress_yaz0: true,
             create_zip: true,
+            disc_export_choice: DiscExportChoice::Cso,
             rebuild_from_source: false,
             allow_any_disc: false,
+            disc_input_path: String::new(),
+            disc_output_path: String::new(),
+            disc_target_format: PspDiscFormat::Cso,
+            disc_is_running: false,
+            disc_logs: Vec::new(),
+            disc_status: "Drop a PSP game folder (EBOOT.PBP / PSP_GAME) or an .iso / .cso / .zso file."
+                .to_string(),
+            disc_worker_rx: None,
+            disc_last_output: None,
+            disc_last_success: false,
             inspect_report: None,
             inspect_error: None,
             detected_sticks,
@@ -119,6 +177,7 @@ impl PorterApp {
             worker_rx: None,
             last_ported_dir: None,
             last_zip_path: None,
+            last_disc_image_path: None,
             last_success: false,
             controls: ControlsConfig::default(),
             selected_button: "analog",
@@ -184,6 +243,10 @@ impl PorterApp {
         } else {
             None
         };
+        let disc_image_output = self
+            .disc_export_choice
+            .ext()
+            .map(|ext| output_dir.join(format!("TP_PSP.{ext}")));
         let prebuilt_eboot = if !self.rebuild_from_source {
             self.bundled_eboot.clone()
         } else {
@@ -197,6 +260,7 @@ impl PorterApp {
             max_tex_override: None,
             decompress_yaz0: self.decompress_yaz0,
             zip_output,
+            disc_image_output,
             prebuilt_eboot,
             repo_root: None,
             jobs: std::thread::available_parallelism()
@@ -212,6 +276,7 @@ impl PorterApp {
         self.last_success = false;
         self.last_ported_dir = None;
         self.last_zip_path = None;
+        self.last_disc_image_path = None;
         self.progress = 0.08;
         self.logs = vec!["Starting Twilight Princess -> Sony PSP conversion...".to_string()];
         self.status_message = "Converting GameCube assets and swizzling PSP GU textures...".into();
@@ -265,8 +330,9 @@ impl PorterApp {
                     self.verify_error = None;
                     self.last_ported_dir = Some(outcome.port_dir);
                     self.last_zip_path = outcome.zip_path;
+                    self.last_disc_image_path = outcome.disc_image_path;
                     self.status_message =
-                        "Success! Copy PSP/GAME/TP_PSP to your PSP Memory Stick or open EBOOT.PBP in PPSSPP."
+                        "Success! Launch TP_PSP.cso/.zso in PPSSPP or copy PSP/GAME/TP_PSP to your PSP."
                             .to_string();
                 }
                 Err(err) => {
@@ -274,6 +340,116 @@ impl PorterApp {
                     self.last_success = false;
                     self.logs.push(format!("ERROR: {err}"));
                     self.status_message = format!("Port failed: {err}");
+                }
+            }
+        }
+    }
+
+    fn set_disc_input(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == self.disc_target_format.ext() {
+            self.disc_target_format = if ext == "cso" {
+                PspDiscFormat::Zso
+            } else {
+                PspDiscFormat::Cso
+            };
+        }
+        self.disc_input_path = path.to_string_lossy().to_string();
+        self.update_default_disc_output();
+        self.disc_status = format!(
+            "Ready to convert {} to .{}",
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.disc_input_path.clone()),
+            self.disc_target_format.ext().to_uppercase()
+        );
+    }
+
+    fn update_default_disc_output(&mut self) {
+        let inp = PathBuf::from(self.disc_input_path.trim());
+        if inp.as_os_str().is_empty() {
+            return;
+        }
+        let ext = inp
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let out = if matches!(ext.as_str(), "iso" | "cso" | "zso") {
+            inp.with_extension(self.disc_target_format.ext())
+        } else {
+            PathBuf::from(format!(
+                "{}.{}",
+                inp.to_string_lossy().trim_end_matches(['/', '\\']),
+                self.disc_target_format.ext()
+            ))
+        };
+        self.disc_output_path = out.to_string_lossy().to_string();
+    }
+
+    fn start_disc_convert(&mut self, ctx: egui::Context) {
+        if self.disc_is_running || self.disc_input_path.trim().is_empty() {
+            return;
+        }
+        if self.disc_output_path.trim().is_empty() {
+            self.update_default_disc_output();
+        }
+        let input = PathBuf::from(self.disc_input_path.trim());
+        let output = PathBuf::from(self.disc_output_path.trim());
+
+        let (tx, rx) = mpsc::channel::<DiscWorkerEvent>();
+        self.disc_worker_rx = Some(rx);
+        self.disc_is_running = true;
+        self.disc_last_success = false;
+        self.disc_last_output = None;
+        self.disc_logs = vec![format!(
+            "Converting {} -> {}...",
+            input.display(),
+            output.display()
+        )];
+        self.disc_status = "Converting PSP disc image across all CPU cores...".to_string();
+
+        std::thread::spawn(move || {
+            let res = convert_psp_disc(&input, &output, |line| {
+                let _ = tx.send(DiscWorkerEvent::Log(line.to_string()));
+                ctx.request_repaint();
+            });
+            let _ = tx.send(DiscWorkerEvent::Finished(res.map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_disc_worker(&mut self) {
+        let mut done = None;
+        if let Some(rx) = &self.disc_worker_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    DiscWorkerEvent::Log(line) => self.disc_logs.push(line),
+                    DiscWorkerEvent::Finished(res) => done = Some(res),
+                }
+            }
+        }
+        if let Some(res) = done {
+            self.disc_is_running = false;
+            self.disc_worker_rx = None;
+            match res {
+                Ok(rep) => {
+                    self.disc_last_success = true;
+                    self.disc_status = format!(
+                        "Done! {} ({:.2} MiB)",
+                        rep.output.display(),
+                        rep.output_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    self.disc_last_output = Some(rep.output);
+                }
+                Err(err) => {
+                    self.disc_last_success = false;
+                    self.disc_logs.push(format!("ERROR: {err}"));
+                    self.disc_status = format!("Conversion failed: {err}");
                 }
             }
         }
@@ -296,6 +472,7 @@ impl PorterApp {
 impl eframe::App for PorterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
+        self.poll_disc_worker();
 
         // Handle OS-level file drag-and-drop anywhere on the window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -306,8 +483,18 @@ impl eframe::App for PorterApp {
                 .collect()
         });
         if let Some(first) = dropped.first() {
-            self.tab = AppTab::Installer;
-            self.set_rom_path(first.clone());
+            let ext = first
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if self.tab == AppTab::DiscConverter || first.is_dir() || matches!(ext.as_str(), "cso" | "zso") {
+                self.tab = AppTab::DiscConverter;
+                self.set_disc_input(first.clone());
+            } else {
+                self.tab = AppTab::Installer;
+                self.set_rom_path(first.clone());
+            }
         }
 
         // Left navigation sidebar
@@ -338,6 +525,8 @@ impl eframe::App for PorterApp {
                 ui.add_space(10.0);
 
                 nav_button(ui, &mut self.tab, AppTab::Installer, "Installer & Converter");
+                ui.add_space(4.0);
+                nav_button(ui, &mut self.tab, AppTab::DiscConverter, "ISO / CSO / ZSO");
                 ui.add_space(4.0);
                 nav_button(ui, &mut self.tab, AppTab::Controls, "PSP Controls Guide");
                 ui.add_space(4.0);
@@ -386,6 +575,7 @@ impl eframe::App for PorterApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
                         AppTab::Installer => self.ui_installer(ui, ctx),
+                        AppTab::DiscConverter => self.ui_disc_converter(ui, ctx),
                         AppTab::Controls => self.ui_controls(ui),
                         AppTab::Verify => self.ui_verify(ui),
                         AppTab::About => self.ui_about(ui),
@@ -630,10 +820,26 @@ impl PorterApp {
                 &mut self.create_zip,
                 "Also export an installable TP_PSP .zip archive",
             );
+            ui.horizontal(|ui| {
+                ui.label("UMD Disc Image:");
+                egui::ComboBox::from_id_salt("port_disc_export_fmt")
+                    .selected_text(self.disc_export_choice.label())
+                    .width(290.0)
+                    .show_ui(ui, |ui| {
+                        for opt in [
+                            DiscExportChoice::None,
+                            DiscExportChoice::Cso,
+                            DiscExportChoice::Zso,
+                            DiscExportChoice::Iso,
+                        ] {
+                            ui.selectable_value(&mut self.disc_export_choice, opt, opt.label());
+                        }
+                    });
+            });
             if self.bundled_eboot.is_some() {
                 ui.checkbox(
                     &mut self.rebuild_from_source,
-                    "Force rebuild EBOOT.PBP from source via PSPDEV instead of using bundled runtime",
+                    "Rebuild EBOOT.PBP from source (optional — bundled runtime ready)",
                 );
             }
             ui.checkbox(
@@ -662,6 +868,15 @@ impl PorterApp {
                 if let Some(ported) = self.last_ported_dir.clone() {
                     if self.last_success && ui.button("Open TP_PSP Folder").clicked() {
                         open_in_file_manager(&ported);
+                    }
+                }
+                if let Some(dp) = self.last_disc_image_path.clone() {
+                    if self.last_success {
+                        if let Some(parent) = dp.parent() {
+                            if ui.button("Open Disc Image Folder").clicked() {
+                                open_in_file_manager(parent);
+                            }
+                        }
                     }
                 }
                 if let Some(zp) = self.last_zip_path.clone() {
@@ -705,6 +920,203 @@ impl PorterApp {
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 for line in &self.logs {
+                                    ui.label(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(218, 226, 244)),
+                                    );
+                                }
+                            });
+                    });
+            }
+        });
+    }
+
+    fn ui_disc_converter(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(
+            RichText::new("PSP Disc Converter (ISO / CSO / ZSO)")
+                .size(24.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.label(
+            RichText::new(
+                "Convert any PSP game folder (EBOOT.PBP or PSP_GAME) or existing .iso / .cso / .zso into a UMD disc image for PPSSPP & PSP CFW.",
+            )
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(16.0);
+
+        // Source drop zone
+        card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new("1. Source PSP Game Folder or Disc Image")
+                    .strong()
+                    .size(15.0)
+                    .color(GOLD),
+            );
+            ui.add_space(8.0);
+            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            Frame::NONE
+                .fill(if hovering {
+                    Color32::from_rgba_unmultiplied(76, 214, 200, 32)
+                } else {
+                    Color32::from_rgb(15, 19, 34)
+                })
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(
+                    1.5_f32,
+                    if hovering { TEAL } else { BORDER_CARD },
+                ))
+                .inner_margin(Margin::symmetric(16, 18))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if self.disc_input_path.is_empty() {
+                            ui.label(
+                                RichText::new("Drag & drop a PSP game folder, .iso, .cso, or .zso here")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Preserves PARAM.SFO MEMSIZE=1 and packs sibling data next to EBOOT.BIN",
+                                )
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                        } else {
+                            let fname = Path::new(&self.disc_input_path)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| self.disc_input_path.clone());
+                            ui.label(RichText::new(fname).size(15.0).strong().color(GOLD));
+                            ui.label(
+                                RichText::new(&self.disc_input_path)
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if accent_button(ui, "Choose PSP Game Folder...").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Choose PSP Game Folder (EBOOT.PBP or PSP_GAME)")
+                                    .pick_folder()
+                                {
+                                    self.set_disc_input(dir);
+                                }
+                            }
+                            if ui.button("Choose .iso / .cso / .zso...").clicked() {
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .set_title("Choose PSP Disc Image")
+                                    .add_filter("PSP Disc Image", &["iso", "cso", "zso"])
+                                    .pick_file()
+                                {
+                                    self.set_disc_input(file);
+                                }
+                            }
+                        });
+                    });
+                });
+        });
+
+        ui.add_space(14.0);
+
+        // Format + Output Path
+        card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new("2. Output Format & Destination")
+                    .strong()
+                    .size(15.0)
+                    .color(GOLD),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (fmt, title) in [
+                    (PspDiscFormat::Cso, ".CSO (Deflate — Smallest Universal)"),
+                    (PspDiscFormat::Zso, ".ZSO (LZ4 — Fastest Reads)"),
+                    (PspDiscFormat::Iso, ".ISO (Uncompressed UMD)"),
+                ] {
+                    if ui
+                        .selectable_label(self.disc_target_format == fmt, title)
+                        .clicked()
+                    {
+                        self.disc_target_format = fmt;
+                        self.update_default_disc_output();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.disc_output_path)
+                        .hint_text("Output .cso / .zso / .iso path...")
+                        .desired_width(ui.available_width() - 120.0),
+                );
+                if ui.button("Save As...").clicked() {
+                    let ext = self.disc_target_format.ext();
+                    if let Some(mut dest) = rfd::FileDialog::new()
+                        .set_title("Save Converted PSP Disc Image")
+                        .add_filter("PSP Disc Image", &[ext])
+                        .save_file()
+                    {
+                        if dest.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() != Some(ext) {
+                            dest.set_extension(ext);
+                        }
+                        self.disc_output_path = dest.to_string_lossy().to_string();
+                    }
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
+        // Convert Button & Logs
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let can_run = !self.disc_is_running && !self.disc_input_path.trim().is_empty();
+                ui.add_enabled_ui(can_run, |ui| {
+                    let lbl = if self.disc_is_running {
+                        "Converting..."
+                    } else {
+                        "Convert PSP Disc Image"
+                    };
+                    if accent_button(ui, lbl).clicked() {
+                        self.start_disc_convert(ctx.clone());
+                    }
+                });
+                if let Some(out) = self.disc_last_output.clone() {
+                    if self.disc_last_success {
+                        if let Some(parent) = out.parent() {
+                            if ui.button("Open Output Folder").clicked() {
+                                open_in_file_manager(parent);
+                            }
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(&self.disc_status).color(if self.disc_last_success {
+                    GREEN_OK
+                } else {
+                    TEXT_MUTED
+                }),
+            );
+            if !self.disc_logs.is_empty() {
+                ui.add_space(8.0);
+                Frame::NONE
+                    .fill(Color32::from_rgb(10, 13, 24))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &self.disc_logs {
                                     ui.label(
                                         RichText::new(line)
                                             .monospace()

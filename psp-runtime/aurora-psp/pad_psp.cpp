@@ -49,7 +49,7 @@ struct PspBindingConfig {
 PspBindingConfig g_cfg{};
 bool g_padInited = false;
 bool g_hudToggleLatched = false;
-bool g_hudVisible = false;
+bool g_hudVisible = true;
 
 u16 parse_gc_action(const char* name) {
     if (!name) return 0;

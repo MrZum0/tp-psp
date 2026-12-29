@@ -10,6 +10,7 @@ use tp_psp::pak::{
     ControlsConfig, TargetProfile, generate_square_app_icon_png, write_macos_icns,
     write_windows_ico_from_png,
 };
+use tp_psp::psp_disc::convert_psp_disc;
 use tp_psp::{PortOptions, convert_rom_to_psp_dir, inspect_rom, run_full_port, synth, write_psp_readme};
 
 #[derive(Parser)]
@@ -96,6 +97,9 @@ enum Commands {
         decompress_yaz0: bool,
         #[arg(long)]
         zip: Option<PathBuf>,
+        /// Also export a bootable PSP UMD disc image (.cso, .zso, or .iso)
+        #[arg(long)]
+        disc_image: Option<PathBuf>,
         #[arg(long)]
         prebuilt_eboot: Option<PathBuf>,
         #[arg(long)]
@@ -119,6 +123,16 @@ enum Commands {
     /// Generate a clean-room synthetic GameCube GZ2E01 test ISO for pipeline verification
     SynthRom {
         output: PathBuf,
+    },
+
+    /// Convert a PSP game folder (EBOOT.PBP / PSP_GAME) or .iso/.cso/.zso image to .iso, .cso, or .zso
+    DiscConvert {
+        /// Input PSP game folder, .iso, .cso, or .zso file
+        input: PathBuf,
+        /// Output path ending in .iso, .cso, or .zso
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
 
     /// Generate clean-room procedural app icons (PNG + optional Windows ICO / macOS ICNS)
@@ -235,6 +249,7 @@ fn main() -> Result<()> {
             max_tex,
             decompress_yaz0,
             zip,
+            disc_image,
             prebuilt_eboot,
             repo_root,
             jobs,
@@ -249,6 +264,7 @@ fn main() -> Result<()> {
                 max_tex_override: max_tex,
                 decompress_yaz0,
                 zip_output: zip,
+                disc_image_output: disc_image,
                 prebuilt_eboot,
                 repo_root,
                 jobs: jobs.unwrap_or_else(|| rayon::current_num_threads().max(1)),
@@ -274,6 +290,9 @@ fn main() -> Result<()> {
             if let Some(zp) = outcome.zip_path {
                 println!("==> Created installable PSP ZIP: {}", zp.display());
             }
+            if let Some(dp) = outcome.disc_image_path {
+                println!("==> Created bootable PSP Disc Image: {}", dp.display());
+            }
         }
 
         Commands::Verify { port_dir, json } => {
@@ -295,6 +314,25 @@ fn main() -> Result<()> {
         Commands::SynthRom { output } => {
             synth::generate_synthetic_gc_iso(&output)?;
             println!("==> Generated clean-room synthetic GameCube GZ2E01 test ROM: {}", output.display());
+        }
+
+        Commands::DiscConvert { input, output, json } => {
+            let rep = convert_psp_disc(&input, &output, |msg| {
+                if !json {
+                    println!("==> {msg}");
+                }
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "==> Converted {} -> {} ({} | {:.2} MiB)",
+                    rep.input.display(),
+                    rep.output.display(),
+                    rep.format,
+                    rep.output_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
         }
 
         Commands::GenerateIcon { png, size, ico, icns } => {

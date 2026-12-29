@@ -34,7 +34,7 @@
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>GameCube Disc Image</string>
+            <string>GameCube / PSP Disc Image</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>CFBundleTypeExtensions</key>
@@ -42,6 +42,8 @@
                 <string>iso</string>
                 <string>gcm</string>
                 <string>ciso</string>
+                <string>cso</string>
+                <string>zso</string>
             </array>
         </dict>
     </array>

@@ -30,6 +30,29 @@ index b4c0ad6..fef3bd4 100644
  template<>
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
+diff --git a/libs/JSystem/src/JKernel/JKRHeap.cpp b/libs/JSystem/src/JKernel/JKRHeap.cpp
+index 3c329e0..0f8d3d4 100644
+--- a/libs/JSystem/src/JKernel/JKRHeap.cpp
++++ b/libs/JSystem/src/JKernel/JKRHeap.cpp
+@@ -42,12 +42,18 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
+ // We can't do this as we're (currently) using true OS threads. So use a true thread local.
+ // On Linux/GCC, thread_local in a shared library requires global-dynamic TLS model
+ // (the default local-exec is incompatible with -fPIC). MSVC and macOS/Clang handle this automatically.
++// On Sony PSP (TARGET_PSP), GCC emutls calls pthread_key_create which aborts unless pthread_init() ran,
++// so use a direct static pointer just like GCN.
++#if defined(TARGET_PSP) || defined(__PSP__)
++static JKRHeap* sCurrentHeap;
++#else
+ #if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+ #define TLS_GLOBAL_DYNAMIC __attribute__((tls_model("global-dynamic")))
+ #else
+ #define TLS_GLOBAL_DYNAMIC
+ #endif
+ static thread_local TLS_GLOBAL_DYNAMIC JKRHeap* sCurrentHeap;
++#endif
+ #else
+ JKRHeap* JKRHeap::sCurrentHeap;
+ #endif
 diff --git a/src/dusk/config_var.hpp b/src/dusk/config_var.hpp
 index c4d3ac1..e4138f0 100644
 --- a/src/dusk/config_var.hpp

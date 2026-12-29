@@ -10,7 +10,7 @@ A cross-platform desktop installer/converter (**native Apple Silicon macOS `.app
 
 ## Desktop Applications (macOS, Linux, Windows)
 
-Every platform includes an intuitive graphical installer/converter featuring drag-and-drop GameCube ROM detection, hardware profile selection (`PSP Slim/3000/PPSSPP 64 MB`, `PSP-1000 Fat 32 MB`, `PPSSPP HQ`), live progress logging, an **interactive visual PSP Controls Guide & `controls.ini` remapper**, and a one-click `EBOOT.PBP` / `TPPK` verifier:
+Every platform includes an intuitive graphical installer/converter featuring drag-and-drop GameCube ROM detection, hardware profile selection (`PSP Slim/3000/PPSSPP 64 MB`, `PSP-1000 Fat 32 MB`, `PPSSPP HQ`), **built-in multi-threaded PSP UMD `.iso` / `.cso` / `.zso` disc image conversion** (both one-click export during porting and a standalone converter tab), live progress logging, an **interactive visual PSP Controls Guide & `controls.ini` remapper**, and a one-click `EBOOT.PBP` / `TPPK` verifier:
 
 | Platform | Desktop Application | Packaging / Build Script |
 |---|---|---|
@@ -43,6 +43,7 @@ tp-psp/
 │       ├── gx_tex.rs           # GX -> PSP GU transcoder (CMPR->DXT1, 5650/5551/4444 + 16x8 swizzle)
 │       ├── audio_thp.rs        # GameCube .ast / .baa audio & .thp movie header indexer
 │       ├── pak.rs              # TPPK / TPDL / TPTX writers, procedural icons (PNG/ICO/ICNS), controls.ini & ZIP
+│       ├── psp_disc.rs         # Multi-threaded PSP UMD ISO-9660 / CSO (Deflate) / ZSO (LZ4) disc converter
 │       ├── builder.rs          # Cross-platform PSPDEV + Rust nightly build driver & deep EBOOT.PBP verifier
 │       ├── synth.rs            # Clean-room synthetic GameCube GZ2E01 ISO generator for E2E tests
 │       └── main.rs             # Multi-threaded CLI: inspect | convert | build-runtime | port | verify | synth-rom | generate-icon
@@ -178,6 +179,12 @@ tp-psp convert /path/to/game.iso -o ./assets_out --profile fat --decompress-yaz0
 
 # Build EBOOT.PBP runtime only
 tp-psp build-runtime --out-eboot ./EBOOT.PBP
+
+# Convert any PSP game folder (EBOOT.PBP / PSP_GAME) or .iso/.cso/.zso to .cso, .zso, or .iso
+tp-psp disc-convert ./dist/PSP/GAME/TP_PSP ./dist/TP_PSP.cso
+
+# Or export a bootable .cso / .zso / .iso directly during porting
+tp-psp port /path/to/game.iso -o ./dist --disc-image ./dist/TP_PSP.cso
 
 # Verify a built PSP/GAME/TP_PSP directory (PBP, PARAM.SFO MEMSIZE=1, PRX, TPPK, TPDL, TPTX)
 tp-psp verify ./dist/PSP/GAME/TP_PSP

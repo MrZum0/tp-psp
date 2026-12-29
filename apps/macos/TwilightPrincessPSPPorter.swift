@@ -85,8 +85,27 @@ enum HardwareProfile: String, CaseIterable, Identifiable {
     }
 }
 
+enum DiscExportFormat: String, CaseIterable, Identifiable {
+    case none = "none"
+    case cso = "cso"
+    case zso = "zso"
+    case iso = "iso"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "Folder only (PSP/GAME/TP_PSP)"
+        case .cso:  return "CSO — Compressed UMD (PPSSPP / CFW)"
+        case .zso:  return "ZSO — Fast LZ4 UMD (Fastest loading)"
+        case .iso:  return "ISO — Uncompressed UMD"
+        }
+    }
+}
+
 enum AppTab: String, CaseIterable, Identifiable {
     case port = "Installer & Converter"
+    case disc = "ISO / CSO / ZSO"
     case controls = "Controls Guide"
     case verify = "Verify Package"
     case about = "About & Notices"
@@ -96,6 +115,7 @@ enum AppTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .port: return "arrow.down.doc.fill"
+        case .disc: return "opticaldisc.fill"
         case .controls: return "gamecontroller.fill"
         case .verify: return "checkmark.shield.fill"
         case .about: return "info.circle.fill"
@@ -115,9 +135,21 @@ final class PorterViewModel: ObservableObject {
     @Published var profile: HardwareProfile = .slim
     @Published var decompressYaz0: Bool = true
     @Published var createZip: Bool = true
+    @Published var discExportFormat: DiscExportFormat = .cso
     @Published var rebuildRuntimeFromSource: Bool = false
     @Published var allowAnyDisc: Bool = false
     @Published var isDropTargeted: Bool = false
+
+    // Standalone PSP Disc Converter state (integrated PSP Converter.app)
+    @Published var discInputPath: String = ""
+    @Published var discOutputPath: String = ""
+    @Published var discTargetFormat: DiscExportFormat = .cso
+    @Published var discIsDropTargeted: Bool = false
+    @Published var discIsRunning: Bool = false
+    @Published var discLogs: [String] = []
+    @Published var discStatus: String = "Drop a PSP game folder (EBOOT.PBP / PSP_GAME) or an .iso / .cso / .zso file."
+    @Published var discLastOutput: String? = nil
+    @Published var discLastSuccess: Bool = false
 
     // ROM inspection & status
     @Published var inspectInfo: RomInspectInfo? = nil
@@ -131,6 +163,7 @@ final class PorterViewModel: ObservableObject {
     @Published var logLines: [String] = []
     @Published var lastPortedDir: String? = nil
     @Published var lastZipPath: String? = nil
+    @Published var lastDiscImagePath: String? = nil
     @Published var lastPortSuccess: Bool = false
 
     // Controls config & interactive selection
@@ -289,6 +322,7 @@ final class PorterViewModel: ObservableObject {
         lastPortSuccess = false
         lastPortedDir = nil
         lastZipPath = nil
+        lastDiscImagePath = nil
         progressValue = 0.12
         logLines = ["Starting native Apple Silicon Twilight Princess -> PSP conversion..."]
         statusMessage = "Converting GameCube ROM assets and swizzling PSP GU textures..."
@@ -313,6 +347,13 @@ final class PorterViewModel: ObservableObject {
             args.append(contentsOf: ["--zip", zipTarget])
         }
 
+        var discTarget: String? = nil
+        if discExportFormat != .none {
+            let path = (outputDir as NSString).appendingPathComponent("TP_PSP.\(discExportFormat.rawValue)")
+            discTarget = path
+            args.append(contentsOf: ["--disc-image", path])
+        }
+
         if !rebuildRuntimeFromSource, let prebuilt = bundledEbootPath {
             args.append(contentsOf: ["--prebuilt-eboot", prebuilt])
         }
@@ -323,10 +364,12 @@ final class PorterViewModel: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     self.logLines.append(line)
-                    if line.contains("Processing") { self.progressValue = 0.35 }
-                    else if line.contains("Converted") { self.progressValue = 0.65 }
-                    else if line.contains("EBOOT.PBP") { self.progressValue = 0.82 }
-                    else if line.contains("Verifying") { self.progressValue = 0.92 }
+                    if line.contains("Processing") { self.progressValue = 0.30 }
+                    else if line.contains("Converted") { self.progressValue = 0.55 }
+                    else if line.contains("EBOOT.PBP") { self.progressValue = 0.72 }
+                    else if line.contains("Verifying") { self.progressValue = 0.80 }
+                    else if line.contains("Building PSP UMD") { self.progressValue = 0.86 }
+                    else if line.contains("Compressing") { self.progressValue = 0.93 }
                 }
             }
             self.isRunning = false
@@ -334,14 +377,114 @@ final class PorterViewModel: ObservableObject {
                 let portDir = (self.outputDir as NSString).appendingPathComponent("PSP/GAME/TP_PSP")
                 self.lastPortedDir = portDir
                 self.lastZipPath = self.createZip ? zipTarget : nil
+                self.lastDiscImagePath = discTarget
                 self.lastPortSuccess = true
                 self.progressValue = 1.0
-                self.statusMessage = "Success! Copy PSP/GAME/TP_PSP to your PSP Memory Stick or open EBOOT.PBP in PPSSPP."
+                if let dt = discTarget {
+                    self.statusMessage = "Success! Boot \((dt as NSString).lastPathComponent) in PPSSPP or copy PSP/GAME/TP_PSP to your PSP."
+                } else {
+                    self.statusMessage = "Success! Copy PSP/GAME/TP_PSP to your PSP Memory Stick or open EBOOT.PBP in PPSSPP."
+                }
                 self.verifyPath = portDir
                 self.runVerify()
             } else {
                 self.progressValue = 0.0
                 self.statusMessage = "Port failed (exit code \(res)). Check the log below for details."
+            }
+        }
+    }
+
+    // MARK: - Integrated PSP Disc Converter (Folder / ISO / CSO / ZSO)
+
+    func setDiscInput(_ path: String) {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        discInputPath = trimmed
+        let ext = (trimmed as NSString).pathExtension.lowercased()
+        if ext == discTargetFormat.rawValue {
+            discTargetFormat = (ext == "cso") ? .zso : .cso
+        }
+        updateDefaultDiscOutput()
+        discStatus = "Ready to convert \((trimmed as NSString).lastPathComponent) to .\(discTargetFormat.rawValue.uppercased())."
+    }
+
+    func updateDefaultDiscOutput() {
+        guard !discInputPath.isEmpty else { return }
+        let ns = discInputPath as NSString
+        let ext = ns.pathExtension.lowercased()
+        let base: String
+        if ["iso", "cso", "zso"].contains(ext) {
+            base = ns.deletingPathExtension
+        } else {
+            base = discInputPath
+        }
+        discOutputPath = "\(base).\(discTargetFormat.rawValue)"
+    }
+
+    func chooseDiscFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose PSP Game Folder (EBOOT.PBP or PSP_GAME)"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            setDiscInput(url.path)
+        }
+    }
+
+    func chooseDiscFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose PSP Disc Image (.iso / .cso / .zso)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        if let iso = UTType(filenameExtension: "iso"),
+           let cso = UTType(filenameExtension: "cso"),
+           let zso = UTType(filenameExtension: "zso") {
+            panel.allowedContentTypes = [iso, cso, zso, .data]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            setDiscInput(url.path)
+        }
+    }
+
+    func chooseDiscOutputSavePath() {
+        let panel = NSSavePanel()
+        panel.title = "Save Converted PSP Disc Image"
+        let suggested = discOutputPath.isEmpty
+            ? "game.\(discTargetFormat.rawValue)"
+            : (discOutputPath as NSString).lastPathComponent
+        panel.nameFieldStringValue = suggested
+        if panel.runModal() == .OK, let url = panel.url {
+            var p = url.path
+            let wantExt = ".\(discTargetFormat.rawValue)"
+            if !p.lowercased().hasSuffix(wantExt) { p += wantExt }
+            discOutputPath = p
+        }
+    }
+
+    func startDiscConvert() {
+        guard !discIsRunning, !discInputPath.isEmpty, let tool = bundledToolPath else { return }
+        if discOutputPath.isEmpty { updateDefaultDiscOutput() }
+        let outPath = discOutputPath
+        discIsRunning = true
+        discLastSuccess = false
+        discLastOutput = nil
+        discLogs = ["Starting multi-threaded PSP disc conversion (\(discTargetFormat.rawValue.uppercased()))..."]
+        discStatus = "Converting PSP disc image..."
+
+        Task { [weak self] in
+            guard let self else { return }
+            let res = await runProcessStreaming(executable: tool, args: ["disc-convert", self.discInputPath, outPath]) { [weak self] line in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.discLogs.append(line)
+                }
+            }
+            self.discIsRunning = false
+            if res == 0 {
+                self.discLastSuccess = true
+                self.discLastOutput = outPath
+                self.discStatus = "Done! Created \((outPath as NSString).lastPathComponent)"
+            } else {
+                self.discStatus = "Conversion failed (exit code \(res)). Check the log below."
             }
         }
     }
@@ -548,6 +691,8 @@ struct RootContentView: View {
                 switch vm.selectedTab {
                 case .port:
                     InstallerConverterView(vm: vm)
+                case .disc:
+                    DiscConverterView(vm: vm)
                 case .controls:
                     ControlsGuideView(vm: vm)
                 case .verify:
@@ -770,6 +915,20 @@ struct InstallerConverterView: View {
 
                         Toggle("Pre-decompress Yaz0 archives (faster PSP loading)", isOn: $vm.decompressYaz0)
                         Toggle("Also create installable .zip archive", isOn: $vm.createZip)
+
+                        HStack {
+                            Text("UMD Disc Image:")
+                                .font(.subheadline)
+                            Spacer()
+                            Picker("", selection: $vm.discExportFormat) {
+                                ForEach(DiscExportFormat.allCases) { fmt in
+                                    Text(fmt.label).tag(fmt)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                        }
+
                         Toggle(
                             vm.bundledEbootPath != nil
                                 ? "Rebuild EBOOT.PBP from source (optional — bundled runtime ready)"
@@ -809,7 +968,16 @@ struct InstallerConverterView: View {
                             Button {
                                 vm.revealInFinder(ported)
                             } label: {
-                                Label("Reveal TP_PSP in Finder", systemImage: "folder.fill")
+                                Label("Reveal TP_PSP", systemImage: "folder.fill")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        if let discImg = vm.lastDiscImagePath, vm.lastPortSuccess {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: discImg)])
+                            } label: {
+                                Label("Reveal \((discImg as NSString).lastPathComponent)", systemImage: "opticaldisc.fill")
                             }
                             .buttonStyle(.bordered)
                         }
@@ -1163,6 +1331,202 @@ struct VerifyPackageView: View {
             Text(label).font(.subheadline)
             Spacer()
             Text(value).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Tab 2: Integrated PSP Disc Converter (Folder / ISO / CSO / ZSO)
+
+struct DiscConverterView: View {
+    @ObservedObject var vm: PorterViewModel
+
+    private func handleDiscDrop(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        let viewModel = vm
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            guard let url else { return }
+            let path = url.path
+            Task { @MainActor in
+                viewModel.setDiscInput(path)
+            }
+        }
+        return true
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("PSP Disc Converter (ISO / CSO / ZSO)")
+                        .font(.title.bold())
+                        .foregroundStyle(.white)
+                    Text("Convert any PSP homebrew folder (EBOOT.PBP or PSP_GAME) or existing .iso / .cso / .zso into a compressed UMD image for PPSSPP & PSP CFW.")
+                        .foregroundStyle(.secondary)
+                }
+
+                // Drop Zone
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("1. Source PSP Game Folder or Disc Image", systemImage: "opticaldisc.fill")
+                        .font(.headline)
+                        .foregroundStyle(TwilightPalette.gold)
+
+                    VStack(spacing: 10) {
+                        Image(systemName: vm.discInputPath.isEmpty ? "tray.and.arrow.down.fill" : "opticaldisc.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(vm.discIsDropTargeted ? TwilightPalette.twilightTeal : TwilightPalette.gold)
+                        if vm.discInputPath.isEmpty {
+                            Text("Drag & drop a PSP game folder, .iso, .cso, or .zso here")
+                                .font(.headline)
+                            Text("Preserves PARAM.SFO MEMSIZE=1 and packages EBOOT.PBP sibling data into UMD SYSDIR")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text((vm.discInputPath as NSString).lastPathComponent)
+                                .font(.headline)
+                                .lineLimit(1)
+                            Text(vm.discInputPath)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        HStack(spacing: 10) {
+                            Button("Choose PSP Game Folder…") {
+                                vm.chooseDiscFolder()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(TwilightPalette.gold.opacity(0.85))
+                            .foregroundStyle(.black)
+
+                            Button("Choose .iso / .cso / .zso…") {
+                                vm.chooseDiscFile()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(vm.discIsDropTargeted ? TwilightPalette.twilightTeal.opacity(0.14) : Color.black.opacity(0.25))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(
+                                        vm.discIsDropTargeted ? TwilightPalette.twilightTeal : TwilightPalette.cardBorder,
+                                        style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                                    )
+                            )
+                    )
+                    .onDrop(of: [UTType.fileURL], isTargeted: $vm.discIsDropTargeted, perform: handleDiscDrop)
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 14).fill(TwilightPalette.card))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(TwilightPalette.cardBorder, lineWidth: 1))
+
+                // Format & Output Path
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("2. Output Format & Destination", systemImage: "doc.zipper")
+                        .font(.headline)
+                        .foregroundStyle(TwilightPalette.gold)
+
+                    HStack(spacing: 10) {
+                        ForEach([DiscExportFormat.cso, .zso, .iso]) { fmt in
+                            Button {
+                                vm.discTargetFormat = fmt
+                                vm.updateDefaultDiscOutput()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(".\(fmt.rawValue.uppercased())")
+                                        .font(.headline)
+                                        .foregroundStyle(vm.discTargetFormat == fmt ? TwilightPalette.gold : .white)
+                                    Text(fmt == .cso ? "Deflate • Smallest universal size"
+                                         : fmt == .zso ? "LZ4 • Fastest PSP/PPSSPP reads"
+                                         : "Raw ISO-9660 • Uncompressed")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(vm.discTargetFormat == fmt ? TwilightPalette.gold.opacity(0.14) : Color.black.opacity(0.20))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(vm.discTargetFormat == fmt ? TwilightPalette.gold : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack {
+                        TextField("Output path (.cso / .zso / .iso)", text: $vm.discOutputPath)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Save As…") { vm.chooseDiscOutputSavePath() }
+                    }
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 14).fill(TwilightPalette.card))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(TwilightPalette.cardBorder, lineWidth: 1))
+
+                // Run + Log
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Button {
+                            vm.startDiscConvert()
+                        } label: {
+                            HStack {
+                                Image(systemName: vm.discIsRunning ? "gearshape.2.fill" : "arrow.triangle.2.circlepath.circle.fill")
+                                Text(vm.discIsRunning ? "Converting…" : "Convert to .\(vm.discTargetFormat.rawValue.uppercased())")
+                                    .font(.headline)
+                            }
+                            .frame(minWidth: 210)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TwilightPalette.gold)
+                        .foregroundStyle(.black)
+                        .disabled(vm.discIsRunning || vm.discInputPath.isEmpty)
+
+                        if let outFile = vm.discLastOutput, vm.discLastSuccess {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: outFile)])
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "folder.fill")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Spacer()
+                        Text(vm.discStatus)
+                            .font(.caption)
+                            .foregroundStyle(vm.discLastSuccess ? .green : .secondary)
+                            .lineLimit(2)
+                    }
+
+                    if !vm.discLogs.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(Array(vm.discLogs.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.86))
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                        }
+                        .frame(height: 130)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.45)))
+                    }
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 14).fill(TwilightPalette.card))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(TwilightPalette.cardBorder, lineWidth: 1))
+            }
+            .padding(24)
         }
     }
 }

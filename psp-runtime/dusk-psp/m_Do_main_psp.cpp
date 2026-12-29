@@ -4,13 +4,13 @@
  *
  * Configures:
  * - PSP_MODULE_INFO("TP_PSP", 0, 1, 0) + THREAD_ATTR_VFPU
- * - PSP_LARGE_MEMORY (enables 52+ MiB user RAM on PSP-2000/3000/Go/Street/PPSSPP
- *   when packaged with `mksfoex -d MEMSIZE=1`)
+ * - MEMSIZE=1 (64 MiB Large Memory Mode on PSP-2000/3000/Go/Street/PPSSPP)
  * - 333 MHz CPU / 166 MHz Bus clock boost (modeled on z2442/oot-PSP)
  * - Home-button Exit Callback thread
  * - Verification of `data/tp_data.pak` (TPPK), `data/dol_sections.bin` (TPDL),
  *   and `data/tex_cache.ptx` (TPTX)
- * - Rust VFPU self-test & handoff into Twilight Princess runtime loop
+ * - Rust VFPU self-test, Dusklight core (JKernel/JMath/JSupport/SSystem/m_Do_mtx/f_pc)
+ *   initialization, and interactive 60 FPS GX -> SCE GU 3D runtime harness
  */
 
 #include <cmath>
@@ -38,20 +38,18 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-
 PSP_MODULE_INFO("TP_PSP", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
-PSP_HEAP_SIZE_KB(-1024);
+PSP_HEAP_SIZE_KB(-2048);
 
 extern "C" {
 void tp_psp_hud_show_boot_banner(const char* statusLine);
-void tp_psp_hud_tick_frame(void);
+void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stickY,
+                                  int8_t cstickX, int8_t cstickY);
 bool tp_psp_dvd_is_ready(void);
 void tp_psp_gx_begin_frame(void);
-void tp_psp_gx_end_frame(void);
+void tp_psp_gx_finish_draw(void);
+void tp_psp_gx_present_frame(void);
 
 #ifdef TP_PSP_LINK_DUSKLIGHT_CORE
 int tp_dusklight_core_step(void);
@@ -90,28 +88,71 @@ bool verify_rust_vfpu_kernel() {
     C_MTXConcat(a, b, c);
     Vec src{1.0f, 0.0f, 0.0f}, dst{};
     C_MTXMultVec(c, &src, &dst);
-    // Expected: rotated (0,1,0) + translate (10,20,30) = (10, 21, 30)
     return std::fabs(dst.x - 10.0f) < 0.01f &&
            std::fabs(dst.y - 21.0f) < 0.01f &&
            std::fabs(dst.z - 30.0f) < 0.01f;
 }
 
-void render_interactive_preview_scene(float angle) {
-    // 3D hardware-transformed Twilight Triforce/Crystal scene rendered through
-    // the exact Dolphin GX -> PSP GU + Rust VFPU matrix pipeline when waiting
-    // for full stage startup or running with synthetic verification ROMs.
+void draw_golden_prism(float cx, float cy, float cz, float halfW, float halfH, float halfD) {
+    // 3D beveled triangular golden prism (front, back, and 3 side faces) via Dolphin GX -> PSP GU
+    const float topX = cx,         topY = cy + halfH;
+    const float blX  = cx - halfW, blY  = cy - halfH;
+    const float brX  = cx + halfW, brY  = cy - halfH;
+    const float fz   = cz + halfD;
+    const float bz   = cz - halfD;
+
+    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 24);
+    // Front face (bright gold)
+    GXPosition3f32(topX, topY, fz); GXColor4u8(255, 236, 110, 255);
+    GXPosition3f32(blX,  blY,  fz); GXColor4u8(236, 184,  48, 255);
+    GXPosition3f32(brX,  brY,  fz); GXColor4u8(244, 198,  58, 255);
+
+    // Back face (warm amber)
+    GXPosition3f32(topX, topY, bz); GXColor4u8(245, 206,  72, 255);
+    GXPosition3f32(brX,  brY,  bz); GXColor4u8(196, 142,  28, 255);
+    GXPosition3f32(blX,  blY,  bz); GXColor4u8(210, 156,  34, 255);
+
+    // Left bevel quad (2 triangles)
+    GXPosition3f32(topX, topY, fz); GXColor4u8(255, 224,  92, 255);
+    GXPosition3f32(topX, topY, bz); GXColor4u8(190, 138,  26, 255);
+    GXPosition3f32(blX,  blY,  bz); GXColor4u8(168, 116,  20, 255);
+    GXPosition3f32(topX, topY, fz); GXColor4u8(255, 224,  92, 255);
+    GXPosition3f32(blX,  blY,  bz); GXColor4u8(168, 116,  20, 255);
+    GXPosition3f32(blX,  blY,  fz); GXColor4u8(224, 168,  38, 255);
+
+    // Right bevel quad (2 triangles)
+    GXPosition3f32(topX, topY, fz); GXColor4u8(248, 210,  78, 255);
+    GXPosition3f32(brX,  brY,  fz); GXColor4u8(204, 148,  30, 255);
+    GXPosition3f32(brX,  brY,  bz); GXColor4u8(152, 102,  16, 255);
+    GXPosition3f32(topX, topY, fz); GXColor4u8(248, 210,  78, 255);
+    GXPosition3f32(brX,  brY,  bz); GXColor4u8(152, 102,  16, 255);
+    GXPosition3f32(topX, topY, bz); GXColor4u8(184, 130,  24, 255);
+
+    // Bottom bevel quad (2 triangles)
+    GXPosition3f32(blX, blY, fz); GXColor4u8(190, 135, 24, 255);
+    GXPosition3f32(blX, blY, bz); GXColor4u8(130,  86, 14, 255);
+    GXPosition3f32(brX, brY, bz); GXColor4u8(130,  86, 14, 255);
+    GXPosition3f32(blX, blY, fz); GXColor4u8(190, 135, 24, 255);
+    GXPosition3f32(brX, brY, bz); GXColor4u8(130,  86, 14, 255);
+    GXPosition3f32(brX, brY, fz); GXColor4u8(190, 135, 24, 255);
+    GXEnd();
+}
+
+void render_interactive_preview_scene(float yaw, float pitch, float dist) {
+    // 3D hardware-transformed Twilight Triforce Crest rendered through
+    // Dolphin GX -> PSP GU + Rust Allegrex VFPU matrix pipeline.
     Mtx44 proj{};
-    C_MTXPerspective(proj, 50.0f, 480.0f / 272.0f, 1.0f, 1000.0f);
+    C_MTXPerspective(proj, 48.0f, 480.0f / 272.0f, 0.5f, 100.0f);
     GXSetProjection(proj, GX_PERSPECTIVE);
 
     Mtx view{}, rotY{}, rotX{}, mv{}, tmp{};
-    Point3d cam{0.0f, 0.5f, 6.0f};
+    Point3d cam{0.0f, 0.0f, dist};
     Vec up{0.0f, 1.0f, 0.0f};
     Point3d target{0.0f, 0.0f, 0.0f};
     C_MTXLookAt(view, &cam, &up, &target);
-    C_MTXRotRad(rotY, 'y', angle);
-    C_MTXRotRad(rotX, 'x', angle * 0.45f);
-    C_MTXConcat(rotY, rotX, tmp);
+    C_MTXRotRad(rotY, 'y', yaw);
+    C_MTXRotRad(rotX, 'x', pitch);
+    C_MTXConcat(rotX, rotY, tmp);
     C_MTXConcat(view, tmp, mv);
     GXLoadPosMtxImm(mv, GX_PNMTX0);
     GXSetCurrentMtx(GX_PNMTX0);
@@ -120,25 +161,10 @@ void render_interactive_preview_scene(float angle) {
     GXSetCullMode(GX_CULL_NONE);
     GXSetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 
-    // Draw golden Triforce 3D pyramid via GXBegin/GXEnd
-    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 12);
-    // Front face
-    GXPosition3f32( 0.0f,  1.4f,  0.0f); GXColor4u8(255, 224,  80, 255);
-    GXPosition3f32(-1.2f, -1.0f,  1.2f); GXColor4u8(220, 160,  30, 255);
-    GXPosition3f32( 1.2f, -1.0f,  1.2f); GXColor4u8(220, 160,  30, 255);
-    // Right face
-    GXPosition3f32( 0.0f,  1.4f,  0.0f); GXColor4u8(255, 210,  70, 255);
-    GXPosition3f32( 1.2f, -1.0f,  1.2f); GXColor4u8(180, 125,  20, 255);
-    GXPosition3f32( 1.2f, -1.0f, -1.2f); GXColor4u8(140,  95,  15, 255);
-    // Back face
-    GXPosition3f32( 0.0f,  1.4f,  0.0f); GXColor4u8(240, 195,  55, 255);
-    GXPosition3f32( 1.2f, -1.0f, -1.2f); GXColor4u8(160, 110,  20, 255);
-    GXPosition3f32(-1.2f, -1.0f, -1.2f); GXColor4u8(160, 110,  20, 255);
-    // Left face
-    GXPosition3f32( 0.0f,  1.4f,  0.0f); GXColor4u8(255, 235, 110, 255);
-    GXPosition3f32(-1.2f, -1.0f, -1.2f); GXColor4u8(200, 145,  25, 255);
-    GXPosition3f32(-1.2f, -1.0f,  1.2f); GXColor4u8(230, 175,  35, 255);
-    GXEnd();
+    // Three interlocking golden 3D triangles (clean-room Twilight Crest)
+    draw_golden_prism( 0.00f,  0.72f, 0.0f, 0.68f, 0.62f, 0.22f);
+    draw_golden_prism(-0.74f, -0.58f, 0.0f, 0.68f, 0.62f, 0.22f);
+    draw_golden_prism( 0.74f, -0.58f, 0.0f, 0.68f, 0.62f, 0.22f);
 }
 
 } // namespace
@@ -162,7 +188,7 @@ int main(int argc, char* argv[]) {
     const bool vfpuOk = verify_rust_vfpu_kernel();
     if (!tp_psp_dvd_is_ready()) {
         tp_psp_hud_show_boot_banner(
-            vfpuOk ? "Missing data/tp_data.pak! Run 'tp-psp port <game.iso>' on Mac."
+            vfpuOk ? "Missing data/tp_data.pak! Port your GameCube ROM first."
                    : "VFPU self-test failed & missing data/tp_data.pak");
         while (!g_exitRequested) {
             sceDisplayWaitVblankStart();
@@ -180,39 +206,55 @@ int main(int argc, char* argv[]) {
     }
 
     char banner[128];
-    std::snprintf(banner, sizeof(banner), "VFPU=%s | COPYDATE=%s | Initializing GU...",
+    std::snprintf(banner, sizeof(banner), "VFPU=%s | COPYDATE=%s | Starting GU & Dusklight Core...",
                   vfpuOk ? "OK" : "ERR", copydate);
     tp_psp_hud_show_boot_banner(banner);
-    sceKernelDelayThread(1200000);
+    sceKernelDelayThread(900000);
 
     GXInit(nullptr, 0);
-    GXSetCopyClear(GXColor{16, 12, 28, 255}, 0xFFFFFF);
+    GXSetCopyClear(GXColor{18, 22, 48, 255}, 0xFFFFFF);
 
 #ifdef TP_PSP_LINK_DUSKLIGHT_CORE
     tp_dusklight_core_init();
 #endif
 
-    float angle = 0.0f;
+    float yaw = 0.0f;
+    float pitch = 0.18f;
+    float dist = 5.4f;
     PADStatus pads[PAD_MAX_CONTROLLERS]{};
 
     while (!g_exitRequested) {
         dusk::game_clock::advance();
         PADRead(pads);
 
+        // Interactive camera controls (Analog Stick + D-Pad C-Stick + L/R zoom)
+        yaw += 0.018f
+             + (static_cast<float>(pads[0].stickX) / 100.0f) * 0.055f
+             + (static_cast<float>(pads[0].substickX) / 96.0f) * 0.045f;
+        pitch += (static_cast<float>(pads[0].stickY) / 100.0f) * 0.035f
+               + (static_cast<float>(pads[0].substickY) / 96.0f) * 0.035f;
+        if (pitch > 1.2f) pitch = 1.2f;
+        if (pitch < -1.2f) pitch = -1.2f;
+
+        if (pads[0].button & PAD_TRIGGER_L) dist -= 0.06f;
+        if (pads[0].button & PAD_TRIGGER_R) dist += 0.06f;
+        if (dist < 3.0f) dist = 3.0f;
+        if (dist > 10.0f) dist = 10.0f;
+
         if (aurora_begin_frame()) {
 #ifdef TP_PSP_LINK_DUSKLIGHT_CORE
             if (tp_dusklight_core_step() == 0) {
-                render_interactive_preview_scene(angle);
+                render_interactive_preview_scene(yaw, pitch, dist);
             }
 #else
-            render_interactive_preview_scene(angle);
+            render_interactive_preview_scene(yaw, pitch, dist);
 #endif
-            tp_psp_hud_tick_frame();
-            aurora_end_frame();
+            // Finish GE 3D rasterization, draw RGB565 HUD directly onto draw buffer, then swap!
+            tp_psp_gx_finish_draw();
+            tp_psp_hud_render_on_drawbuf(pads[0].button, pads[0].stickX, pads[0].stickY,
+                                         pads[0].substickX, pads[0].substickY);
+            tp_psp_gx_present_frame();
         }
-
-        // Allow analog stick to orbit preview camera or drive game controls
-        angle += 0.025f + (static_cast<float>(pads[0].stickX) / 100.0f) * 0.05f;
     }
 
     aurora_shutdown();

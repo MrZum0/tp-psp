@@ -6,6 +6,7 @@ pub mod builder;
 pub mod gcm;
 pub mod gx_tex;
 pub mod pak;
+pub mod psp_disc;
 pub mod rarc;
 pub mod synth;
 pub mod yaz0;
@@ -72,6 +73,7 @@ pub struct PortOptions {
     pub max_tex_override: Option<u16>,
     pub decompress_yaz0: bool,
     pub zip_output: Option<PathBuf>,
+    pub disc_image_output: Option<PathBuf>,
     pub prebuilt_eboot: Option<PathBuf>,
     pub repo_root: Option<PathBuf>,
     pub jobs: usize,
@@ -85,6 +87,7 @@ pub struct PortOutcome {
     pub stats: ConvertStats,
     pub verification: VerificationReport,
     pub zip_path: Option<PathBuf>,
+    pub disc_image_path: Option<PathBuf>,
 }
 
 pub fn inspect_rom(rom_path: &Path) -> Result<InspectReport> {
@@ -475,11 +478,20 @@ where
         None
     };
 
+    let disc_image_path = if let Some(dp) = &opts.disc_image_output {
+        log(&format!("Exporting PSP UMD disc image: {}", dp.display()));
+        psp_disc::convert_psp_disc(&port_dir, dp, &mut log)?;
+        Some(dp.clone())
+    } else {
+        None
+    };
+
     log("Port complete!");
     Ok(PortOutcome {
         port_dir,
         stats,
         verification,
         zip_path,
+        disc_image_path,
     })
 }

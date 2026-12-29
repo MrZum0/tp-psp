@@ -109,19 +109,27 @@ u32 g_tickCounter = 0;
 
 extern "C" {
 
+void tp_dusklight_core_stats(u32* outHeapFreeBytes, u32* outTicks) {
+    if (outHeapFreeBytes) {
+        *outHeapFreeBytes = g_rootHeap ? static_cast<u32>(g_rootHeap->getTotalFreeSize()) : 0;
+    }
+    if (outTicks) {
+        *outTicks = g_tickCounter;
+    }
+}
+
 void tp_dusklight_core_init(void) {
     if (g_coreInited) return;
 
-    // Initialize JSystem root heap inside our PSP OS Arena
+    // Initialize JSystem root heap inside our PSP OS Arena (maxHeaps = 16)
     void* lo = OSGetArenaLo();
     void* hi = OSGetArenaHi();
     if (lo && hi && hi > lo) {
-        const u32 arenaBytes = static_cast<u32>(static_cast<u8*>(hi) - static_cast<u8*>(lo));
-        const u32 heapSize = arenaBytes > (8 * 1024 * 1024) ? (8 * 1024 * 1024) : (arenaBytes / 2);
-        g_rootHeap = JKRExpHeap::createRoot(heapSize, false);
+        g_rootHeap = JKRExpHeap::createRoot(16, false);
         if (g_rootHeap) {
             g_rootHeap->becomeCurrentHeap();
-            OSReport("[CORE] Dusklight JKernel root heap active: %u KiB\n", heapSize / 1024);
+            OSReport("[CORE] Dusklight JKernel root heap active: %u KiB free\n",
+                     static_cast<unsigned>(g_rootHeap->getTotalFreeSize() / 1024));
         }
     }
 
