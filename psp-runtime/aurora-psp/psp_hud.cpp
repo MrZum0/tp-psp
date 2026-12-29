@@ -148,7 +148,7 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
 
     pspDebugScreenSetTextColor(0x0060D8FFu);
     pspDebugScreenSetXY(1, 0);
-    pspDebugScreenPrintf("TP-PSP v0.4.1 [%s | Stage:%s | %u TPTX] %.1f FPS",
+    pspDebugScreenPrintf("TP-PSP v0.4.2 [%s | Stage:%s | %u TPTX] %.1f FPS",
                          gameId, stageName ? stageName : "BOOT", tp_psp_gx_get_tptx_count(), s_measuredFps);
 
     pspDebugScreenSetTextColor(0x0090FF90u);

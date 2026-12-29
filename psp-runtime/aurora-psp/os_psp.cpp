@@ -53,18 +53,34 @@ struct TrackedThread {
 TrackedThread g_threads[kMaxTrackedThreads]{};
 
 void register_thread(SceUID thid, OSThread* ost) {
+    const unsigned int intr = sceKernelCpuSuspendIntr();
     for (int i = 0; i < kMaxTrackedThreads; ++i) {
-        if (g_threads[i].thid == thid) { g_threads[i].ost = ost; return; }
+        if (g_threads[i].thid == thid) {
+            g_threads[i].ost = ost;
+            sceKernelCpuResumeIntr(intr);
+            return;
+        }
     }
     for (int i = 0; i < kMaxTrackedThreads; ++i) {
-        if (g_threads[i].thid == 0) { g_threads[i] = {thid, ost}; return; }
+        if (g_threads[i].thid == 0) {
+            g_threads[i] = {thid, ost};
+            sceKernelCpuResumeIntr(intr);
+            return;
+        }
     }
+    sceKernelCpuResumeIntr(intr);
 }
 
 void unregister_thread(SceUID thid) {
+    const unsigned int intr = sceKernelCpuSuspendIntr();
     for (int i = 0; i < kMaxTrackedThreads; ++i) {
-        if (g_threads[i].thid == thid) { g_threads[i] = {0, nullptr}; return; }
+        if (g_threads[i].thid == thid) {
+            g_threads[i] = {0, nullptr};
+            sceKernelCpuResumeIntr(intr);
+            return;
+        }
     }
+    sceKernelCpuResumeIntr(intr);
 }
 
 void log_write_raw(const char* text) {
@@ -220,7 +236,9 @@ void DCInvalidateRange(void* addr, u32 nBytes) {
     if (addr && nBytes) {
         const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
         const uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + nBytes + 63u) & ~static_cast<uintptr_t>(63u);
-        sceKernelDcacheInvalidateRange(reinterpret_cast<void*>(start), static_cast<unsigned int>(end - start));
+        // PSP has no external GC DSP DMA writing behind the CPU's back; writeback+invalidate
+        // prevents discarding dirty CPU cache lines (e.g. JASDsp::CH_BUF) on real PSP hardware.
+        sceKernelDcacheWritebackInvalidateRange(reinterpret_cast<void*>(start), static_cast<unsigned int>(end - start));
     }
 }
 
@@ -288,57 +306,64 @@ BOOL OSJoinThread(OSThread* thread, void** val) {
 }
 void OSSetCurrentThreadName(const char* /*name*/) {}
 
-/* Recursive Dolphin OSMutex backed by a PSP semaphore + owner thread ID + depth counter.
- * Dolphin's JKRHeap / JKRArchive / mDoDvdThd require recursive mutex semantics! */
+/* Zero-kernel-object interrupt-safe recursive Dolphin OSMutex.
+ * Dolphin has no OSDestroyMutex(), and Twilight Princess creates hundreds of OSMutexes
+ * across JKRHeap, JKRDvdFile (including stack temporaries), JASHeap, JASWaveArc, and
+ * JASMemPool_MultiThreaded — using PSP semaphores leaks and exhausts the ~256 kernel
+ * semaphore table limit, silently disabling mutual exclusion and corrupting audio/heap pools.
+ * Using Allegrex interrupt suspension + owner SceUID + recursion count consumes 0 kernel
+ * objects, never leaks, works even on zero-initialized static OSMutexes, and sleeps briefly
+ * on contention so lower-priority owners always make forward progress. */
 void OSInitMutex(OSMutex* mutex) {
     if (!mutex) return;
     std::memset(mutex, 0, sizeof(OSMutex));
-    const SceUID sema = sceKernelCreateSema("tp_mtx", 0, 1, 1, nullptr);
-    mutex->thread = reinterpret_cast<OSThread*>(static_cast<intptr_t>(sema));
-    mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(-1)); // owner SceUID
-    mutex->count = 0;
 }
 
 void OSLockMutex(OSMutex* mutex) {
     if (!mutex) return;
     const SceUID self = sceKernelGetThreadId();
-    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->queue.head));
-    if (owner == self) {
-        ++mutex->count;
-        return;
+    for (;;) {
+        const unsigned int intr = sceKernelCpuSuspendIntr();
+        const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
+        if (owner == 0 || owner == self) {
+            mutex->thread = reinterpret_cast<OSThread*>(static_cast<intptr_t>(self));
+            ++mutex->count;
+            sceKernelCpuResumeIntr(intr);
+            return;
+        }
+        sceKernelCpuResumeIntr(intr);
+        sceKernelDelayThread(100);
     }
-    const SceUID sema = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
-    if (sema >= 0) sceKernelWaitSema(sema, 1, nullptr);
-    mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(self));
-    mutex->count = 1;
 }
 
 void OSUnlockMutex(OSMutex* mutex) {
     if (!mutex) return;
     const SceUID self = sceKernelGetThreadId();
-    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->queue.head));
-    if (owner != self) return;
-    if (--mutex->count > 0) return;
-    mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(-1));
-    const SceUID sema = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
-    if (sema >= 0) sceKernelSignalSema(sema, 1);
+    const unsigned int intr = sceKernelCpuSuspendIntr();
+    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
+    if (owner == self) {
+        if (mutex->count > 1) {
+            --mutex->count;
+        } else {
+            mutex->count = 0;
+            mutex->thread = nullptr;
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
 }
 
 BOOL OSTryLockMutex(OSMutex* mutex) {
     if (!mutex) return FALSE;
     const SceUID self = sceKernelGetThreadId();
-    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->queue.head));
-    if (owner == self) {
+    const unsigned int intr = sceKernelCpuSuspendIntr();
+    const SceUID owner = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
+    if (owner == 0 || owner == self) {
+        mutex->thread = reinterpret_cast<OSThread*>(static_cast<intptr_t>(self));
         ++mutex->count;
+        sceKernelCpuResumeIntr(intr);
         return TRUE;
     }
-    const SceUID sema = static_cast<SceUID>(reinterpret_cast<intptr_t>(mutex->thread));
-    if (sema < 0) return FALSE;
-    if (sceKernelPollSema(sema, 1) >= 0) {
-        mutex->queue.head = reinterpret_cast<OSThread*>(static_cast<intptr_t>(self));
-        mutex->count = 1;
-        return TRUE;
-    }
+    sceKernelCpuResumeIntr(intr);
     return FALSE;
 }
 
@@ -352,30 +377,27 @@ void OSWaitCond(OSCond* /*cond*/, OSMutex* mutex) {
 }
 void OSSignalCond(OSCond* /*cond*/) {}
 
-static SceUID g_mqSema = -1;
-
 void OSInitMessageQueue(OSMessageQueue* mq, OSMessage* msgArray, s32 msgCount) {
     if (!mq) return;
-    if (g_mqSema < 0) {
-        g_mqSema = sceKernelCreateSema("tp_mq", 0, 1, 1, nullptr);
-    }
+    const unsigned int intr = sceKernelCpuSuspendIntr();
     std::memset(mq, 0, sizeof(OSMessageQueue));
     mq->msgArray = msgArray;
     mq->msgCount = msgCount;
+    sceKernelCpuResumeIntr(intr);
 }
 
 BOOL OSSendMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
     for (;;) {
-        if (g_mqSema >= 0) sceKernelWaitSema(g_mqSema, 1, nullptr);
+        const unsigned int intr = sceKernelCpuSuspendIntr();
         if (mq->usedCount < mq->msgCount) {
             const s32 idx = (mq->firstIndex + mq->usedCount) % mq->msgCount;
             mq->msgArray[idx] = msg;
             mq->usedCount++;
-            if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+            sceKernelCpuResumeIntr(intr);
             return TRUE;
         }
-        if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+        sceKernelCpuResumeIntr(intr);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
         sceKernelDelayThread(500);
     }
@@ -384,15 +406,15 @@ BOOL OSSendMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
 BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
     for (;;) {
-        if (g_mqSema >= 0) sceKernelWaitSema(g_mqSema, 1, nullptr);
+        const unsigned int intr = sceKernelCpuSuspendIntr();
         if (mq->usedCount > 0) {
             if (msg) *msg = mq->msgArray[mq->firstIndex];
             mq->firstIndex = (mq->firstIndex + 1) % mq->msgCount;
             mq->usedCount--;
-            if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+            sceKernelCpuResumeIntr(intr);
             return TRUE;
         }
-        if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+        sceKernelCpuResumeIntr(intr);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
         sceKernelDelayThread(500);
     }
@@ -401,15 +423,15 @@ BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
 BOOL OSJamMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
     for (;;) {
-        if (g_mqSema >= 0) sceKernelWaitSema(g_mqSema, 1, nullptr);
+        const unsigned int intr = sceKernelCpuSuspendIntr();
         if (mq->usedCount < mq->msgCount) {
             mq->firstIndex = (mq->firstIndex + mq->msgCount - 1) % mq->msgCount;
             mq->msgArray[mq->firstIndex] = msg;
             mq->usedCount++;
-            if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+            sceKernelCpuResumeIntr(intr);
             return TRUE;
         }
-        if (g_mqSema >= 0) sceKernelSignalSema(g_mqSema, 1);
+        sceKernelCpuResumeIntr(intr);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
         sceKernelDelayThread(500);
     }

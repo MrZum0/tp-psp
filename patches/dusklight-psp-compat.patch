@@ -42,6 +42,36 @@ index b4c0ad6..fef3bd4 100644
  template<>
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
+diff --git a/libs/JSystem/src/JAudio2/JASAramStream.cpp b/libs/JSystem/src/JAudio2/JASAramStream.cpp
+index 74026d9..2465dec 100644
+--- a/libs/JSystem/src/JAudio2/JASAramStream.cpp
++++ b/libs/JSystem/src/JAudio2/JASAramStream.cpp
+@@ -513,7 +513,8 @@ void JASAramStream::updateChannel(u32 i_callbackType, JASChannel* i_channel,
+                         mChannelUpdateFlags |= CHANNEL_UPDATE_LOOP_FLAG;
+                     }
+                     int sp20 = field_0x0bc * block_samples + mLoopEnd % block_samples;
+-                    i_dspChannel->mSamplesLeft -= block_samples * mBufCount - sp20;
++                    u32 sub = (block_samples * mBufCount > (u32)sp20) ? (block_samples * mBufCount - (u32)sp20) : 0;
++                    i_dspChannel->mSamplesLeft = (i_dspChannel->mSamplesLeft > sub) ? (i_dspChannel->mSamplesLeft - sub) : 0;
+                     mUpdateSamplesLeft = i_dspChannel->mSamplesLeft;
+                     mChannelUpdateFlags |= CHANNEL_UPDATE_SAMPLES_LEFT;
+                     field_0x0bc += (mLoopEnd - 1) / block_samples - mLoopStart / block_samples + 1;
+@@ -558,11 +559,13 @@ void JASAramStream::updateChannel(u32 i_callbackType, JASChannel* i_channel,
+                         } else {
+                             if (mBufCount != mAramBlocksPerChannel - 1) {
+                                 mBufCount = mAramBlocksPerChannel - 1;
+-                                i_dspChannel->mEndSample -= block_samples;
++                                i_dspChannel->mEndSample = (i_dspChannel->mEndSample > block_samples)
++                                                               ? (i_dspChannel->mEndSample - block_samples) : 0;
+                                 mUpdateEndSample = i_dspChannel->mEndSample;
+                                 mChannelUpdateFlags |= CHANNEL_UPDATE_END_SAMPLE;
+                                 if (!mEndSetup) {
+-                                    i_dspChannel->mSamplesLeft -= block_samples;
++                                    i_dspChannel->mSamplesLeft = (i_dspChannel->mSamplesLeft > block_samples)
++                                                                     ? (i_dspChannel->mSamplesLeft - block_samples) : 0;
+                                     mUpdateSamplesLeft = i_dspChannel->mSamplesLeft;
+                                     mChannelUpdateFlags |= CHANNEL_UPDATE_SAMPLES_LEFT;
+                                 }
 diff --git a/libs/JSystem/src/JKernel/JKRExpHeap.cpp b/libs/JSystem/src/JKernel/JKRExpHeap.cpp
 index dc88090..415642f 100644
 --- a/libs/JSystem/src/JKernel/JKRExpHeap.cpp
@@ -63,37 +93,47 @@ index dc88090..415642f 100644
  #else
      if (ptr == NULL) {
 diff --git a/libs/JSystem/src/JKernel/JKRHeap.cpp b/libs/JSystem/src/JKernel/JKRHeap.cpp
-index 3c329e0..d7484e5 100644
+index 3c329e0..6f08441 100644
 --- a/libs/JSystem/src/JKernel/JKRHeap.cpp
 +++ b/libs/JSystem/src/JKernel/JKRHeap.cpp
-@@ -42,12 +42,42 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
+@@ -42,12 +42,52 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
  // We can't do this as we're (currently) using true OS threads. So use a true thread local.
  // On Linux/GCC, thread_local in a shared library requires global-dynamic TLS model
  // (the default local-exec is incompatible with -fPIC). MSVC and macOS/Clang handle this automatically.
 +// On Sony PSP (TARGET_PSP), GCC emutls calls pthread_key_create which aborts unless pthread_init() ran,
 +// so use a direct static pointer just like GCN.
 +#if defined(TARGET_PSP) || defined(__PSP__)
++#include <pspkernel.h>
 +#include <pspthreadman.h>
 +namespace {
 +struct PspHeapSlot {
 +    SceUID thid;
 +    JKRHeap* heap;
 +};
-+static PspHeapSlot s_pspHeapSlots[16];
++static PspHeapSlot s_pspHeapSlots[32];
 +static JKRHeap* s_pspFallbackHeap = nullptr;
 +
 +inline JKRHeap*& psp_current_heap_ref() {
 +    const SceUID tid = sceKernelGetThreadId();
-+    for (int i = 0; i < 16; ++i) {
++    for (int i = 0; i < 32; ++i) {
 +        if (s_pspHeapSlots[i].thid == tid) {
++            return s_pspHeapSlots[i].heap;
++        }
++    }
++    const unsigned int intr = sceKernelCpuSuspendIntr();
++    for (int i = 0; i < 32; ++i) {
++        if (s_pspHeapSlots[i].thid == tid) {
++            sceKernelCpuResumeIntr(intr);
 +            return s_pspHeapSlots[i].heap;
 +        }
 +        if (s_pspHeapSlots[i].thid == 0) {
 +            s_pspHeapSlots[i].thid = tid;
-+            s_pspHeapSlots[i].heap = s_pspFallbackHeap;
++            s_pspHeapSlots[i].heap = JKRHeap::getSystemHeap() ? JKRHeap::getSystemHeap() : s_pspFallbackHeap;
++            sceKernelCpuResumeIntr(intr);
 +            return s_pspHeapSlots[i].heap;
 +        }
 +    }
++    sceKernelCpuResumeIntr(intr);
 +    return s_pspFallbackHeap;
 +}
 +} // namespace
@@ -182,6 +222,307 @@ index 3015130..33a52d6 100644
  
  typedef struct ModMeta {
      uint32_t struct_size;
+diff --git a/src/dusk/audio/Adpcm.cpp b/src/dusk/audio/Adpcm.cpp
+index 67b9ac9..91297a3 100644
+--- a/src/dusk/audio/Adpcm.cpp
++++ b/src/dusk/audio/Adpcm.cpp
+@@ -31,11 +31,13 @@ static s16 Clamp16(s32 value) {
+ }
+ 
+ void dusk::audio::Adpcm4ToPcm16(const u8* adpcm, size_t adpcmLength, s16* pcm, size_t pcmLength, s16& hist2, s16& hist1) {
+-    assert (adpcmLength % AdpcmFrameSize == 0 && "ADPCM must be divisible by frame size");
++    if (!adpcm || !pcm || adpcmLength < static_cast<size_t>(AdpcmFrameSize) || pcmLength == 0) {
++        return;
++    }
+ 
+     auto endPtr = pcm + pcmLength;
+ 
+-    for (int i = 0; i < adpcmLength; i += AdpcmFrameSize) {
++    for (size_t i = 0; i + static_cast<size_t>(AdpcmFrameSize) <= adpcmLength; i += AdpcmFrameSize) {
+         u8 header = adpcm[i];
+ 
+         s32 scale = 1 << (header >> 4);
+diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
+index 92bfb74..b8b7a37 100644
+--- a/src/dusk/audio/DuskDsp.cpp
++++ b/src/dusk/audio/DuskDsp.cpp
+@@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
+ }
+ 
+ static u32 ConvertSamplesToDataLength(const JASDsp::TChannel& channel, u32 samples) {
+-    if (samples % channel.mSamplesPerBlock != 0) {
+-        // Ensure we round up.
+-        samples += channel.mSamplesPerBlock;
+-        //CRASH("Indivisible sample count: %d\n", samples);
++    if (channel.mSamplesPerBlock == 0 || samples == 0) {
++        return 0;
+     }
+-
+-    return (samples / channel.mSamplesPerBlock) * BlockBytes(channel);
++    const u32 blocks = (samples / channel.mSamplesPerBlock) +
++                       ((samples % channel.mSamplesPerBlock != 0) ? 1u : 0u);
++    return blocks * BlockBytes(channel);
+ }
+ 
+ /**
+@@ -109,7 +108,9 @@ static u32 ConvertSamplesToDataLength(const JASDsp::TChannel& channel, u32 sampl
+ static void ResetChannel(JASDsp::TChannel& channel, ChannelAuxData& aux) {
+     aux.resetCount += 1;
+ 
+-    channel.mSamplesLeft = channel.mEndSample - channel.mSamplePosition;
++    channel.mSamplesLeft = (channel.mEndSample >= channel.mSamplePosition)
++                               ? (channel.mEndSample - channel.mSamplePosition)
++                               : 0;
+ 
+     aux.hist0 = 0;
+     aux.hist1 = 0;
+@@ -266,25 +267,26 @@ static void ReadSampleData(
+     size_t dataLength,
+     s16* pcm,
+     size_t pcmLength) {
++    if (!data || !pcm || pcmLength == 0 || dataLength == 0) {
++        return;
++    }
+     if (channel.mSamplesPerBlock == 1) {
+         if (channel.mBytesPerBlock == 0x10) {
+-            // PCM16
+-            assert(reinterpret_cast<uintptr_t>(data) % 2 == 0 && "PCM data must be aligned");
+-            assert(dataLength % 2 == 0 && "Data length must be multiple of 2");
+-            assert(dataLength * 2 >= pcmLength && "Input too small!");
+-
+-            auto srcPcm = reinterpret_cast<const BE(s16)*>(data);
+-            for (size_t i = 0; i < pcmLength; i++) {
+-                pcm[i] = srcPcm[i];
++            // PCM16 (byte-safe big-endian load for MIPS32 alignment safety)
++            const size_t safeCount = std::min(pcmLength, dataLength / 2);
++            for (size_t i = 0; i < safeCount; i++) {
++                const u16 hi = data[i * 2 + 0];
++                const u16 lo = data[i * 2 + 1];
++                pcm[i] = static_cast<s16>((hi << 8) | lo);
+             }
+         } else {
+-            CRASH("Unsupported format: PCM8");
++            std::memset(pcm, 0, pcmLength * sizeof(s16));
+         }
+     } else {
+         if (channel.mBytesPerBlock == 9) {
+             Adpcm4ToPcm16(data, dataLength, pcm, pcmLength, aux.hist1, aux.hist0);
+         } else {
+-            CRASH("Unsupported format: ADPCM2");
++            std::memset(pcm, 0, pcmLength * sizeof(s16));
+         }
+     }
+ }
+@@ -301,10 +303,22 @@ static int ReadChannelSamplesChunk(
+     s16* outBuf,
+     int outBufSize) {
+ 
+-    assert(desiredSamples >= 0);
++    if (desiredSamples <= 0 || outBufSize <= 0 || !outBuf || channel.mSamplesPerBlock == 0) {
++        return 0;
++    }
++    desiredSamples = std::min(desiredSamples, ChannelAuxData::DECODE_BUF_SIZE);
++    outBufSize = std::min(outBufSize, ChannelAuxData::DECODE_BUF_SIZE);
++    if (channel.mSamplesLeft == 0 || channel.mSamplesLeft > 0x7FFFFFFFu) {
++        channel.mSamplesLeft = 0;
++        return 0;
++    }
+ 
+-    auto aramBase = static_cast<u8 const*>(channel.mAramBaseAddress ? channel.mAramBaseAddress : ARGetStorageAddress());
+-    aramBase += channel.mWaveAramAddress;
++    const bool useMainMem = (channel.mAramBaseAddress != nullptr);
++    const u8* baseStorage = static_cast<const u8*>(useMainMem ? channel.mAramBaseAddress : ARGetStorageAddress());
++    if (!baseStorage) {
++        channel.mSamplesLeft = 0;
++        return 0;
++    }
+ 
+     auto curSamplePosition = channel.mSamplePosition;
+     u32 skipSamples = curSamplePosition % channel.mSamplesPerBlock;
+@@ -312,6 +326,10 @@ static int ReadChannelSamplesChunk(
+         // We need to start reading in the middle of a block. This can happen thanks to loops.
+         // So we move back to the start of the block and keep track that those samples should
+         // *not* be emitted.
++        if (channel.mSamplesLeft > 0x7FFFFFFFu - skipSamples) {
++            channel.mSamplesLeft = 0;
++            return 0;
++        }
+         desiredSamples += static_cast<int>(skipSamples);
+         curSamplePosition -= skipSamples;
+ 
+@@ -321,47 +339,79 @@ static int ReadChannelSamplesChunk(
+ 
+     // Pad desiredSamples so that we always leave the channel block-aligned.
+     desiredSamples = ALIGN_NEXT(desiredSamples, channel.mSamplesPerBlock);
++    constexpr int kMaxRenderSamples = ChannelAuxData::DECODE_BUF_SIZE + 32;
++    if (desiredSamples > kMaxRenderSamples) {
++        desiredSamples = (kMaxRenderSamples / static_cast<int>(channel.mSamplesPerBlock)) *
++                         static_cast<int>(channel.mSamplesPerBlock);
++    }
+ 
+-    assert(curSamplePosition % channel.mSamplesPerBlock == 0);
+-    auto dataPosition = ConvertSamplesToDataLength(channel, curSamplePosition);
++    const u32 dataPosition = ConvertSamplesToDataLength(channel, curSamplePosition);
++    const u32 renderSamples = std::min(channel.mSamplesLeft, static_cast<u32>(desiredSamples));
++    if (renderSamples == 0 || renderSamples > static_cast<u32>(kMaxRenderSamples)) {
++        return 0;
++    }
+ 
+-    u32 renderSamples = std::min(channel.mSamplesLeft, static_cast<u32>(desiredSamples));
++    const u32 dataLen = ConvertSamplesToDataLength(channel, renderSamples);
++    if (!useMainMem) {
++        const u32 aramSize = ARGetSize();
++        const u64 offset = static_cast<u64>(channel.mWaveAramAddress) + static_cast<u64>(dataPosition);
++        if (offset > aramSize || dataLen > aramSize - offset) {
++            channel.mSamplesLeft = 0;
++            return 0;
++        }
++    } else {
++#if defined(TARGET_PSP) || defined(__PSP__)
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(baseStorage) +
++                               static_cast<uintptr_t>(channel.mWaveAramAddress) +
++                               static_cast<uintptr_t>(dataPosition);
++        if (addr < 0x08800000u || addr >= 0x0c000000u || dataLen > (0x0c000000u - addr)) {
++            channel.mSamplesLeft = 0;
++            return 0;
++        }
++#endif
++    }
+ 
+-    int renderSize = static_cast<int>(sizeof(s16) * renderSamples);
+-    auto renderData = static_cast<s16*>(alloca(renderSize));
+-    memset(renderData, 0, renderSize);
++    const u8* aramBase = baseStorage + channel.mWaveAramAddress;
++    s16 renderData[kMaxRenderSamples];
++    std::memset(renderData, 0, static_cast<size_t>(renderSamples) * sizeof(s16));
+ 
+     ReadSampleData(
+         channel,
+         aux,
+         aramBase + dataPosition,
+-        ConvertSamplesToDataLength(channel, renderSamples),
++        dataLen,
+         renderData,
+         renderSamples);
+ 
+     channel.mSamplesLeft -= renderSamples;
+     channel.mSamplePosition += renderSamples;
+ 
++    if (renderSamples <= skipSamples) {
++        return 0;
++    }
+     int outputCount = static_cast<int>(renderSamples - skipSamples);
+ 
+     // this should never be hit with the limits on pitch shift (i think) but just in case!!
+     outputCount = std::min(outputCount, outBufSize);
+     if (outputCount > 0) {
+-        memcpy(outBuf, renderData + skipSamples, outputCount * sizeof(s16));
++        memcpy(outBuf, renderData + skipSamples, static_cast<size_t>(outputCount) * sizeof(s16));
+     }
+ 
+-    assert(curSamplePosition % channel.mSamplesPerBlock == 0 || channel.mSamplesLeft == 0);
+-
+-    return outputCount;
++    return outputCount > 0 ? outputCount : 0;
+ }
+ 
+ /**
+  * Fill decodeBuf with at least `needed` samples, fewer may be written if the channel has no loop and its data ends
+  */
+ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int needed) {
++    if (aux.decodeBufCount < 0 || aux.decodeBufCount > ChannelAuxData::DECODE_BUF_SIZE) {
++        aux.decodeBufCount = 0;
++    }
++    needed = std::clamp(needed, 0, ChannelAuxData::DECODE_BUF_SIZE);
++
+     while (aux.decodeBufCount < needed) {
+         if (channel.mSamplesLeft == 0) {
+-            if (!channel.mLoopFlag) {
++            if (!channel.mLoopFlag || channel.mEndSample <= channel.mLoopStartSample) {
+                 // we aren't a looping channel and there's no samples left, we out of this fuckin loop
+                 break;
+             } else {
+@@ -374,14 +424,18 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+         }
+ 
+         int remainingDecodeSpace = ChannelAuxData::DECODE_BUF_SIZE - aux.decodeBufCount;
+-        if (remainingDecodeSpace == 0) {
++        if (remainingDecodeSpace <= 0) {
+             break;
+         }
+ 
+-        aux.decodeBufCount += ReadChannelSamplesChunk(
++        int produced = ReadChannelSamplesChunk(
+             channel, aux, std::min(remainingDecodeSpace, needed - aux.decodeBufCount),
+             aux.decodeBuf + aux.decodeBufCount, remainingDecodeSpace
+         );
++        if (produced <= 0) {
++            break;
++        }
++        aux.decodeBufCount = std::min(aux.decodeBufCount + produced, ChannelAuxData::DECODE_BUF_SIZE);
+     }
+ 
+     channel.mAramStreamPosition = channel.mWaveAramAddress + ConvertSamplesToDataLength(channel, channel.mSamplePosition);
+@@ -460,11 +514,19 @@ static void RenderChannel(
+         ResetChannel(channel, aux);
+     }
+ 
++    if (!std::isfinite(aux.resamplePos) || aux.resamplePos < 0.0f || aux.resamplePos >= 16.0f) {
++        aux.resamplePos = 0.0f;
++    }
++    if (aux.decodeBufCount < 0 || aux.decodeBufCount > ChannelAuxData::DECODE_BUF_SIZE) {
++        aux.decodeBufCount = 0;
++    }
++
+     // how many input samples we step per output sample, aka the resampling ratio
+     auto step = static_cast<f32>(channel.mPitch) / 4096.0f;
+ 
+     // how many input samples to resample to DSP_SUBFRAME_SIZE output samples
+-    int needed = static_cast<int>(aux.resamplePos + DSP_SUBFRAME_SIZE * step) + 2;
++    int needed = std::clamp(static_cast<int>(aux.resamplePos + DSP_SUBFRAME_SIZE * step) + 2,
++                            1, ChannelAuxData::DECODE_BUF_SIZE);
+ 
+     FillDecodeBuf(channel, aux, needed);
+ 
+@@ -531,11 +593,12 @@ static void RenderChannel(
+ 
+     // move any remaining samples in the decode buf to the beginning
+     int remainingDecodeBuf = aux.decodeBufCount - srcIdx;
+-    if (remainingDecodeBuf > 0) {
+-        memmove(aux.decodeBuf, aux.decodeBuf + srcIdx, remainingDecodeBuf * sizeof(s16));
++    if (remainingDecodeBuf > 0 && srcIdx > 0 && srcIdx < aux.decodeBufCount &&
++        remainingDecodeBuf <= ChannelAuxData::DECODE_BUF_SIZE) {
++        memmove(aux.decodeBuf, aux.decodeBuf + srcIdx, static_cast<size_t>(remainingDecodeBuf) * sizeof(s16));
+     }
+ 
+-    aux.decodeBufCount = std::max(0, remainingDecodeBuf);
++    aux.decodeBufCount = std::clamp(remainingDecodeBuf, 0, ChannelAuxData::DECODE_BUF_SIZE);
+ }
+ 
+ struct VolumeValue {
+@@ -817,6 +880,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+ 
+     GenerateEvolvingHarmonic();
+ 
++    if (!JASDsp::CH_BUF) {
++        return;
++    }
++
+     std::span voices(JASDsp::CH_BUF, DSP_CHANNELS);
+ 
+     DspSubframe reverbInputL = {};
+@@ -847,7 +914,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+         if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
+             RenderOscChannel(voice, aux, monoBuf);
+         } else {
+-            ValidateChannel(voice);
++            if (!ValidateChannelWaveFormat(voice)) {
++                voice.mIsFinished = true;
++                continue;
++            }
+             RenderChannel(voice, aux, monoBuf);
+         }
+ 
 diff --git a/src/dusk/config_var.hpp b/src/dusk/config_var.hpp
 index c4d3ac1..e4138f0 100644
 --- a/src/dusk/config_var.hpp

@@ -73,39 +73,42 @@
 #include <dusk/utilities.hpp>
 #include <dusk/version.hpp>
 
+#include <pspkernel.h>
 #include <pspthreadman.h>
 
-/* --- JASCriticalSection (PSP semaphore-backed recursive lock, zero std::mutex/emutls) --- */
+/* --- JASCriticalSection (zero-kernel-object interrupt-safe recursive lock) --- */
 namespace {
-SceUID g_jasSema = -1;
-SceUID g_jasOwner = -1;
+SceUID g_jasOwner = 0;
 int g_jasDepth = 0;
 } // namespace
 
 JASCriticalSection::JASCriticalSection() {
-    if (g_jasSema < 0) {
-        g_jasSema = sceKernelCreateSema("tp_jas", 0, 1, 1, nullptr);
-    }
     const SceUID self = sceKernelGetThreadId();
-    if (g_jasOwner == self) {
-        ++g_jasDepth;
-        return;
+    for (;;) {
+        const unsigned int intr = sceKernelCpuSuspendIntr();
+        if (g_jasOwner == 0 || g_jasOwner == self) {
+            g_jasOwner = self;
+            ++g_jasDepth;
+            sceKernelCpuResumeIntr(intr);
+            return;
+        }
+        sceKernelCpuResumeIntr(intr);
+        sceKernelDelayThread(100);
     }
-    if (g_jasSema >= 0) sceKernelWaitSema(g_jasSema, 1, nullptr);
-    g_jasOwner = self;
-    g_jasDepth = 1;
 }
 
 JASCriticalSection::~JASCriticalSection() {
     const SceUID self = sceKernelGetThreadId();
+    const unsigned int intr = sceKernelCpuSuspendIntr();
     if (g_jasOwner == self) {
-        --g_jasDepth;
-        if (g_jasDepth <= 0) {
-            g_jasOwner = -1;
+        if (g_jasDepth > 1) {
+            --g_jasDepth;
+        } else {
             g_jasDepth = 0;
-            if (g_jasSema >= 0) sceKernelSignalSema(g_jasSema, 1);
+            g_jasOwner = 0;
         }
     }
+    sceKernelCpuResumeIntr(intr);
 }
 
 /* --- Globals normally defined in m_Do_main.cpp --- */
@@ -113,7 +116,7 @@ DUSK_GAME_DATA s8 mDoMain::developmentMode = 0;
 DUSK_GAME_DATA OSTime mDoMain::sPowerOnTime = 0;
 DUSK_GAME_DATA OSTime mDoMain::sHungUpTime = 0;
 DUSK_GAME_DATA u32 mDoMain::memMargin = 0xFFFFFFFFu;
-DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.4.1    ";
+DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.4.2    ";
 
 namespace dusk {
 

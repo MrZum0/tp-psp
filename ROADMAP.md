@@ -23,14 +23,17 @@
 ## Current Milestone
 
 ### Phase 2 — Fast Boot, Accurate 2D/3D Rendering & Title-to-Ordon Flow (`v0.4.0` – `v0.5.x`) — In Progress
-- **`v0.4.0` (Current Release):**
+- **`v0.4.0` – `v0.4.1` (Completed):**
   - Remove GameCube TV Progressive Mode prompt permanently (`VIGetDTVStatus() = 0` + `mDoRst::setProgSeqFlag(1)`), booting straight through `dScnLogo_c` into `OPENING_SCENE`.
-  - Fix post-Dolby silent `sceKernelExitGame()` exit:
-    - Switch `HEAP_SIZE(original, dusk)` to 32-bit GameCube sizes on PSP (preventing doubled 64-bit PC allocations from exhausting `GameHeap` during `dScnPly_c::phase_4`), return `NULL` cleanly from `JKRExpHeap::do_alloc` on PSP, and expand PSP `GameHeap` (+1 MiB), `ArchiveHeap` (+1 MiB), and virtual ARAM (`14 MiB` total → `7.875 MiB` `Z2AudioLib` + `6.125 MiB` `JKRAramHeap`).
-    - Ensure strong `os_psp.cpp` `OSPanic` (never shadowed by weak `m_Do_printf.cpp`), `abort()`, `__assert_func()`, `DuskLog.fatal()`, and `std::set_terminate()` disable GU display and render an on-screen diagnostic screen + full `tp_psp.log` heap dump.
-  - Eliminate `TPTX` 128-byte texture hash collisions (`TPTX v2` full-payload FNV-1a hash + pointer memo cache) fixing mismatched/wrong-language UI textures.
-  - Fix `J2DPicture` `GX_PASSCLR` (`GU_TFX_ADD` solid-white bug) and add `TEVREG1` (`mWhite`) vertex colorization (restoring red Nintendo logo, flashing highlights, and colored text).
-  - Enable real 3D J3D rendering in `gx_psp.cpp` / `gd_psp.cpp`: implement `GXCmd1u8`/`16`/`32`/`64` direct-FIFO assembler (`J3DFifoLoadPosMtxImm`, `J3DLoadArrayBasePtr`), CP `VAT` (`0x70..0x97`) attribute format decoding, BP `TEV_ORDER` (`0x28..0x2F`) & `GenMode` (`0x00` + `0xFE` mask), fix inverted `GX_CULL_BACK`/`GX_CULL_FRONT` winding, add hemisphere 3D normal shading, and wire hardware `sceGuFog`.
+  - Fix post-Dolby silent `sceKernelExitGame()` exit: 32-bit `HEAP_SIZE` on PSP, graceful `NULL` returns in `JKRExpHeap`, expanded PSP `GameHeap`/`ArchiveHeap`/Virtual ARAM (`14 MiB`), strong `OSPanic`/`abort`/`__assert_func`/`DuskLog.fatal`/`std::set_terminate` diagnostic screen.
+  - Eliminate `TPTX` hash collisions (`TPTX v2` full-payload FNV-1a hash + pointer memo cache), fix `J2DPicture` `GX_PASSCLR` & `TEVREG1` tinting, and enable 3D J3D GX rendering (`GXCmd1u*`, CP `VAT`, BP `TEV_ORDER`/`GenMode`, culling, hemisphere shading, fog).
+  - Fix `dStage_playerInit` `stage_apply_actor_edits` panic and implement full `MESGbmg1` `INF1`/`FLW1` parser in `dusk::flow` for dialogue and stage progression.
+- **`v0.4.2` (Current Release):**
+  - Fix `tp_audio` `Invalid Memory Access` crash (`memmove` at `0x0c0007d0`) during `F_SP102` Title Screen loading:
+    - Replace PSP semaphore-backed `OSMutex`, `OSMessageQueue`, and `JASCriticalSection` with zero-kernel-object interrupt-safe recursive locks (`sceKernelCpuSuspendIntr`/`sceKernelCpuResumeIntr`), eliminating kernel semaphore exhaustion (~256 limit) across `JKRHeap`, `JKRDvdFile`, `JASHeap`, `JASWaveArc`, and `JASMemPool_MultiThreaded`.
+    - Fix `DuskDsp.cpp` negative `outputCount` buffer underflow smashing `ChannelAux`, remove unbounded `alloca()` in `ReadChannelSamplesChunk`, add ARAM/RAM bounds validation, harden `JASAramStream` `mSamplesLeft` against unsigned underflow, and guard `RenderChannel`'s `memmove` and `resamplePos`.
+    - Fix real-PSP data-cache corruption (`DCInvalidateRange` → `sceKernelDcacheWritebackInvalidateRange`) and initialize `JKRHeap` PSP TLS slots to `sSystemHeap` atomically.
+    - Add automatic mid-frame GE command-list flushing in `gx_psp.cpp`, shrink `PspVertex` from 36 → 24 bytes (50% more vertices per GE list), and add PSP pointer bounds validation across 3D display-list and texture lookups.
 - **`v0.5.0` (Next Target — Playable Opening & Ordon Village):**
   - Verify full flow: **3D Title Screen (`F_SP102`) → File Select (`d_s_name`) → New Game → Ordon Spring (`F_SP104`) → Ordon Village (`F_SP103`)** on retail ROMs.
   - Verify Memory Card `.gci` save creation, saving, and reloading on `ms0:/PSP/SAVEDATA/TP_PSP_00/`.

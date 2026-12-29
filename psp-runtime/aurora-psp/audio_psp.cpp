@@ -140,7 +140,7 @@ void push_stereo_subframe(const f32* left, const f32* right, const f32* extInter
 void render_one_audio_frame() {
     JASCriticalSection section;
     const u32 countSubframes = JASDriver::getSubFrames();
-    if (countSubframes == 0 || !JASDsp::CH_BUF) return;
+    if (countSubframes == 0 || countSubframes > 32 || !JASDsp::CH_BUF) return;
 
     JASAudioThread::setDSPSyncCount(countSubframes);
     for (u32 i = 0; i < countSubframes; ++i) {
@@ -229,7 +229,7 @@ void Initialize() {
 
     if (!g_audioRunning.load()) {
         g_audioRunning.store(true);
-        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x16, 0x10000,
+        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x16, 0x14000,
                                               PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
         if (g_audioThread >= 0) {
             sceKernelStartThread(g_audioThread, 0, nullptr);
@@ -359,7 +359,9 @@ u32 ARGetDMAStatus(void) { return 0; }
 
 void ARStartDMA(u32 type, u32 mainmem_addr, u32 aram_addr, u32 length) {
     if (!g_aramBuf || length == 0) return;
-    if (aram_addr + length > g_aramSize) return;
+    if (aram_addr > g_aramSize || length > g_aramSize - aram_addr) return;
+    if (mainmem_addr < 0x08800000u || mainmem_addr >= 0x0c000000u ||
+        length > (0x0c000000u - mainmem_addr)) return;
     void* mmem = reinterpret_cast<void*>(static_cast<uintptr_t>(mainmem_addr));
     if (type == ARAM_DIR_MRAM_TO_ARAM) {
         tp_rust_memcpy_vfpu(g_aramBuf + aram_addr, mmem, length);
