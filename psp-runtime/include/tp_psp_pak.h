@@ -74,7 +74,7 @@ typedef struct __attribute__((packed)) TpdlHeader {
  * TPTX: Pre-converted & 16x8-swizzled PSP GU texture sidecar cache
  * ========================================================================= */
 #define TPTX_MAGIC_U32 0x58545054u /* "TPTX" little-endian */
-#define TPTX_VERSION   1u
+#define TPTX_VERSION   2u
 
 typedef struct __attribute__((packed)) TptxHeader {
     uint32_t magic;

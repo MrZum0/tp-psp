@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 #include <aurora/aurora.h>
 #include <dolphin/ai.h>
@@ -31,6 +32,8 @@
 #include <dolphin/vi.h>
 
 #include <JSystem/JFramework/JFWSystem.h>
+#include <JSystem/JKernel/JKRAram.h>
+#include <JSystem/JKernel/JKRExpHeap.h>
 #include <JSystem/JKernel/JKRHeap.h>
 #include <JSystem/JKernel/JKRSolidHeap.h>
 #include <JSystem/JUtility/JUTConsole.h>
@@ -42,6 +45,7 @@
 #include <m_Do/m_Do_audio.h>
 #include <m_Do/m_Do_controller_pad.h>
 #include <m_Do/m_Do_dvd_thread.h>
+#include <m_Do/m_Do_ext.h>
 #include <m_Do/m_Do_graphic.h>
 #include <m_Do/m_Do_machine.h>
 #include <m_Do/m_Do_main.h>
@@ -58,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 3, 1);
+PSP_MODULE_INFO("TP_PSP", 0, 4, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -163,7 +167,29 @@ extern "C" const char* tp_dusklight_stage_name(void) {
     return (s && s[0]) ? s : "BOOT/LOGO";
 }
 
+void psp_terminate_handler() {
+    OSPanic("C++", 0, "Unhandled C++ exception / std::terminate()");
+}
+
+void log_psp_heap_stats(const char* tag) {
+    auto freeKb = [](JKRHeap* h) -> unsigned {
+        return h ? static_cast<unsigned>(h->getTotalFreeSize() / 1024) : 0u;
+    };
+    const unsigned aramFreeKb = JKRAram::getAramHeap()
+                                    ? static_cast<unsigned>(JKRAram::getAramHeap()->getTotalFreeSize() / 1024)
+                                    : 0u;
+    OSReport("[HEAP][%s] Arch=%uK Game=%uK Zelda=%uK J2D=%uK ARAM=%uK KernFree=%uK\n",
+             tag,
+             freeKb(mDoExt_getArchiveHeap()),
+             freeKb(mDoExt_getGameHeap()),
+             freeKb(mDoExt_getZeldaHeap()),
+             freeKb(mDoExt_getJ2dHeap()),
+             aramFreeKb,
+             static_cast<unsigned>(sceKernelMaxFreeMemSize() / 1024));
+}
+
 int main(int argc, char* argv[]) {
+    std::set_terminate(psp_terminate_handler);
     setup_callbacks();
     // Boost PSP to maximum retail clock (333 MHz CPU / 166 MHz Bus)
     scePowerSetClockFrequency(333, 333, 166);
@@ -212,6 +238,8 @@ int main(int argc, char* argv[]) {
     mDoRst::setResetData(&sResetData);
     mDoRst::offReset();
     mDoRst::setLogoScnFlag(0);
+    // PSP uses a fixed native progressive LCD; permanently skip GC TV Progressive Mode prompt
+    mDoRst::setProgSeqFlag(1);
     dComIfG_ct();
     mDoDvdThd::SyncWidthSound = false;
 
@@ -276,6 +304,7 @@ int main(int argc, char* argv[]) {
             lastStage[sizeof(lastStage) - 1] = '\0';
             OSReport("[LOOP] frame=%u stage=%s audioInit=%d\n",
                      loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0);
+            log_psp_heap_stats(lastStage);
         }
 
         // Finish PSP GE 3D rasterization, optionally draw Start+Select RGB565 telemetry HUD, then swap

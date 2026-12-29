@@ -1,6 +1,6 @@
 [package]
 name = "tp-psp"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Cross-platform tool (Apple Silicon macOS, Linux, Windows) to port Zelda: Twilight Princess (GameCube) to Sony PSP using Dusklight, rust-psp VFPU acceleration, and SCE GU"
 license = "MIT"

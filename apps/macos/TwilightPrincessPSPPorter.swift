@@ -654,7 +654,7 @@ struct RootContentView: View {
                         Text("TP-PSP Porter")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text("Apple Silicon • v0.3.1")
+                        Text("Apple Silicon • v0.4.0")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1036,7 +1036,7 @@ struct InstallerConverterView: View {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                Text("Bundled v0.3.1 PSP Runtime Ready (792-profile full engine)")
+                Text("Bundled v0.4.0 PSP Runtime Ready (792-profile full engine)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

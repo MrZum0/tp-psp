@@ -299,11 +299,12 @@ extern "C" {
 /* --- Dolphin AR / ARQ (Virtual ARAM) --- */
 u32 ARInit(u32* /*stack_index_addr*/, u32 /*num_entries*/) {
     if (!g_arInited) {
-        // Probe malloc() for virtual ARAM while reserving >= 3.5 MiB headroom for
+        // Probe malloc() for virtual ARAM while reserving >= 2.5 MiB headroom for
         // TPTX index, GU texture RAM fallback, and C++ STL containers.
-        const size_t headroomBytes = 3 * 1024 * 1024 + 512 * 1024;
+        const size_t headroomBytes = 2 * 1024 * 1024 + 512 * 1024;
         const uint32_t candidates[] = {
             16 * 1024 * 1024,
+            14 * 1024 * 1024,
             12 * 1024 * 1024,
             10 * 1024 * 1024,
             8 * 1024 * 1024,

@@ -19,7 +19,7 @@ pub const TPPK_MAGIC: u32 = 0x4B50_5054; // "TPPK"
 pub const TPPK_VERSION: u32 = 1;
 pub const TPDL_MAGIC: u32 = 0x4C44_5054; // "TPDL"
 pub const TPTX_MAGIC: u32 = 0x5854_5054; // "TPTX"
-pub const TPTX_VERSION: u32 = 1;
+pub const TPTX_VERSION: u32 = 2;
 
 pub const TPPK_FLAG_YAZ0_DECOMPRESSED: u8 = 0x01;
 pub const TPPK_FLAG_TEX_CACHE_PRESENT: u8 = 0x02;

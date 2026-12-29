@@ -175,7 +175,8 @@ void GDSetCurrentMtx(u32 pn, u32 t0, u32 t1, u32 t2, u32 t3, u32 t4, u32 t5, u32
 }
 
 void GDSetCullMode(GXCullMode mode) {
-    write_bp(0x00, (static_cast<u32>(mode) & 3u) << 14);
+    static const u8 cm2hw[4] = {0, 2, 1, 3};
+    write_bp(0x00, static_cast<u32>(cm2hw[static_cast<u32>(mode) & 3u]) << 14);
 }
 
 void GDSetGenMode(u8 /*nTexGens*/, u8 /*nChans*/, u8 /*nTevs*/) {}
@@ -227,10 +228,37 @@ void GDSetTevOp(GXTevStageID id, GXTevMode mode) {
     }
 }
 
-void GDSetTevColorCalc(GXTevStageID, GXTevColorArg, GXTevColorArg, GXTevColorArg, GXTevColorArg,
-                       GXTevOp, GXTevBias, GXTevScale, u8, GXTevRegID) {}
-void GDSetTevAlphaCalcAndSwap(GXTevStageID, GXTevAlphaArg, GXTevAlphaArg, GXTevAlphaArg, GXTevAlphaArg,
-                              GXTevOp, GXTevBias, GXTevScale, u8, GXTevRegID, GXTevSwapSel, GXTevSwapSel) {}
+void GDSetTevColorCalc(GXTevStageID stage, GXTevColorArg a, GXTevColorArg b, GXTevColorArg c, GXTevColorArg d,
+                       GXTevOp op, GXTevBias bias, GXTevScale scale, u8 clamp, GXTevRegID out_reg) {
+    if (stage >= 16) return;
+    const u32 val = (static_cast<u32>(d) & 0xFu) |
+                    ((static_cast<u32>(c) & 0xFu) << 4) |
+                    ((static_cast<u32>(b) & 0xFu) << 8) |
+                    ((static_cast<u32>(a) & 0xFu) << 12) |
+                    ((static_cast<u32>(bias) & 3u) << 16) |
+                    ((static_cast<u32>(op) & 1u) << 18) |
+                    ((clamp ? 1u : 0u) << 19) |
+                    ((static_cast<u32>(scale) & 3u) << 20) |
+                    ((static_cast<u32>(out_reg) & 3u) << 22);
+    write_bp(static_cast<u8>(0xC0 + stage * 2), val);
+}
+void GDSetTevAlphaCalcAndSwap(GXTevStageID stage, GXTevAlphaArg a, GXTevAlphaArg b, GXTevAlphaArg c, GXTevAlphaArg d,
+                              GXTevOp op, GXTevBias bias, GXTevScale scale, u8 clamp, GXTevRegID out_reg,
+                              GXTevSwapSel ras_sel, GXTevSwapSel tex_sel) {
+    if (stage >= 16) return;
+    const u32 val = (static_cast<u32>(ras_sel) & 3u) |
+                    ((static_cast<u32>(tex_sel) & 3u) << 2) |
+                    ((static_cast<u32>(d) & 7u) << 4) |
+                    ((static_cast<u32>(c) & 7u) << 7) |
+                    ((static_cast<u32>(b) & 7u) << 10) |
+                    ((static_cast<u32>(a) & 7u) << 13) |
+                    ((static_cast<u32>(bias) & 3u) << 16) |
+                    ((static_cast<u32>(op) & 1u) << 18) |
+                    ((clamp ? 1u : 0u) << 19) |
+                    ((static_cast<u32>(scale) & 3u) << 20) |
+                    ((static_cast<u32>(out_reg) & 3u) << 22);
+    write_bp(static_cast<u8>(0xC1 + stage * 2), val);
+}
 
 void GDSetTevColor(GXTevRegID reg, GXColor color) {
     if (reg >= 4) return;
@@ -261,11 +289,18 @@ void GDSetTevKColor(GXTevKColorID reg, GXColor color) {
 void GDSetTevKonstantSel(GXTevStageID, GXTevKColorSel, GXTevKAlphaSel, GXTevKColorSel, GXTevKAlphaSel) {}
 void GDSetTevSwapModeTable(GXTevSwapSel, GXTevColorChan, GXTevColorChan, GXTevColorChan, GXTevColorChan) {}
 
-void GDSetTevOrder(GXTevStageID evenStage, GXTexCoordID /*coord0*/, GXTexMapID map0, GXChannelID /*color0*/,
-                   GXTexCoordID /*coord1*/, GXTexMapID /*map1*/, GXChannelID /*color1*/) {
-    if (evenStage == GX_TEVSTAGE0) {
-        write_bp(0x28, static_cast<u32>(map0) & 0xFFu);
-    }
+void GDSetTevOrder(GXTevStageID evenStage, GXTexCoordID coord0, GXTexMapID map0, GXChannelID /*color0*/,
+                   GXTexCoordID coord1, GXTexMapID map1, GXChannelID /*color1*/) {
+    if (evenStage >= 16) return;
+    const u32 en0 = (map0 != GX_TEXMAP_NULL && !(map0 & GX_TEX_DISABLE)) ? 1u : 0u;
+    const u32 en1 = (map1 != GX_TEXMAP_NULL && !(map1 & GX_TEX_DISABLE)) ? 1u : 0u;
+    const u32 val = (static_cast<u32>(map0) & 7u) |
+                    ((static_cast<u32>(coord0) & 7u) << 3) |
+                    (en0 << 6) |
+                    ((static_cast<u32>(map1) & 7u) << 12) |
+                    ((static_cast<u32>(coord1) & 7u) << 15) |
+                    (en1 << 18);
+    write_bp(static_cast<u8>(0x28 + (evenStage / 2)), val);
 }
 
 void GDSetTexImgPtr(GXTexMapID id, void* image_ptr) {

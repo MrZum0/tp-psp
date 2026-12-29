@@ -42,6 +42,26 @@ index b4c0ad6..fef3bd4 100644
  template<>
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
+diff --git a/libs/JSystem/src/JKernel/JKRExpHeap.cpp b/libs/JSystem/src/JKernel/JKRExpHeap.cpp
+index dc88090..415642f 100644
+--- a/libs/JSystem/src/JKernel/JKRExpHeap.cpp
++++ b/libs/JSystem/src/JKernel/JKRExpHeap.cpp
+@@ -242,7 +242,15 @@ void* JKRExpHeap::do_alloc(u32 size, int alignment) {
+             OSReport_Error("%08X | %08X | %s\n", iter->getStartAddr(), iter->getEndAddr(), iter->getName());
+         }
+ 
++#if TARGET_PSP
++        // On Sony PSP, return NULL cleanly (matching GameCube retail hardware) so
++        // callers and operator new's fallback_alloc can recover instead of aborting.
++        if (getErrorFlag() == true) {
++            callErrorHandler(this, size, alignment);
++        }
++#else
+         CRASH("Aborting due to allocation failure!");
++#endif
+     }
+ #else
+     if (ptr == NULL) {
 diff --git a/libs/JSystem/src/JKernel/JKRHeap.cpp b/libs/JSystem/src/JKernel/JKRHeap.cpp
 index 3c329e0..d7484e5 100644
 --- a/libs/JSystem/src/JKernel/JKRHeap.cpp
@@ -175,6 +195,18 @@ index c4d3ac1..e4138f0 100644
      || std::is_same_v<T, s64>
      || std::is_same_v<T, u64>;
  
+diff --git a/src/dusk/memory.h b/src/dusk/memory.h
+index 2d24e5b..147c8f6 100644
+--- a/src/dusk/memory.h
++++ b/src/dusk/memory.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#if TARGET_PC
++#if TARGET_PC && !TARGET_PSP
+ #define HEAP_SIZE(original, dusk) (dusk)
+ #else
+ #define HEAP_SIZE(original, dusk) (original)
 diff --git a/src/f_pc/f_pc_profile.cpp b/src/f_pc/f_pc_profile.cpp
 index 34eafc1..cbe3f73 100644
 --- a/src/f_pc/f_pc_profile.cpp
@@ -228,7 +260,7 @@ index 9be3b5d..8220817 100644
  #else
              const int audioMemSize = 0xB00000;
 diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
-index 3d0acca..a35e215 100644
+index 3d0acca..7d13e2f 100644
 --- a/src/m_Do/m_Do_machine.cpp
 +++ b/src/m_Do/m_Do_machine.cpp
 @@ -853,7 +853,7 @@ int mDoMch_Create() {
@@ -240,23 +272,27 @@ index 3d0acca..a35e215 100644
      // Change heap sizes to account for 64bit pointers & extra memory available.
      arenaSize = 32 * 1024 * 1024;
      commandHeapSize *= 2;
-@@ -863,6 +863,15 @@ int mDoMch_Create() {
+@@ -863,6 +863,19 @@ int mDoMch_Create() {
      archiveHeapSize *= 2;
      j2dHeapSize *= 2;
      gameHeapSize *= 20; // NOTE: increased from 2 to 20 to try to solve heap alloc crashes. maybe do a better fix later
 +#elif TARGET_PSP
-+    // Sony PSP is 32-bit like GameCube: use retail 32-bit heap sizes so the entire
-+    // engine fits cleanly inside PSP 64 MiB (MEMSIZE=1) user RAM.
++    // Sony PSP is 32-bit like GameCube: use retail 32-bit heap sizes with extra
++    // headroom for GameHeap/ArchiveHeap on 64 MiB PSP (MEMSIZE=1).
 +    {
++        const u32 totalArena = ((uintptr_t)OSGetArenaHi() - (uintptr_t)OSGetArenaLo()) - 0x100;
++        if (totalArena >= 20 * 1024 * 1024) {
++            gameHeapSize += 0x100000;    // 5.30 MiB (vs 4.30 MiB GC retail)
++            archiveHeapSize += 0x100000; // 9.68 MiB (vs 8.68 MiB GC retail)
++        }
 +        const u32 fixedHeaps = archiveHeapSize + j2dHeapSize + gameHeapSize +
 +                               commandHeapSize + dbPrintHeapSize + 0x40000;
-+        const u32 totalArena = ((uintptr_t)OSGetArenaHi() - (uintptr_t)OSGetArenaLo()) - 0x100;
 +        arenaSize = (totalArena > fixedHeaps + 0x200000) ? (totalArena - fixedHeaps) : 0x400000;
 +    }
  #endif
  
      JFWSystem::setSysHeapSize(arenaSize);
-@@ -872,12 +881,23 @@ int mDoMch_Create() {
+@@ -872,12 +885,23 @@ int mDoMch_Create() {
          // Fakematch to force arenaSize into a register for debug.
      }
  
@@ -280,3 +316,20 @@ index 3d0acca..a35e215 100644
      JFWSystem::setAramGraphBufSize(-1);
  
      #if DEBUG
+diff --git a/src/m_Do/m_Do_printf.cpp b/src/m_Do/m_Do_printf.cpp
+index 9e6e719..b12eaf7 100644
+--- a/src/m_Do/m_Do_printf.cpp
++++ b/src/m_Do/m_Do_printf.cpp
+@@ -301,6 +301,7 @@ void OSReport_System(const char* fmt, ...) {
+     va_end(args);
+ }
+ 
++#if !TARGET_PSP
+ void OSPanic(const char* file, int line, const char* fmt, ...) {
+     va_list args;
+     u32 i;
+@@ -326,3 +327,4 @@ void OSPanic(const char* file, int line, const char* fmt, ...) {
+     PPCHalt();
+ #endif
+ }
++#endif

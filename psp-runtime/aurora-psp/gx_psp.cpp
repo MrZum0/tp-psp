@@ -312,6 +312,8 @@ struct GxState {
     u8 numTevStages = 1;
     u8 numTexGens = 0;
     u8 numChans = 1;
+    u32 bpMask = 0x00FFFFFFu;
+    u32 bpGenModeRaw = 0;
     GXTevMode tevOp[16]{};
     GXTexMapID tevTexMap[16]{};
     GXTevColorArg tevColorIn[4][4]{}; // stages 0..3, args a,b,c,d
@@ -321,6 +323,9 @@ struct GxState {
     GXColor chanAmb[2]{{255, 255, 255, 255}, {255, 255, 255, 255}};
     GXColor chanMat[2]{{255, 255, 255, 255}, {255, 255, 255, 255}};
     GXColorSrc chanMatSrc[2]{GX_SRC_REG, GX_SRC_REG};
+
+    // Direct FIFO byte assembler for GXCmd1u8 / GXCmd1u16 / GXCmd1u32 / GXCmd1u64 (J3DFifo / GF)
+    std::vector<u8> fifoCmdBuf;
 
     GXBlendMode blendMode = GX_BM_NONE;
     GXBlendFactor blendSrc = GX_BL_SRCALPHA;
@@ -440,9 +445,35 @@ int map_gx_blend_factor(GXBlendFactor f, bool isSrc) {
     }
 }
 
+uint32_t apply_tev_tint_to_vertex_color(uint32_t vtxAbgr) {
+    // Handle J2DPicture / J2DTextBox multi-stage colorization:
+    // Stage 0 samples TEXC -> CPREV; Stage 1 lerps(TEVREG0=mBlack, TEVREG1=mWhite, CPREV)
+    // (e.g. Nintendo red logo {220,0,0,255}, flashing yellow cursor highlights, colored dialogue text).
+    const int maxStage = std::min<int>(g_gx.numTevStages, 4);
+    uint32_t r = vtxAbgr & 0xFFu;
+    uint32_t g = (vtxAbgr >> 8) & 0xFFu;
+    uint32_t b = (vtxAbgr >> 16) & 0xFFu;
+    uint32_t a = (vtxAbgr >> 24) & 0xFFu;
+
+    for (int s = 0; s < maxStage; ++s) {
+        if (g_gx.tevColorIn[s][0] == GX_CC_C0 && g_gx.tevColorIn[s][1] == GX_CC_C1 &&
+            g_gx.tevColorIn[s][3] == GX_CC_ZERO) {
+            r = (r * g_gx.tevReg[1].r) / 255u;
+            g = (g * g_gx.tevReg[1].g) / 255u;
+            b = (b * g_gx.tevReg[1].b) / 255u;
+            if (g_gx.tevAlphaIn[s][0] == GX_CA_A0 && g_gx.tevAlphaIn[s][1] == GX_CA_A1 &&
+                g_gx.tevAlphaIn[s][3] == GX_CA_ZERO) {
+                a = (a * g_gx.tevReg[1].a) / 255u;
+            }
+            break;
+        }
+    }
+    return pack_abgr(static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), static_cast<u8>(a));
+}
+
 uint32_t compute_default_material_color() {
     // Determine flat tint/alpha when vertices don't carry per-vertex CLR0
-    // Handles J2DPicture (TEVREG1 white / TEVREG0 black), JUTFader / darwFilter (chanMat[0] / RASC)
+    // Handles J2DPicture (TEVREG1 white / TEVREG0 black), JUTFader / drawFilter (chanMat[0] / RASC)
     const auto cArgD = g_gx.tevColorIn[0][3];
     const auto cArgB = g_gx.tevColorIn[0][1];
     const auto aArgD = g_gx.tevAlphaIn[0][3];
@@ -473,18 +504,46 @@ uint32_t compute_default_material_color() {
             out.a = g_gx.chanMat[0].a;
         }
     }
-    return pack_gx_color(out);
+    return apply_tev_tint_to_vertex_color(pack_gx_color(out));
 }
+
+struct TexHashMemoEntry {
+    const void* data = nullptr;
+    u16 width = 0;
+    u16 height = 0;
+    u8 fmt = 0;
+    uint32_t w0 = 0;
+    uint32_t wMid = 0;
+    uint32_t wEnd = 0;
+    uint64_t hash = 0;
+};
+TexHashMemoEntry g_texHashMemo[64]{};
 
 uint64_t compute_tex_hash(const GxTexSlot& slot) {
     const uint32_t sz = gx_tex_byte_size(slot.fmt, slot.width, slot.height);
-    const uint32_t sampleLen = sz < 128u ? sz : 128u;
-    uint64_t h = tp_fnv1a64(static_cast<const uint8_t*>(slot.data), sampleLen);
+    const auto* bytes = static_cast<const uint8_t*>(slot.data);
+    uint32_t w0 = 0, wMid = 0, wEnd = 0;
+    if (sz >= 4) {
+        std::memcpy(&w0, bytes, 4);
+        std::memcpy(&wMid, bytes + (sz / 2) - ((sz / 2) & 3u), 4);
+        std::memcpy(&wEnd, bytes + sz - 4, 4);
+    }
+    const size_t idx = (reinterpret_cast<uintptr_t>(slot.data) >> 5) & 63u;
+    auto& m = g_texHashMemo[idx];
+    if (m.data == slot.data && m.width == slot.width && m.height == slot.height &&
+        m.fmt == static_cast<u8>(slot.fmt) && m.w0 == w0 && m.wMid == wMid && m.wEnd == wEnd) {
+        return m.hash;
+    }
+
+    // Full-payload FNV-1a 64-bit hash (TPTX v2), bit-for-bit identical to host-tool/src/gx_tex.rs
+    uint64_t h = tp_fnv1a64(bytes, sz);
     h ^= (static_cast<uint64_t>(slot.width) << 48) |
          (static_cast<uint64_t>(slot.height) << 32) |
          (static_cast<uint64_t>(slot.fmt) << 24) |
          static_cast<uint64_t>(sz);
     h *= 0x100000001b3ULL;
+
+    m = TexHashMemoEntry{slot.data, slot.width, slot.height, static_cast<u8>(slot.fmt), w0, wMid, wEnd, h};
     return h;
 }
 
@@ -604,7 +663,11 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     return &ins->second;
 }
 
-void apply_gu_pipeline_state(bool identityModelMtx) {
+bool apply_gu_pipeline_state(bool identityModelMtx) {
+    if (g_gx.cullMode == GX_CULL_ALL) {
+        return false;
+    }
+
     // 1) Depth state
     const int df = map_gx_compare(g_gx.zFunc);
     if (!g_guCache.valid || g_guCache.depthTestEnable != g_gx.zTest || g_guCache.depthFunc != df) {
@@ -673,9 +736,9 @@ void apply_gu_pipeline_state(bool identityModelMtx) {
         ++g_stats.stateSkips;
     }
 
-    // 4) Backface culling
+    // 4) Backface culling (GameCube front faces are CW; PSP sceGuFrontFace specifies KEPT winding)
     const bool cullOn = (g_gx.cullMode != GX_CULL_NONE);
-    const int ff = (g_gx.cullMode == GX_CULL_FRONT) ? GU_CW : GU_CCW;
+    const int ff = (g_gx.cullMode == GX_CULL_FRONT) ? GU_CCW : GU_CW;
     if (!g_guCache.valid || g_guCache.cullEnable != cullOn || (cullOn && g_guCache.frontFace != ff)) {
         if (cullOn) {
             sceGuEnable(GU_CULL_FACE);
@@ -690,12 +753,33 @@ void apply_gu_pipeline_state(bool identityModelMtx) {
         ++g_stats.stateSkips;
     }
 
+    // 4b) Distance Fog (PSP hardware fog for 3D perspective scenes)
+    const bool fogOn = (g_gx.fogType != GX_FOG_NONE) && (g_gx.projType == GX_PERSPECTIVE) &&
+                       (g_gx.fogFar > g_gx.fogNear + 0.01f);
+    if (!g_guCache.valid || g_guCache.fogEnable != fogOn) {
+        if (fogOn) {
+            sceGuEnable(GU_FOG);
+        } else {
+            sceGuDisable(GU_FOG);
+        }
+        g_guCache.fogEnable = fogOn;
+        ++g_stats.stateEmits;
+    }
+    if (fogOn) {
+        sceGuFog(g_gx.fogNear, g_gx.fogFar, g_gx.fogColorAbgr);
+    }
+
     // 5) Texture + Bounded TEV -> GU_TFX translation
-    const bool wantsTex = (g_gx.tevTexMap[0] != GX_TEXMAP_NULL) ||
-                          (g_gx.numTexGens > 0 && g_gx.activeTexMap >= 0);
+    // GX_PASSCLR means ignore texture and pass vertex color only (NEVER GU_TFX_ADD!).
+    const bool passClrOnly = (g_gx.tevOp[0] == GX_PASSCLR && g_gx.tevTexMap[0] == GX_TEXMAP_NULL);
+    const bool wantsTex = !passClrOnly &&
+                          ((g_gx.tevTexMap[0] != GX_TEXMAP_NULL) ||
+                           (g_gx.numTexGens > 0 && g_gx.activeTexMap >= 0));
     const int mapIdx = (g_gx.tevTexMap[0] < 8) ? static_cast<int>(g_gx.tevTexMap[0])
                                                : (wantsTex ? g_gx.activeTexMap : -1);
-    const CachedTexture* tex = (mapIdx >= 0 && mapIdx < 8) ? resolve_psp_texture(g_gx.textures[mapIdx]) : nullptr;
+    const CachedTexture* tex = (wantsTex && mapIdx >= 0 && mapIdx < 8)
+                                   ? resolve_psp_texture(g_gx.textures[mapIdx])
+                                   : nullptr;
     if (tex) {
         if (!g_guCache.valid || !g_guCache.texEnable) {
             sceGuEnable(GU_TEXTURE_2D);
@@ -723,13 +807,15 @@ void apply_gu_pipeline_state(bool identityModelMtx) {
         case GX_DECAL:   tfx = GU_TFX_DECAL; break;
         case GX_BLEND:   tfx = GU_TFX_BLEND; break;
         case GX_REPLACE: tfx = GU_TFX_REPLACE; break;
-        case GX_PASSCLR: tfx = GU_TFX_ADD; break;
         default:         tfx = GU_TFX_MODULATE; break;
         }
-        if (!g_guCache.valid || g_guCache.texFuncOp != tfx) {
-            sceGuTexFunc(tfx, GU_TCC_RGBA);
+        // When J2DPicture selects GX_CA_A2 (opaque texture), ignore texture alpha so vertex alpha fades cleanly
+        const bool opaqueTexAlpha = (g_gx.tevAlphaIn[0][0] == GX_CA_A2 && g_gx.tevAlphaIn[0][1] == GX_CA_ZERO);
+        const int tcc = opaqueTexAlpha ? GU_TCC_RGB : GU_TCC_RGBA;
+        if (!g_guCache.valid || g_guCache.texFuncOp != tfx || g_guCache.texFuncComp != tcc) {
+            sceGuTexFunc(tfx, tcc);
             g_guCache.texFuncOp = tfx;
-            g_guCache.texFuncComp = GU_TCC_RGBA;
+            g_guCache.texFuncComp = tcc;
             ++g_stats.stateEmits;
         }
     } else if (!g_guCache.valid || g_guCache.texEnable) {
@@ -753,11 +839,12 @@ void apply_gu_pipeline_state(bool identityModelMtx) {
     sceGuSetMatrix(GU_MODEL, &pMv);
 
     g_guCache.valid = true;
+    return true;
 }
 
 void flush_psp_vertices(GXPrimitive prim, const std::vector<PspVertex>& verts, bool identityModelMtx = false) {
     if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || verts.empty()) return;
-    apply_gu_pipeline_state(identityModelMtx);
+    if (!apply_gu_pipeline_state(identityModelMtx)) return;
 
     int guPrim = GU_TRIANGLES;
     std::vector<PspVertex> expanded;
@@ -940,6 +1027,51 @@ void decode_cp_reg(u8 reg, u32 val) {
         for (int t = 0; t < 8; ++t) {
             g_gx.vtxDesc[GX_VA_TEX0 + t] = static_cast<GXAttrType>((val >> (t * 2)) & 3u);
         }
+    } else if (reg >= 0x70 && reg <= 0x77) {
+        // CP VAT Group 0 (J3DGDSetVtxAttrFmtv): POS, NRM, CLR0, CLR1, TEX0
+        const int vf = reg - 0x70;
+        g_gx.vtxFmt[vf][GX_VA_POS] = GxAttrFmt{
+            static_cast<GXCompCnt>(val & 1u),
+            static_cast<GXCompType>((val >> 1) & 7u),
+            static_cast<u8>((val >> 4) & 31u),
+        };
+        const GXCompType nrmTy = static_cast<GXCompType>((val >> 10) & 7u);
+        const u8 nrmFrac = (nrmTy == GX_S8) ? 6u : ((nrmTy == GX_S16) ? 14u : 0u);
+        g_gx.vtxFmt[vf][GX_VA_NRM] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 9) & 1u), nrmTy, nrmFrac,
+        };
+        g_gx.vtxFmt[vf][GX_VA_CLR0] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 13) & 1u),
+            static_cast<GXCompType>((val >> 14) & 7u), 0u,
+        };
+        g_gx.vtxFmt[vf][GX_VA_CLR1] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 17) & 1u),
+            static_cast<GXCompType>((val >> 18) & 7u), 0u,
+        };
+        g_gx.vtxFmt[vf][GX_VA_TEX0] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 21) & 1u),
+            static_cast<GXCompType>((val >> 22) & 7u),
+            static_cast<u8>((val >> 25) & 31u),
+        };
+    } else if (reg >= 0x80 && reg <= 0x87) {
+        const int vf = reg - 0x80;
+        g_gx.vtxFmt[vf][GX_VA_TEX1] = GxAttrFmt{
+            static_cast<GXCompCnt>(val & 1u), static_cast<GXCompType>((val >> 1) & 7u), static_cast<u8>((val >> 4) & 31u)};
+        g_gx.vtxFmt[vf][GX_VA_TEX2] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 9) & 1u), static_cast<GXCompType>((val >> 10) & 7u), static_cast<u8>((val >> 13) & 31u)};
+        g_gx.vtxFmt[vf][GX_VA_TEX3] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 18) & 1u), static_cast<GXCompType>((val >> 19) & 7u), static_cast<u8>((val >> 22) & 31u)};
+        g_gx.vtxFmt[vf][GX_VA_TEX4].cnt = static_cast<GXCompCnt>((val >> 27) & 1u);
+        g_gx.vtxFmt[vf][GX_VA_TEX4].type = static_cast<GXCompType>((val >> 28) & 7u);
+    } else if (reg >= 0x90 && reg <= 0x97) {
+        const int vf = reg - 0x90;
+        g_gx.vtxFmt[vf][GX_VA_TEX4].frac = static_cast<u8>(val & 31u);
+        g_gx.vtxFmt[vf][GX_VA_TEX5] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 5) & 1u), static_cast<GXCompType>((val >> 6) & 7u), static_cast<u8>((val >> 9) & 31u)};
+        g_gx.vtxFmt[vf][GX_VA_TEX6] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 14) & 1u), static_cast<GXCompType>((val >> 15) & 7u), static_cast<u8>((val >> 18) & 31u)};
+        g_gx.vtxFmt[vf][GX_VA_TEX7] = GxAttrFmt{
+            static_cast<GXCompCnt>((val >> 23) & 1u), static_cast<GXCompType>((val >> 24) & 7u), static_cast<u8>((val >> 27) & 31u)};
     } else if (reg >= 0xB0 && reg <= 0xBF) {
         const int attr = GX_VA_POS + (reg - 0xB0);
         if (attr < GX_VA_MAX_ATTR) {
@@ -948,17 +1080,81 @@ void decode_cp_reg(u8 reg, u32 val) {
     }
 }
 
+void decode_xf_reg(u16 addr, const u8* payload, u16 count) {
+    for (u16 i = 0; i < count; ++i) {
+        const u16 a = static_cast<u16>(addr + i);
+        const u32 w = read_be32(payload + i * 4);
+        if (a < 0x0078u) {
+            // Position matrices (10 x 3x4 floats at XF 0x0000..0x0077 via J3DFifoLoadPosMtxImm)
+            const u32 slot = a / 12u;
+            const u32 rem = a % 12u;
+            if (slot < 10u) {
+                float f;
+                std::memcpy(&f, &w, sizeof(f));
+                g_gx.posMtx[slot][rem / 4u][rem % 4u] = f;
+            }
+        } else if (a >= 0x0400u && a < 0x045Au) {
+            // Normal matrices (10 x 3x3 floats at XF 0x0400..0x0459)
+            const u32 rel = a - 0x0400u;
+            const u32 slot = rel / 9u;
+            const u32 rem = rel % 9u;
+            if (slot < 10u) {
+                float f;
+                std::memcpy(&f, &w, sizeof(f));
+                g_gx.nrmMtx[slot][rem / 3u][rem % 3u] = f;
+            }
+        } else if (a == 0x100Au || a == 0x100Bu) {
+            const int ch = a - 0x100Au;
+            g_gx.chanAmb[ch] = GXColor{static_cast<u8>(w >> 24), static_cast<u8>(w >> 16),
+                                       static_cast<u8>(w >> 8), static_cast<u8>(w)};
+        } else if (a == 0x100Cu || a == 0x100Du) {
+            const int ch = a - 0x100Cu;
+            g_gx.chanMat[ch] = GXColor{static_cast<u8>(w >> 24), static_cast<u8>(w >> 16),
+                                       static_cast<u8>(w >> 8), static_cast<u8>(w)};
+        } else if (a == 0x100Eu || a == 0x100Fu) {
+            const int ch = a - 0x100Eu;
+            g_gx.chanMatSrc[ch] = (w & 1u) ? GX_SRC_VTX : GX_SRC_REG;
+        } else if (a == 0x1018u) {
+            g_gx.curPosMtx = ((w & 0x3Fu) / 3u) % 10u;
+        }
+    }
+}
+
 void decode_bp_reg(u32 bp) {
     const u8 reg = static_cast<u8>(bp >> 24);
     const u32 val = bp & 0x00FFFFFFu;
+    if (reg == 0xFE) {
+        g_gx.bpMask = val;
+        return;
+    }
+    const u32 mask = g_gx.bpMask;
+    g_gx.bpMask = 0x00FFFFFFu;
+
     switch (reg) {
-    case 0x00: { // GenMode cull
-        const u32 cm = (val >> 14) & 3u;
-        g_gx.cullMode = static_cast<GXCullMode>(cm);
+    case 0x00: { // GenMode (supports BP 0xFE write mask from J3DGDSetGenMode)
+        g_gx.bpGenModeRaw = (g_gx.bpGenModeRaw & ~mask) | (val & mask);
+        const u32 gm = g_gx.bpGenModeRaw;
+        g_gx.numTexGens = static_cast<u8>(gm & 0x0Fu);
+        g_gx.numChans = static_cast<u8>((gm >> 4) & 0x07u);
+        g_gx.numTevStages = static_cast<u8>(((gm >> 10) & 0x0Fu) + 1u);
+        static const GXCullMode hw2cm[4] = {GX_CULL_NONE, GX_CULL_BACK, GX_CULL_FRONT, GX_CULL_ALL};
+        g_gx.cullMode = hw2cm[(gm >> 14) & 3u];
         break;
     }
-    case 0x28: { // TEV0 order texmap hint
-        g_gx.tevTexMap[0] = static_cast<GXTexMapID>(val & 0xFFu);
+    case 0x28: case 0x29: case 0x2A: case 0x2B:
+    case 0x2C: case 0x2D: case 0x2E: case 0x2F: {
+        // Hardware BP_TEV_ORDER (two stages per register)
+        const int st0 = (reg - 0x28) * 2;
+        const bool en0 = ((val >> 6) & 1u) != 0;
+        const u8 map0 = static_cast<u8>(val & 7u);
+        g_gx.tevTexMap[st0] = en0 ? static_cast<GXTexMapID>(map0) : GX_TEXMAP_NULL;
+        if (st0 == 0 && en0) {
+            g_gx.tevOp[0] = GX_MODULATE;
+            g_gx.activeTexMap = map0;
+        }
+        const bool en1 = ((val >> 18) & 1u) != 0;
+        const u8 map1 = static_cast<u8>((val >> 12) & 7u);
+        g_gx.tevTexMap[st0 + 1] = en1 ? static_cast<GXTexMapID>(map1) : GX_TEXMAP_NULL;
         break;
     }
     case 0x40: { // ZMode
@@ -973,6 +1169,23 @@ void decode_bp_reg(u32 bp) {
         g_gx.blendMode = bm ? (sub ? GX_BM_SUBTRACT : GX_BM_BLEND) : GX_BM_NONE;
         g_gx.blendDst = static_cast<GXBlendFactor>((val >> 5) & 7u);
         g_gx.blendSrc = static_cast<GXBlendFactor>((val >> 8) & 7u);
+        break;
+    }
+    case 0xC0: case 0xC2: case 0xC4: case 0xC6: {
+        const int s = (reg - 0xC0) / 2;
+        g_gx.tevColorIn[s][0] = static_cast<GXTevColorArg>((val >> 12) & 0xFu);
+        g_gx.tevColorIn[s][1] = static_cast<GXTevColorArg>((val >> 8) & 0xFu);
+        g_gx.tevColorIn[s][2] = static_cast<GXTevColorArg>((val >> 4) & 0xFu);
+        g_gx.tevColorIn[s][3] = static_cast<GXTevColorArg>(val & 0xFu);
+        if (s == 0) g_gx.tevOp[0] = GX_MODULATE;
+        break;
+    }
+    case 0xC1: case 0xC3: case 0xC5: case 0xC7: {
+        const int s = (reg - 0xC1) / 2;
+        g_gx.tevAlphaIn[s][0] = static_cast<GXTevAlphaArg>((val >> 13) & 7u);
+        g_gx.tevAlphaIn[s][1] = static_cast<GXTevAlphaArg>((val >> 10) & 7u);
+        g_gx.tevAlphaIn[s][2] = static_cast<GXTevAlphaArg>((val >> 7) & 7u);
+        g_gx.tevAlphaIn[s][3] = static_cast<GXTevAlphaArg>((val >> 4) & 7u);
         break;
     }
     case 0xE0: case 0xE2: case 0xE4: case 0xE6: {
@@ -1014,6 +1227,34 @@ void decode_bp_reg(u32 bp) {
     default:
         break;
     }
+}
+
+void read_indexed_nrm(u16 idx, GXVtxFmt fmtIdx, float& nx, float& ny, float& nz) {
+    const auto& arr = g_gx.arrays[GX_VA_NRM];
+    if (!arr.base) { nx = 0.0f; ny = 1.0f; nz = 0.0f; return; }
+    const auto& fmt = g_gx.vtxFmt[fmtIdx % GX_MAX_VTXFMT][GX_VA_NRM];
+    const u8* p = static_cast<const u8*>(arr.base) + static_cast<size_t>(idx) * arr.stride;
+    const float scale = (fmt.type == GX_F32) ? 1.0f
+                      : ((fmt.type == GX_S8) ? (1.0f / 64.0f) : (1.0f / 16384.0f));
+    float out[3] = {0.0f, 1.0f, 0.0f};
+    for (int i = 0; i < 3; ++i) {
+        if (arr.littleEndian) {
+            switch (fmt.type) {
+            case GX_F32: { float v; std::memcpy(&v, p + i * 4, 4); out[i] = v; break; }
+            case GX_S16: { int16_t v; std::memcpy(&v, p + i * 2, 2); out[i] = v * scale; break; }
+            case GX_S8:  out[i] = static_cast<int8_t>(p[i]) * scale; break;
+            default: break;
+            }
+        } else {
+            switch (fmt.type) {
+            case GX_F32: out[i] = read_be_f32(p + i * 4); break;
+            case GX_S16: out[i] = static_cast<int16_t>(read_be16(p + i * 2)) * scale; break;
+            case GX_S8:  out[i] = static_cast<int8_t>(p[i]) * scale; break;
+            default: break;
+            }
+        }
+    }
+    nx = out[0]; ny = out[1]; nz = out[2];
 }
 
 void parse_dl_vertex(const u8*& p, const u8* end, GXVtxFmt fmt, uint32_t defaultClr,
@@ -1066,37 +1307,65 @@ void parse_dl_vertex(const u8*& p, const u8* end, GXVtxFmt fmt, uint32_t default
         pv.z = m[2][0] * vx + m[2][1] * vy + m[2][2] * vz + m[2][3];
     }
 
-    // Normal
-    if (g_gx.vtxDesc[GX_VA_NRM] == GX_INDEX16 && p + 2 <= end) p += 2;
-    else if (g_gx.vtxDesc[GX_VA_NRM] == GX_INDEX8 && p < end) ++p;
-    else if (g_gx.vtxDesc[GX_VA_NRM] == GX_DIRECT) {
+    // Normal (compute fast hemisphere shading when lit 3D mesh lacks per-vertex CLR0)
+    bool hasNrm = false;
+    if (g_gx.vtxDesc[GX_VA_NRM] == GX_INDEX16 && p + 2 <= end) {
+        read_indexed_nrm(read_be16(p), fmt, pv.nx, pv.ny, pv.nz);
+        p += 2;
+        hasNrm = true;
+    } else if (g_gx.vtxDesc[GX_VA_NRM] == GX_INDEX8 && p < end) {
+        read_indexed_nrm(*p++, fmt, pv.nx, pv.ny, pv.nz);
+        hasNrm = true;
+    } else if (g_gx.vtxDesc[GX_VA_NRM] == GX_DIRECT) {
         const size_t sz = direct_attr_byte_size(g_gx.vtxFmt[fmt % GX_MAX_VTXFMT][GX_VA_NRM], GX_VA_NRM);
         if (p + sz <= end) p += sz;
     }
 
     // Colors
+    bool hasVtxClr = false;
     for (int c = GX_VA_CLR0; c <= GX_VA_CLR1; ++c) {
         if (g_gx.vtxDesc[c] == GX_INDEX16 && p + 2 <= end) {
             const u16 idx = read_be16(p); p += 2;
-            if (c == GX_VA_CLR0) pv.color = read_indexed_color(idx, fmt, GX_VA_CLR0);
+            if (c == GX_VA_CLR0) {
+                pv.color = apply_tev_tint_to_vertex_color(read_indexed_color(idx, fmt, GX_VA_CLR0));
+                hasVtxClr = true;
+            }
         } else if (g_gx.vtxDesc[c] == GX_INDEX8 && p < end) {
             const u8 idx = *p++;
-            if (c == GX_VA_CLR0) pv.color = read_indexed_color(idx, fmt, GX_VA_CLR0);
+            if (c == GX_VA_CLR0) {
+                pv.color = apply_tev_tint_to_vertex_color(read_indexed_color(idx, fmt, GX_VA_CLR0));
+                hasVtxClr = true;
+            }
         } else if (g_gx.vtxDesc[c] == GX_DIRECT) {
             const auto& af = g_gx.vtxFmt[fmt % GX_MAX_VTXFMT][c];
             const size_t sz = direct_attr_byte_size(af, static_cast<GXAttr>(c));
             if (p + sz <= end) {
                 if (c == GX_VA_CLR0) {
-                    if (sz == 4) pv.color = pack_abgr(p[0], p[1], p[2], p[3]);
-                    else if (sz == 3) pv.color = pack_abgr(p[0], p[1], p[2], 255);
+                    uint32_t raw = 0xFFFFFFFFu;
+                    if (sz == 4) raw = pack_abgr(p[0], p[1], p[2], p[3]);
+                    else if (sz == 3) raw = pack_abgr(p[0], p[1], p[2], 255);
                     else if (sz == 2) {
                         const u16 v = read_be16(p);
-                        pv.color = pack_abgr(((v >> 11) & 0x1F) << 3, ((v >> 5) & 0x3F) << 2, (v & 0x1F) << 3, 255);
+                        raw = pack_abgr(((v >> 11) & 0x1F) << 3, ((v >> 5) & 0x3F) << 2, (v & 0x1F) << 3, 255);
                     }
+                    pv.color = apply_tev_tint_to_vertex_color(raw);
+                    hasVtxClr = true;
                 }
                 p += sz;
             }
         }
+    }
+
+    if (hasNrm && !hasVtxClr && g_gx.projType == GX_PERSPECTIVE) {
+        // Lightweight hemisphere directional shading for 3D J3D geometry on PSP
+        const float ndotl = std::clamp(pv.nx * 0.35f + pv.ny * 0.80f + pv.nz * 0.48f, -1.0f, 1.0f);
+        const float shade = 0.62f + 0.38f * std::max(0.0f, ndotl);
+        const uint32_t s8 = static_cast<uint32_t>(shade * 255.0f);
+        const u8 r = static_cast<u8>(((pv.color & 0xFFu) * s8) >> 8);
+        const u8 g = static_cast<u8>((((pv.color >> 8) & 0xFFu) * s8) >> 8);
+        const u8 b = static_cast<u8>((((pv.color >> 16) & 0xFFu) * s8) >> 8);
+        const u8 a = static_cast<u8>((pv.color >> 24) & 0xFFu);
+        pv.color = pack_abgr(r, g, b, a);
     }
 
     // TexCoords
@@ -1441,11 +1710,82 @@ void GXReadXfRasMetric(u32* xf_in, u32* xf_out, u32* ras_busy, u32* clocks) {
     if (clocks) *clocks = 0;
 }
 
-/* --- Direct FIFO Command Writers (used by GF* / J3DGD) --- */
-void GXCmd1u8(const u8 /*x*/) {}
-void GXCmd1u16(const u16 /*x*/) {}
-void GXCmd1u32(const u32 /*x*/) {}
-void GXCmd1u64(const u64 /*x*/) {}
+/* --- Direct FIFO Command Writers (used by J3DFifo / J3DShape / J3DGD / GF*) --- */
+static void try_dispatch_fifo_cmd() {
+    auto& buf = g_gx.fifoCmdBuf;
+    while (!buf.empty()) {
+        const u8 cmd = buf[0];
+        size_t need = 0;
+        if (cmd == 0x00) {
+            need = 1;
+        } else if (cmd == GX_LOAD_CP_REG) {
+            need = 6;
+        } else if (cmd == GX_LOAD_BP_REG) {
+            need = 5;
+        } else if (cmd == GX_LOAD_INDX_A || cmd == GX_LOAD_INDX_B ||
+                   cmd == GX_LOAD_INDX_C || cmd == GX_LOAD_INDX_D) {
+            need = 5;
+        } else if (cmd == GX_LOAD_XF_REG) {
+            if (buf.size() < 5) return;
+            const u16 count = static_cast<u16>(read_be16(&buf[1]) + 1u);
+            need = 5u + static_cast<size_t>(count) * 4u;
+        } else if (cmd == GX_AURORA) {
+            if (buf.size() < 3) return;
+            const u16 sub = read_be16(&buf[1]);
+            if (sub >= GX_AURORA_LOAD_ARRAYBASE && sub < GX_AURORA_LOAD_ARRAYBASE + 16) need = 3 + 13;
+            else if (sub == GX_AURORA_LOAD_TEXOBJ) need = 3 + 34;
+            else if (sub == GX_AURORA_LOAD_TLUT) need = 3 + 23;
+            else if (sub == GX_AURORA_SET_TEX_IMG_PTR) need = 3 + 9;
+            else if (sub == GX_AURORA_LOAD_VIEWPORT_RENDER) need = 3 + 24;
+            else if (sub == GX_AURORA_LOAD_SCISSOR_RENDER) need = 3 + 16;
+            else if (sub == GX_AURORA_LOAD_PROJECTION_FULL) need = 3 + 64;
+            else if (sub == GX_AURORA_BEGIN_OFFSCREEN || sub == GX_AURORA_END_OFFSCREEN ||
+                     sub == GX_AURORA_DEBUG_GROUP_POP) need = 3;
+            else if (sub == GX_AURORA_DEBUG_GROUP_PUSH || sub == GX_AURORA_DEBUG_MARKER_INSERT) {
+                if (buf.size() < 5) return;
+                need = 5u + read_be16(&buf[3]);
+            } else {
+                buf.clear();
+                return;
+            }
+        } else {
+            // Unrecognized opcode in direct FIFO stream: discard
+            buf.clear();
+            return;
+        }
+
+        if (buf.size() < need) return;
+        GXCallDisplayList(buf.data(), static_cast<u32>(need));
+        if (buf.size() == need) {
+            buf.clear();
+        } else {
+            buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(need));
+        }
+    }
+}
+
+void GXCmd1u8(const u8 x) {
+    g_gx.fifoCmdBuf.push_back(x);
+    try_dispatch_fifo_cmd();
+}
+void GXCmd1u16(const u16 x) {
+    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x >> 8));
+    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x & 0xFF));
+    try_dispatch_fifo_cmd();
+}
+void GXCmd1u32(const u32 x) {
+    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x >> 24));
+    g_gx.fifoCmdBuf.push_back(static_cast<u8>((x >> 16) & 0xFF));
+    g_gx.fifoCmdBuf.push_back(static_cast<u8>((x >> 8) & 0xFF));
+    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x & 0xFF));
+    try_dispatch_fifo_cmd();
+}
+void GXCmd1u64(const u64 x) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        g_gx.fifoCmdBuf.push_back(static_cast<u8>((x >> shift) & 0xFFu));
+    }
+    try_dispatch_fifo_cmd();
+}
 
 /* --- Matrices --- */
 void GXSetProjection(const void* mtx, GXProjectionType type) {
@@ -1588,7 +1928,9 @@ void GXNormal3s8(s8 x, s8 y, s8 z) { GXNormal3f32(x / 127.0f, y / 127.0f, z / 12
 void GXNormal1x16(u16 /*idx*/) {}
 void GXNormal1x8(u8 /*idx*/) {}
 
-void GXColor4u8(u8 r, u8 g, u8 b, u8 a) { g_gx.curVert.color = pack_abgr(r, g, b, a); }
+void GXColor4u8(u8 r, u8 g, u8 b, u8 a) {
+    g_gx.curVert.color = apply_tev_tint_to_vertex_color(pack_abgr(r, g, b, a));
+}
 void GXColor3u8(u8 r, u8 g, u8 b) { GXColor4u8(r, g, b, 255); }
 void GXColor1u32(u32 clr) {
     GXColor4u8((clr >> 24) & 0xFF, (clr >> 16) & 0xFF, (clr >> 8) & 0xFF, clr & 0xFF);
@@ -1596,7 +1938,9 @@ void GXColor1u32(u32 clr) {
 void GXColor1u16(u16 clr) {
     GXColor4u8(((clr >> 11) & 0x1F) << 3, ((clr >> 5) & 0x3F) << 2, (clr & 0x1F) << 3, 255);
 }
-void GXColor1x16(u16 idx) { g_gx.curVert.color = read_indexed_color(idx, g_gx.activeFmt, GX_VA_CLR0); }
+void GXColor1x16(u16 idx) {
+    g_gx.curVert.color = apply_tev_tint_to_vertex_color(read_indexed_color(idx, g_gx.activeFmt, GX_VA_CLR0));
+}
 void GXColor1x8(u8 idx) { GXColor1x16(idx); }
 
 void GXTexCoord2f32(f32 s, f32 t) { g_gx.curVert.u = s; g_gx.curVert.v = t; }
@@ -1652,8 +1996,13 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
         }
         if (cmd == GX_LOAD_XF_REG) {
             if (p + 4 > end) break;
-            const u16 len = static_cast<u16>(read_be16(p) + 1);
-            p += 4 + static_cast<size_t>(len) * 4;
+            const u16 len = static_cast<u16>(read_be16(p) + 1u);
+            const u16 addr = read_be16(p + 2);
+            p += 4;
+            const size_t payBytes = static_cast<size_t>(len) * 4u;
+            if (p + payBytes > end) break;
+            decode_xf_reg(addr, p, len);
+            p += payBytes;
             continue;
         }
         if (cmd == GX_LOAD_INDX_A || cmd == GX_LOAD_INDX_B ||
@@ -1673,6 +2022,50 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
             if (p + 2 > end) break;
             const u16 sub = read_be16(p);
             p += 2;
+            if (sub == GX_AURORA_LOAD_VIEWPORT_RENDER) {
+                if (p + 24 > end) break;
+                GXSetViewportRender(read_be_f32(p), read_be_f32(p + 4), read_be_f32(p + 8),
+                                    read_be_f32(p + 12), read_be_f32(p + 16), read_be_f32(p + 20));
+                p += 24;
+                continue;
+            }
+            if (sub == GX_AURORA_LOAD_SCISSOR_RENDER) {
+                if (p + 16 > end) break;
+                GXSetScissorRender(read_be32(p), read_be32(p + 4), read_be32(p + 8), read_be32(p + 12));
+                p += 16;
+                continue;
+            }
+            if (sub == GX_AURORA_LOAD_PROJECTION_FULL) {
+                if (p + 64 > end) break;
+                Mtx44 pm{};
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        pm[r][c] = read_be_f32(p + (r * 4 + c) * 4);
+                    }
+                }
+                GXSetProjection(pm, (pm[3][3] == 1.0f && pm[3][2] == 0.0f) ? GX_ORTHOGRAPHIC : GX_PERSPECTIVE);
+                p += 64;
+                continue;
+            }
+            if (sub == GX_AURORA_DEBUG_GROUP_PUSH || sub == GX_AURORA_DEBUG_MARKER_INSERT) {
+                if (p + 2 > end) break;
+                const u16 slen = read_be16(p);
+                p += 2;
+                if (p + slen > end) break;
+                p += slen;
+                continue;
+            }
+            if (sub == GX_AURORA_DEBUG_GROUP_POP) {
+                continue;
+            }
+            if (sub == GX_AURORA_BEGIN_OFFSCREEN) {
+                ++g_gx.offscreenDepth;
+                continue;
+            }
+            if (sub == GX_AURORA_END_OFFSCREEN) {
+                if (g_gx.offscreenDepth > 0) --g_gx.offscreenDepth;
+                continue;
+            }
             if (sub == GX_AURORA_LOAD_TEXOBJ) {
                 if (p + 34 > end) break;
                 const u8 id = p[0];
@@ -1865,7 +2258,13 @@ void GXSetTevOp(GXTevStageID id, GXTevMode mode) {
     if (id < 16) g_gx.tevOp[id] = mode;
 }
 void GXSetTevOrder(GXTevStageID stage, GXTexCoordID /*coord*/, GXTexMapID map, GXChannelID /*color*/) {
-    if (stage < 16) g_gx.tevTexMap[stage] = map;
+    if (stage < 16) {
+        g_gx.tevTexMap[stage] = map;
+        if (stage == GX_TEVSTAGE0 && map != GX_TEXMAP_NULL && !(map & GX_TEX_DISABLE)) {
+            g_gx.tevOp[0] = GX_MODULATE;
+            g_gx.activeTexMap = static_cast<int>(map & 7);
+        }
+    }
 }
 void GXSetTevColor(GXTevRegID id, GXColor color) {
     if (id < 4) g_gx.tevReg[id] = color;
@@ -1884,6 +2283,9 @@ void GXSetTevColorIn(GXTevStageID stage, GXTevColorArg a, GXTevColorArg b, GXTev
     if (stage < 4) {
         g_gx.tevColorIn[stage][0] = a; g_gx.tevColorIn[stage][1] = b;
         g_gx.tevColorIn[stage][2] = c; g_gx.tevColorIn[stage][3] = d;
+        if (stage == GX_TEVSTAGE0) {
+            g_gx.tevOp[0] = GX_MODULATE;
+        }
     }
 }
 void GXSetTevAlphaIn(GXTevStageID stage, GXTevAlphaArg a, GXTevAlphaArg b, GXTevAlphaArg c, GXTevAlphaArg d) {

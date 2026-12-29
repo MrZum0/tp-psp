@@ -72,10 +72,12 @@ pub fn gx_tex_byte_size(fmt: u8, w: u16, h: u16) -> usize {
     }
 }
 
-/// Exact hash matching `compute_tex_hash` in `psp-runtime/aurora-psp/gx_psp.cpp`.
+/// Exact full-payload texture hash matching `compute_tex_hash` in
+/// `psp-runtime/aurora-psp/gx_psp.cpp` (TPTX v2). Hashing the full texel buffer
+/// avoids collisions on GameCube BTI UI assets that share >128 bytes of leading padding.
 pub fn compute_gx_tex_hash(tex_data: &[u8], w: u16, h: u16, fmt: u8) -> u64 {
     let sz = gx_tex_byte_size(fmt, w, h) as u64;
-    let sample_len = (sz as usize).min(128).min(tex_data.len());
+    let sample_len = (sz as usize).min(tex_data.len());
     let mut hash = fnv1a64(&tex_data[..sample_len]);
     hash ^= ((w as u64) << 48) | ((h as u64) << 32) | ((fmt as u64) << 24) | sz;
     hash = hash.wrapping_mul(0x0000_0100_0000_01b3u64);
@@ -591,4 +593,23 @@ pub fn extract_and_convert_bmd_textures(bmd: &[u8], max_dim: u16) -> Vec<Convert
         pos += chunk_sz;
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gx_tex_hash_no_leading_padding_collision() {
+        let mut eng = vec![0u8; gx_tex_byte_size(GX_TF_I4, 64, 64)];
+        let mut fra = eng.clone();
+        // Both start with >256 bytes of identical zero top-border padding
+        eng[300] = 0xAB;
+        fra[300] = 0xCD;
+        assert_ne!(
+            compute_gx_tex_hash(&eng, 64, 64, GX_TF_I4),
+            compute_gx_tex_hash(&fra, 64, 64, GX_TF_I4),
+            "Textures with >128 bytes of shared leading padding must not collide in TPTX v2"
+        );
+    }
 }

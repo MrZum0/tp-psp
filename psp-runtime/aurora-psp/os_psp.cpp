@@ -14,6 +14,8 @@
 #include <dusk/os.h>
 
 #include <pspdebug.h>
+#include <pspdisplay.h>
+#include <pspgu.h>
 #include <pspiofilemgr.h>
 #include <pspkernel.h>
 #include <psprtc.h>
@@ -119,11 +121,11 @@ void OSInit(void) {
     g_mainThread.priority = 16;
     register_thread(sceKernelGetThreadId(), &g_mainThread);
 
-    // Probe usable malloc heap on PSP while reserving >= 13.5 MiB headroom on 64 MiB PSP
-    // (for 10 MiB Virtual ARAM + TPPK/TPTX indices + GU fallback + STL), or 5 MiB on 32 MiB PSP-1000.
-    const size_t headroomPasses[] = { 13 * 1024 * 1024 + 512 * 1024, 5 * 1024 * 1024 };
+    // Probe usable malloc heap on PSP while reserving >= 16.5 MiB headroom on 64 MiB PSP
+    // (for 14 MiB Virtual ARAM + TPPK/TPTX indices + GU fallback + STL), or 5 MiB on 32 MiB PSP-1000.
+    const size_t headroomPasses[] = { 16 * 1024 * 1024 + 512 * 1024, 13 * 1024 * 1024 + 512 * 1024, 5 * 1024 * 1024 };
     const size_t candidates[] = {
-        22 * 1024 * 1024,
+        21 * 1024 * 1024,
         20 * 1024 * 1024,
         18 * 1024 * 1024,
         16 * 1024 * 1024,
@@ -427,21 +429,38 @@ void OSPanic(const char* file, int line, const char* fmt, ...) {
     char full[640];
     va_list ap;
     va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
     va_end(ap);
     std::snprintf(full, sizeof(full), "[PANIC] %s:%d: %s\n", file ? file : "?", line, buf);
     log_write_raw(full);
+    if (g_logFd >= 0) {
+        sceIoClose(g_logFd);
+        g_logFd = -1;
+    }
+    sceGuDisplay(GU_FALSE);
+    sceDisplayWaitVblankStart();
     pspDebugScreenInit();
     pspDebugScreenSetTextColor(0xFF4040FF);
     pspDebugScreenPrintf("\n  === TWILIGHT PRINCESS PSP DIAGNOSTIC PANIC ===\n\n");
     pspDebugScreenSetTextColor(0xFFFFFFFF);
     pspDebugScreenPrintf("  Location: %s:%d\n", file ? file : "unknown", line);
     pspDebugScreenPrintf("  Message:  %s\n\n", buf);
+    pspDebugScreenPrintf("  KernelFree: %u KiB\n\n",
+                         static_cast<unsigned>(sceKernelMaxFreeMemSize() / 1024));
     pspDebugScreenPrintf("  Full log saved to tp_psp.log.\n");
     pspDebugScreenPrintf("  Press HOME to exit.\n");
     for (;;) {
         sceKernelDelayThread(100000);
     }
+}
+
+void __assert_func(const char* file, int line, const char* func, const char* expr) {
+    OSPanic(file ? file : "assert", line, "Assertion failed in %s: %s",
+            func ? func : "?", expr ? expr : "?");
+}
+
+void abort(void) {
+    OSPanic("abort", 0, "Program called abort()");
 }
 
 /* --- Additional Dolphin OS / Thread / Alarm / PPC / MIPS32 Atomic Support --- */
@@ -506,10 +525,14 @@ u8 OSGetLanguage(void) {
     }
 }
 
-u32 OSGetProgressiveMode(void) { return 1; }
+u32 OSGetProgressiveMode(void) { return 0; }
 void OSSetProgressiveMode(u32 /*on*/) {}
 u32 OSGetResetCode(void) { return 0; }
 BOOL OSGetResetButtonState(void) { return FALSE; }
-void OSResetSystem(int /*reset*/, u32 /*resetCode*/, BOOL /*forceMenu*/) { sceKernelExitGame(); }
+void OSResetSystem(int reset, u32 resetCode, BOOL forceMenu) {
+    OSReport("[OS] OSResetSystem(reset=%d, code=%u, forceMenu=%d)\n",
+             reset, static_cast<unsigned>(resetCode), forceMenu ? 1 : 0);
+    sceKernelExitGame();
+}
 
 } // extern "C"

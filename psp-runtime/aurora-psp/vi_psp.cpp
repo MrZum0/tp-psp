@@ -38,7 +38,7 @@ void VIWaitForRetrace(void) {
 u32 VIGetTvFormat(void) { return VI_NTSC; }
 u32 VIGetRetraceCount(void) { return g_retraceCount; }
 u32 VIGetNextField(void) { return g_retraceCount & 1u; }
-u32 VIGetDTVStatus(void) { return 1; }
+u32 VIGetDTVStatus(void) { return 0; }
 void* VIGetCurrentFrameBuffer(void) { return g_curFb; }
 void* VIGetNextFrameBuffer(void) { return g_nextFb; }
 void VISetNextFrameBuffer(void* fb) { g_nextFb = fb; }

@@ -20,6 +20,8 @@ Every platform includes an intuitive graphical installer/converter featuring dra
 
 For the complete PSP button mapping, single-stick camera tips, Wolf Link/Midna controls, and `controls.ini` reference, see **[docs/CONTROLS.md](docs/CONTROLS.md)** (also built directly into the desktop app's **Controls Guide** tab and exported into every ported `TP_PSP/CONTROLS_GUIDE.txt`).
 
+For upcoming milestones from current `v0.4.0` through full playable `v1.0.0`, see **[ROADMAP.md](ROADMAP.md)**.
+
 ---
 
 ## Architecture

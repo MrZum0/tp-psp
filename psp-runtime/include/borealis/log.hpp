@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstdlib>
+#include <dolphin/os.h>
 #include <string_view>
 
 namespace dusk {
@@ -41,7 +41,8 @@ struct Log {
     [[noreturn]] void fatal(const char* fmt_str, Args&&... args) const {
         dusk::psp_log_write("FATAL", tag, fmt_str);
         ((void)args, ...);
-        std::abort();
+        OSPanic(tag ? tag : "DuskLog", 0, "%s", fmt_str ? fmt_str : "fatal error");
+        for (;;) {}
     }
 };
 } // namespace borealis
