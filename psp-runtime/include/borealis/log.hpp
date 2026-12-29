@@ -1,6 +1,8 @@
 #pragma once
 
 #include <dolphin/os.h>
+#include <format>
+#include <string>
 #include <string_view>
 
 namespace dusk {
@@ -39,9 +41,18 @@ struct Log {
 
     template <typename... Args>
     [[noreturn]] void fatal(const char* fmt_str, Args&&... args) const {
-        dusk::psp_log_write("FATAL", tag, fmt_str);
-        ((void)args, ...);
-        OSPanic(tag ? tag : "DuskLog", 0, "%s", fmt_str ? fmt_str : "fatal error");
+        std::string rendered;
+        try {
+            if constexpr (sizeof...(Args) > 0) {
+                rendered = std::vformat(fmt_str ? fmt_str : "", std::make_format_args(args...));
+            } else {
+                rendered = fmt_str ? fmt_str : "fatal error";
+            }
+        } catch (...) {
+            rendered = fmt_str ? fmt_str : "fatal error";
+        }
+        dusk::psp_log_write("FATAL", tag, rendered.c_str());
+        OSPanic(tag ? tag : "DuskLog", 0, "%s", rendered.c_str());
         for (;;) {}
     }
 };

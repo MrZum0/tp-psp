@@ -113,7 +113,7 @@ DUSK_GAME_DATA s8 mDoMain::developmentMode = 0;
 DUSK_GAME_DATA OSTime mDoMain::sPowerOnTime = 0;
 DUSK_GAME_DATA OSTime mDoMain::sHungUpTime = 0;
 DUSK_GAME_DATA u32 mDoMain::memMargin = 0xFFFFFFFFu;
-DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.4.0    ";
+DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.4.1    ";
 
 namespace dusk {
 
@@ -542,7 +542,7 @@ void save_slot_copied(uint32_t, uint32_t) {}
 void save_slot_erased(uint32_t) {}
 void save_no_slot() {}
 void invalidate_save(std::string_view) {}
-bool stage_apply_actor_edits(void*, void*, size_t, int8_t) { return false; }
+bool stage_apply_actor_edits(void*, void*, size_t, int8_t) { return true; }
 void stage_create_new_actors(int8_t, void (*)(void*, const void*, size_t), void*) {}
 
 namespace audio_res::wsys {
@@ -553,10 +553,103 @@ DummyMutex s_replacements_mutex;
 } // namespace mods
 
 namespace flow {
-bool bind_resource(const void*, uint16_t) { return true; }
-bool resolve_node(const void*, uint16_t, FlowNodeData&) { return false; }
-bool resolve_edge(const void*, uint16_t, uint16_t&) { return false; }
-bool resolve_message_entry(const void*, uint16_t, MessageEntryData&) { return false; }
+namespace {
+struct PspBmgFlowResource {
+    const uint8_t* bmg = nullptr;
+    const uint8_t* entries = nullptr;
+    uint16_t entryCount = 0;
+    uint16_t entrySize = 0;
+    const uint8_t* nodes = nullptr;
+    uint16_t nodeCount = 0;
+    const uint8_t* edges = nullptr;
+    uint16_t edgeCount = 0;
+    bool valid = false;
+};
+
+static inline uint16_t bmg_be16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+static inline uint32_t bmg_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
+std::unordered_map<const void*, PspBmgFlowResource> g_bmgFlows;
+
+const PspBmgFlowResource* parse_or_get_bmg(const void* bmgData) {
+    if (!bmgData) return nullptr;
+    auto it = g_bmgFlows.find(bmgData);
+    if (it != g_bmgFlows.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+    const auto* bmg = static_cast<const uint8_t*>(bmgData);
+    PspBmgFlowResource res{};
+    res.bmg = bmg;
+    if (std::memcmp(bmg, "MESGbmg1", 8) == 0) {
+        const uint32_t fileSize = bmg_be32(bmg + 8);
+        const uint32_t secCount = bmg_be32(bmg + 12);
+        if (fileSize >= 0x20) {
+            size_t off = 0x20;
+            for (uint32_t s = 0; s < secCount && off + 8 <= fileSize; ++s) {
+                const uint8_t* sec = bmg + off;
+                const uint32_t secSz = bmg_be32(sec + 4);
+                if (secSz < 8 || off + secSz > fileSize) break;
+                if (std::memcmp(sec, "INF1", 4) == 0 && secSz >= 16) {
+                    res.entryCount = bmg_be16(sec + 8);
+                    res.entrySize = bmg_be16(sec + 10);
+                    if (res.entrySize >= sizeof(MessageEntryData) &&
+                        static_cast<size_t>(res.entryCount) * res.entrySize <= secSz - 16) {
+                        res.entries = sec + 16;
+                    }
+                } else if (std::memcmp(sec, "FLW1", 4) == 0 && secSz >= 16) {
+                    res.nodeCount = bmg_be16(sec + 8);
+                    res.edgeCount = bmg_be16(sec + 10);
+                    const size_t nBytes = static_cast<size_t>(res.nodeCount) * 8u;
+                    const size_t eBytes = static_cast<size_t>(res.edgeCount) * 2u;
+                    if (nBytes + eBytes <= secSz - 16) {
+                        res.nodes = sec + 16;
+                        res.edges = res.nodes + nBytes;
+                    }
+                }
+                off += secSz;
+            }
+            res.valid = true;
+        }
+    }
+    auto [ins, _] = g_bmgFlows.emplace(bmgData, res);
+    return ins->second.valid ? &ins->second : nullptr;
+}
+} // namespace
+
+bool bind_resource(const void* bmgData, uint16_t) {
+    if (bmgData) {
+        g_bmgFlows.erase(bmgData);
+    }
+    return parse_or_get_bmg(bmgData) != nullptr;
+}
+bool resolve_node(const void* bmgData, uint16_t nodeIndex, FlowNodeData& outNode) {
+    if (nodeIndex == 0xFFFFu) return false;
+    const auto* res = parse_or_get_bmg(bmgData);
+    if (!res || !res->nodes || nodeIndex >= res->nodeCount) return false;
+    std::memcpy(outNode.bytes, res->nodes + static_cast<size_t>(nodeIndex) * 8u, 8u);
+    return true;
+}
+bool resolve_edge(const void* bmgData, uint16_t edgeIndex, uint16_t& outTarget) {
+    const auto* res = parse_or_get_bmg(bmgData);
+    if (!res || !res->edges || edgeIndex >= res->edgeCount) {
+        outTarget = 0xFFFFu;
+        return false;
+    }
+    outTarget = bmg_be16(res->edges + static_cast<size_t>(edgeIndex) * 2u);
+    return true;
+}
+bool resolve_message_entry(const void* bmgData, uint16_t messageIndex, MessageEntryData& outEntry) {
+    const auto* res = parse_or_get_bmg(bmgData);
+    if (!res || !res->entries || messageIndex >= res->entryCount) return false;
+    std::memcpy(outEntry.bytes, res->entries + static_cast<size_t>(messageIndex) * res->entrySize,
+                sizeof(outEntry.bytes));
+    return true;
+}
 uint16_t dispatch_query(uint16_t, const void*, uint16_t, uint8_t, FlowQueryPhase, uint16_t) { return 0; }
 void dispatch_event(uint8_t, const void*, const uint8_t[4]) {}
 bool custom_message_group(uint16_t, uint16_t&) { return false; }
