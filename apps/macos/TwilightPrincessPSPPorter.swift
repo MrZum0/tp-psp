@@ -177,6 +177,7 @@ final class PorterViewModel: ObservableObject {
 
     let bundledToolPath: String?
     let bundledEbootPath: String?
+    let hasLocalSourceCheckout: Bool
 
     init() {
         let fm = FileManager.default
@@ -194,6 +195,14 @@ final class PorterViewModel: ObservableObject {
             fm.currentDirectoryPath + "/psp-runtime/build/EBOOT.PBP"
         ]
         self.bundledEbootPath = ebootCandidates.first(where: { !$0.isEmpty && fm.fileExists(atPath: $0) })
+
+        let envRepo = ProcessInfo.processInfo.environment["TP_PSP_REPO_ROOT"] ?? ""
+        let repoCandidates: [String] = [
+            envRepo.isEmpty ? "" : envRepo + "/psp-runtime/CMakeLists.txt",
+            (Bundle.main.bundlePath as NSString).deletingLastPathComponent + "/psp-runtime/CMakeLists.txt",
+            fm.currentDirectoryPath + "/psp-runtime/CMakeLists.txt"
+        ]
+        self.hasLocalSourceCheckout = repoCandidates.contains(where: { !$0.isEmpty && fm.fileExists(atPath: $0) })
 
         // Default output folder on Desktop
         let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask).first?.path ?? NSHomeDirectory()
@@ -645,7 +654,7 @@ struct RootContentView: View {
                         Text("TP-PSP Porter")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text("Apple Silicon • v0.3.0")
+                        Text("Apple Silicon • v0.3.1")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -929,13 +938,7 @@ struct InstallerConverterView: View {
                             .frame(maxWidth: 260)
                         }
 
-                        Toggle(
-                            vm.bundledEbootPath != nil
-                                ? "Rebuild EBOOT.PBP from source (optional — bundled runtime ready)"
-                                : "Rebuild EBOOT.PBP from source (requires PSPDEV)",
-                            isOn: $vm.rebuildRuntimeFromSource
-                        )
-                        .disabled(vm.bundledEbootPath == nil)
+                        runtimeOptionRow
                         Toggle("Allow non-TP GameCube disc IDs", isOn: $vm.allowAnyDisc)
                             .font(.caption)
                     }
@@ -1016,6 +1019,27 @@ struct InstallerConverterView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(TwilightPalette.cardBorder, lineWidth: 1))
             }
             .padding(24)
+        }
+    }
+
+    @ViewBuilder
+    private var runtimeOptionRow: some View {
+        if vm.hasLocalSourceCheckout || vm.bundledEbootPath == nil {
+            Toggle(
+                vm.bundledEbootPath != nil
+                    ? "Rebuild EBOOT.PBP from source (developer option)"
+                    : "Rebuild EBOOT.PBP from source (requires PSPDEV)",
+                isOn: $vm.rebuildRuntimeFromSource
+            )
+            .disabled(vm.bundledEbootPath == nil)
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("Bundled v0.3.1 PSP Runtime Ready (792-profile full engine)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

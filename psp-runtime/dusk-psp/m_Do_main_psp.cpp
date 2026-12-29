@@ -38,8 +38,10 @@
 #include <d/d_com_inf_game.h>
 #include <f_ap/f_ap_game.h>
 #include <f_op/f_op_actor_mng.h>
+#include <m_Do/m_Do_Reset.h>
 #include <m_Do/m_Do_audio.h>
 #include <m_Do/m_Do_controller_pad.h>
+#include <m_Do/m_Do_dvd_thread.h>
 #include <m_Do/m_Do_graphic.h>
 #include <m_Do/m_Do_machine.h>
 #include <m_Do/m_Do_main.h>
@@ -56,9 +58,9 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 3, 0);
+PSP_MODULE_INFO("TP_PSP", 0, 3, 1);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
-PSP_HEAP_SIZE_KB(-2048);
+PSP_HEAP_SIZE_KB(-3072);
 
 extern "C" {
 void tp_psp_hud_show_boot_banner(const char* statusLine);
@@ -203,8 +205,16 @@ int main(int argc, char* argv[]) {
     GXSetCopyClear(GXColor{0, 0, 0, 255}, 0xFFFFFF);
 
     // ---------------------------------------------------------------------
-    // Full Upstream Twilight Princess (`main01`) Initialization Sequence
+    // Full Upstream Twilight Princess (`main` -> `main01`) Initialization
     // ---------------------------------------------------------------------
+    mDoMain::sPowerOnTime = OSGetSystemTime();
+    static mDoRstData sResetData{};
+    mDoRst::setResetData(&sResetData);
+    mDoRst::offReset();
+    mDoRst::setLogoScnFlag(0);
+    dComIfG_ct();
+    mDoDvdThd::SyncWidthSound = false;
+
     OSReport("[BOOT] mDoMch_Create()...\n");
     mDoMch_Create();
 
@@ -238,6 +248,9 @@ int main(int argc, char* argv[]) {
     OSReport("[BOOT] Entering real Twilight Princess main01 loop!\n");
     dusk::game_clock::initialize();
 
+    u32 loopFrames = 0;
+    char lastStage[16]{};
+
     while (!g_exitRequested && dusk::IsRunning) {
         if (!aurora_begin_frame()) {
             continue;
@@ -255,6 +268,15 @@ int main(int argc, char* argv[]) {
         mDoAud_Execute();
 
         dusk::game_clock::commit_sim_tick();
+
+        ++loopFrames;
+        const char* curStage = tp_dusklight_stage_name();
+        if (loopFrames == 1 || (curStage && std::strncmp(curStage, lastStage, sizeof(lastStage) - 1) != 0)) {
+            std::strncpy(lastStage, curStage ? curStage : "", sizeof(lastStage) - 1);
+            lastStage[sizeof(lastStage) - 1] = '\0';
+            OSReport("[LOOP] frame=%u stage=%s audioInit=%d\n",
+                     loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0);
+        }
 
         // Finish PSP GE 3D rasterization, optionally draw Start+Select RGB565 telemetry HUD, then swap
         tp_psp_gx_finish_draw();

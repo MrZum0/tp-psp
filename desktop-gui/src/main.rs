@@ -837,10 +837,19 @@ impl PorterApp {
                     });
             });
             if self.bundled_eboot.is_some() {
-                ui.checkbox(
-                    &mut self.rebuild_from_source,
-                    "Rebuild EBOOT.PBP from source (optional — bundled runtime ready)",
-                );
+                if tp_psp::builder::locate_repo_root(None).is_ok() {
+                    ui.checkbox(
+                        &mut self.rebuild_from_source,
+                        "Rebuild EBOOT.PBP from source (developer option)",
+                    );
+                } else {
+                    self.rebuild_from_source = false;
+                    ui.label(
+                        RichText::new("✓ Bundled v0.3.1 PSP Runtime Ready (792-profile full engine)")
+                            .small()
+                            .color(GREEN_OK),
+                    );
+                }
             }
             ui.checkbox(
                 &mut self.allow_any_disc,
@@ -1601,7 +1610,7 @@ impl PorterApp {
                 .color(Color32::WHITE),
         );
         ui.label(
-            RichText::new("v0.3.0 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
+            RichText::new("v0.3.1 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
                 .color(GOLD),
         );
         ui.add_space(14.0);

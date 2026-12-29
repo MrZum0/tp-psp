@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,7 @@
 #include <dusk/livesplit.h>
 #include <dusk/main.h>
 #include <dusk/menu_pointer.h>
+#include <dusk/os.h>
 #include <dusk/mods/item.hpp>
 #include <dusk/mods/svc/audio_res/wsys.hpp>
 #include <dusk/mods/svc/flow.hpp>
@@ -111,7 +113,7 @@ DUSK_GAME_DATA s8 mDoMain::developmentMode = 0;
 DUSK_GAME_DATA OSTime mDoMain::sPowerOnTime = 0;
 DUSK_GAME_DATA OSTime mDoMain::sHungUpTime = 0;
 DUSK_GAME_DATA u32 mDoMain::memMargin = 0xFFFFFFFFu;
-DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.3.0    ";
+DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.3.1    ";
 
 namespace dusk {
 
@@ -596,6 +598,39 @@ bool is_valid_name(const char* name, size_t maxBytes) {
 } // namespace utils
 
 } // namespace dusk
+
+/* --- Strong implementations of os_report.h DECL_WEAK functions (eliminates all jal 0 calls!) --- */
+DUSK_GAME_DATA u8 __OSReport_disable = 0;
+u8 __OSReport_Error_disable = 0;
+u8 __OSReport_Warning_disable = 0;
+u8 __OSReport_System_disable = 0;
+u8 __OSReport_enable = 1;
+
+static void tp_vreport(const char* prefix, const char* fmt, va_list ap) {
+    char buf[512];
+    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    OSReport("%s%s", prefix, buf);
+}
+
+void OSAttention(const char* msg, ...) {
+    va_list ap; va_start(ap, msg); tp_vreport("[ATTN] ", msg, ap); va_end(ap);
+}
+void OSReport_Error(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); tp_vreport("[ERR] ", fmt, ap); va_end(ap);
+}
+void OSReport_FatalError(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); tp_vreport("[FATAL] ", fmt, ap); va_end(ap);
+}
+void OSReport_System(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); tp_vreport("[SYS] ", fmt, ap); va_end(ap);
+}
+void OSReport_Warning(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); tp_vreport("[WARN] ", fmt, ap); va_end(ap);
+}
+void OSReportDisable(void) { __OSReport_disable = 1; }
+void OSReportEnable(void) { __OSReport_disable = 0; }
+void OSReportForceEnableOff(void) { dusk::OSReportReallyForceEnable = false; }
+void OSReportForceEnableOn(void) { dusk::OSReportReallyForceEnable = true; }
 
 /* --- Global autosave C++ hooks & THP stubs --- */
 bool JKRHeap::dump_sort() { return true; }

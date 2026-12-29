@@ -22,14 +22,15 @@ bool g_mounted[CARD_NUM_CHANS] = {false, false};
 std::string g_openPaths[CARD_MAX_FILE];
 
 std::string make_save_path(const char* fileName) {
-    // Ensure savedata folder exists (fallback to local folder if ms0:/ unavailable in emulator)
+    // Always use ms0:/PSP/SAVEDATA/TP_PSP_00 (works on background worker threads and UMD .cso/.iso!)
     sceIoMkdir("ms0:/PSP", 0777);
     sceIoMkdir("ms0:/PSP/SAVEDATA", 0777);
-    if (sceIoMkdir(kSaveDir, 0777) >= 0) {
+    sceIoMkdir(kSaveDir, 0777);
+    SceIoStat st{};
+    if (sceIoGetstat(kSaveDir, &st) >= 0) {
         return std::string(kSaveDir) + "/" + (fileName ? fileName : "gczelda2") + ".gci";
     }
-    sceIoMkdir(kLocalSaveDir, 0777);
-    return std::string(kLocalSaveDir) + "/" + (fileName ? fileName : "gczelda2") + ".gci";
+    return std::string("ms0:/") + (fileName ? fileName : "gczelda2") + ".gci";
 }
 
 } // namespace

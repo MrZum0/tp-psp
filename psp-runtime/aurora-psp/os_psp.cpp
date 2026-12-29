@@ -39,6 +39,7 @@ void* g_arenaHi = nullptr;
 void* g_arenaBase = nullptr;
 size_t g_arenaBytes = 0;
 SceUID g_logFd = -1;
+bool g_logOpenTried = false;
 bool g_osInited = false;
 OSThread g_mainThread{};
 
@@ -66,8 +67,19 @@ void unregister_thread(SceUID thid) {
 
 void log_write_raw(const char* text) {
     if (!text) return;
-    if (g_logFd < 0) {
-        g_logFd = sceIoOpen("tp_psp.log", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (g_logFd < 0 && !g_logOpenTried) {
+        g_logOpenTried = true;
+        // Try local folder first (ms0:/PSP/GAME/TP_PSP/), then fall back to Memory Stick
+        // when booted from a read-only UMD .iso/.cso/.zso on disc0:/.
+        const char* kLogPaths[] = {
+            "tp_psp.log",
+            "ms0:/PSP/GAME/TP_PSP/tp_psp.log",
+            "ms0:/tp_psp.log",
+        };
+        for (const char* p : kLogPaths) {
+            g_logFd = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+            if (g_logFd >= 0) break;
+        }
     }
     if (g_logFd >= 0) {
         sceIoWrite(g_logFd, text, static_cast<SceSize>(std::strlen(text)));
@@ -238,7 +250,7 @@ BOOL OSCreateThread(OSThread* thread, void* (*func)(void*), void* param, void* /
     int pspPrio = 0x18 + (priority < 32 ? priority : 31);
     if (pspPrio < 0x14) pspPrio = 0x14;
     if (pspPrio > 0x40) pspPrio = 0x40;
-    const int sz = stackSize < 0x10000 ? 0x10000 : static_cast<int>(stackSize);
+    const int sz = stackSize < 0xC000 ? 0xC000 : static_cast<int>(stackSize);
     SceUID thid = sceKernelCreateThread("tp_worker", psp_thread_entry, pspPrio, sz,
                                         PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
     if (thid < 0) return FALSE;
