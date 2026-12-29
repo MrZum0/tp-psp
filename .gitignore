@@ -1,0 +1,39 @@
+# Build outputs
+/target/
+/host-tool/target/
+/psp-runtime/build/
+/psp-runtime/rust-accel/target/
+/psp-runtime/rust-accel/build/
+/dist/
+/out/
+
+# External upstream source trees (fetched via ./scripts/bootstrap-vendor.sh)
+/vendor/
+
+# Commercial Nintendo ROMs & extracted game data (NEVER commit copyrighted assets)
+*.iso
+*.gcm
+*.ciso
+*.rvz
+*.wia
+*.dol
+*.arc
+*.bti
+*.bmd
+*.bdl
+*.ast
+*.thp
+*.baa
+*.pak
+*.ptx
+*.PBP
+*.prx
+*.elf
+*.SFO
+*.zip
+
+# macOS / editor noise
+.DS_Store
+*.swp
+.vscode/
+.idea/

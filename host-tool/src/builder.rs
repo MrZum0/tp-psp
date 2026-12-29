@@ -1,0 +1,326 @@
+//! Native Apple Silicon PSP Runtime Builder & `EBOOT.PBP` / `TPPK` Verifier.
+//!
+//! Drives:
+//! 1. `psp-runtime/rust-accel` (`cargo +nightly ... --target mipsel-sony-psp` + EABI32 repack)
+//! 2. `psp-runtime` (`psp-cmake` + `ninja` cross-compiling `TwilitRealm/dusklight` + `aurora-psp`)
+//! 3. `mksfoex -d MEMSIZE=1` + `pack-pbp` embedding custom clean-room `ICON0.PNG` & `PIC1.PNG`
+//! 4. Deep binary verification of `EBOOT.PBP` (PBP magic, `PARAM.SFO` `MEMSIZE=1`, `~PSP` PRX),
+//!    `tp_data.pak` (`TPPK`), `dol_sections.bin` (`TPDL`), and `tex_cache.ptx` (`TPTX`).
+
+use crate::pak::{TPDL_MAGIC, TPPK_MAGIC, TPTX_MAGIC, generate_psp_xmb_art};
+use anyhow::{Context, Result, bail};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[allow(dead_code)]
+pub struct BuiltRuntime {
+    pub eboot_path: PathBuf,
+    pub prx_path: PathBuf,
+    pub elf_path: PathBuf,
+    pub rust_accel_path: PathBuf,
+}
+
+fn find_pspdev_bin() -> Result<PathBuf> {
+    if let Ok(pspdev) = env::var("PSPDEV") {
+        let bin = PathBuf::from(pspdev).join("bin");
+        if bin.join("psp-g++").is_file() {
+            return Ok(bin);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let bin = PathBuf::from(home).join("pspdev/bin");
+        if bin.join("psp-g++").is_file() {
+            return Ok(bin);
+        }
+    }
+    for candidate in ["/opt/homebrew/opt/pspdev/bin", "/usr/local/pspdev/bin"] {
+        let bin = PathBuf::from(candidate);
+        if bin.join("psp-g++").is_file() {
+            return Ok(bin);
+        }
+    }
+    bail!(
+        "PSPDEV toolchain (psp-g++, psp-cmake, pack-pbp, mksfoex) not found.\n\
+         Install PSPDEV for Apple Silicon macOS and export PSPDEV=~/pspdev."
+    )
+}
+
+fn extended_path(psp_bin: &Path) -> String {
+    let cur = env::var("PATH").unwrap_or_default();
+    format!("{}:/opt/homebrew/bin:{cur}", psp_bin.display())
+}
+
+/// Locate the repository root containing `psp-runtime/`.
+pub fn locate_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        if p.join("psp-runtime/CMakeLists.txt").is_file() {
+            return Ok(p.to_path_buf());
+        }
+        bail!("--repo-root '{}' does not contain psp-runtime/CMakeLists.txt", p.display());
+    }
+    let cwd = env::current_dir()?;
+    for ancestor in cwd.ancestors() {
+        if ancestor.join("psp-runtime/CMakeLists.txt").is_file() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if ancestor.join("psp-runtime/CMakeLists.txt").is_file() {
+                return Ok(ancestor.to_path_buf());
+            }
+        }
+    }
+    bail!("Could not locate tp-psp repo root (pass --repo-root <path>)")
+}
+
+/// Build `libtp_psp_accel.a`, cross-compile `psp-runtime`, and pack `EBOOT.PBP` with `MEMSIZE=1`.
+pub fn build_psp_runtime(
+    repo_root: &Path,
+    out_eboot: Option<&Path>,
+    title: &str,
+    jobs: usize,
+) -> Result<BuiltRuntime> {
+    let psp_bin = find_pspdev_bin()?;
+    let path_env = extended_path(&psp_bin);
+    let runtime_dir = repo_root.join("psp-runtime");
+    let build_dir = runtime_dir.join("build");
+    let rust_accel_dir = runtime_dir.join("rust-accel");
+    let rust_accel_lib = rust_accel_dir.join("build/libtp_psp_accel.a");
+
+    // 1. Build Rust mipsel-sony-psp VFPU/DSP staticlib via build_psp_lib.py
+    println!("[1/3] Building Rust PSP VFPU acceleration library (AndrewAltimit/rust-psp vfpu_asm!)...");
+    let status = Command::new("python3")
+        .arg(rust_accel_dir.join("build_psp_lib.py"))
+        .arg(&rust_accel_lib)
+        .env("PATH", &path_env)
+        .status()
+        .context("failed to run rust-accel/build_psp_lib.py")?;
+    if !status.success() {
+        bail!("Failed to build Rust PSP acceleration library (libtp_psp_accel.a)");
+    }
+
+    // 2. Configure & build Dusklight Core + aurora-psp + dusk-psp via psp-cmake + Ninja
+    println!("[2/3] Cross-compiling Dusklight core + aurora-psp + dusk-psp (psp-g++ C++23, {jobs} jobs)...");
+    if !build_dir.join("build.ninja").is_file() {
+        let cfg = Command::new(psp_bin.join("psp-cmake"))
+            .args([
+                "-S",
+                runtime_dir.to_str().unwrap(),
+                "-B",
+                build_dir.to_str().unwrap(),
+                "-G",
+                "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+            ])
+            .env("PATH", &path_env)
+            .env("PSPDEV", psp_bin.parent().unwrap())
+            .status()
+            .context("failed to run psp-cmake")?;
+        if !cfg.success() {
+            bail!("psp-cmake configuration failed");
+        }
+    }
+
+    let bld = Command::new("cmake")
+        .args([
+            "--build",
+            build_dir.to_str().unwrap(),
+            "-j",
+            &jobs.to_string(),
+        ])
+        .env("PATH", &path_env)
+        .env("PSPDEV", psp_bin.parent().unwrap())
+        .status()
+        .context("failed to run cmake --build")?;
+    if !bld.success() {
+        bail!("PSP runtime C++ compilation/linking failed");
+    }
+
+    let elf_path = build_dir.join("tp_psp");
+    let prx_path = build_dir.join("tp_psp.prx");
+    if !prx_path.is_file() {
+        bail!("Expected PRX binary missing: {}", prx_path.display());
+    }
+
+    // 3. Repackage EBOOT.PBP with MEMSIZE=1 (64 MiB PSP Slim/3000/PPSSPP Large Memory Mode)
+    //    plus clean-room ICON0.PNG and PIC1.PNG XMB art.
+    println!("[3/3] Packing EBOOT.PBP (MEMSIZE=1 Large Memory Mode + XMB ICON0/PIC1)...");
+    let sfo_path = build_dir.join("PARAM_MEMSIZE.SFO");
+    let icon_path = build_dir.join("ICON0.PNG");
+    let pic1_path = build_dir.join("PIC1.PNG");
+    generate_psp_xmb_art(&icon_path, &pic1_path)?;
+
+    let sfo_status = Command::new(psp_bin.join("mksfoex"))
+        .args(["-d", "MEMSIZE=1", title, sfo_path.to_str().unwrap()])
+        .env("PATH", &path_env)
+        .status()
+        .context("failed to run mksfoex")?;
+    if !sfo_status.success() {
+        bail!("mksfoex failed");
+    }
+
+    let final_eboot = out_eboot
+        .map(PathBuf::from)
+        .unwrap_or_else(|| build_dir.join("EBOOT.PBP"));
+    if let Some(parent) = final_eboot.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let pbp_status = Command::new(psp_bin.join("pack-pbp"))
+        .args([
+            final_eboot.to_str().unwrap(),
+            sfo_path.to_str().unwrap(),
+            icon_path.to_str().unwrap(),
+            "NULL",
+            "NULL",
+            pic1_path.to_str().unwrap(),
+            "NULL",
+            prx_path.to_str().unwrap(),
+            "NULL",
+        ])
+        .env("PATH", &path_env)
+        .status()
+        .context("failed to run pack-pbp")?;
+    if !pbp_status.success() {
+        bail!("pack-pbp failed");
+    }
+
+    Ok(BuiltRuntime {
+        eboot_path: final_eboot,
+        prx_path,
+        elf_path,
+        rust_accel_path: rust_accel_lib,
+    })
+}
+
+#[derive(Debug)]
+pub struct VerificationReport {
+    pub eboot_bytes: usize,
+    pub sfo_title: String,
+    pub memsize_enabled: bool,
+    pub has_icon0_png: bool,
+    pub has_pic1_png: bool,
+    pub prx_valid: bool,
+    pub pak_game_id: String,
+    pub pak_entries: u32,
+    pub dol_sections: u32,
+    pub tex_cache_count: u32,
+}
+
+/// Thorough binary verification of a generated `PSP/GAME/TP_PSP/` directory.
+pub fn verify_port_directory(port_dir: &Path) -> Result<VerificationReport> {
+    let eboot_path = port_dir.join("EBOOT.PBP");
+    let eboot = fs::read(&eboot_path)
+        .with_context(|| format!("missing EBOOT.PBP at {}", eboot_path.display()))?;
+    if eboot.len() < 40 || &eboot[0..4] != b"\x00PBP" {
+        bail!("Invalid PBP magic in {}", eboot_path.display());
+    }
+
+    let mut offsets = [0usize; 8];
+    for i in 0..8 {
+        offsets[i] = u32::from_le_bytes(eboot[8 + i * 4..12 + i * 4].try_into()?) as usize;
+    }
+
+    // Parse PARAM.SFO (slot 0)
+    let sfo_start = offsets[0];
+    let sfo_end = offsets[1].min(eboot.len());
+    let sfo = &eboot[sfo_start..sfo_end];
+    if sfo.len() < 20 || &sfo[0..4] != b"\x00PSF" {
+        bail!("Invalid PARAM.SFO header inside EBOOT.PBP");
+    }
+    let key_table_off = u32::from_le_bytes(sfo[8..12].try_into()?) as usize;
+    let data_table_off = u32::from_le_bytes(sfo[12..16].try_into()?) as usize;
+    let count = u32::from_le_bytes(sfo[16..20].try_into()?) as usize;
+
+    let mut sfo_title = String::new();
+    let mut memsize_enabled = false;
+    for i in 0..count {
+        let e = 20 + i * 16;
+        if e + 16 > sfo.len() { break; }
+        let key_off = u16::from_le_bytes(sfo[e..e + 2].try_into()?) as usize;
+        let data_fmt = u16::from_le_bytes(sfo[e + 2..e + 4].try_into()?);
+        let data_len = u32::from_le_bytes(sfo[e + 4..e + 8].try_into()?) as usize;
+        let data_off = u32::from_le_bytes(sfo[e + 12..e + 16].try_into()?) as usize;
+
+        let ks = key_table_off + key_off;
+        if ks >= sfo.len() { continue; }
+        let kend = sfo[ks..].iter().position(|&b| b == 0).unwrap_or(0);
+        let key = String::from_utf8_lossy(&sfo[ks..ks + kend]);
+
+        let ds = data_table_off + data_off;
+        if ds + data_len > sfo.len() { continue; }
+        if key == "TITLE" && data_fmt == 0x0204 {
+            let trimmed = sfo[ds..ds + data_len].split(|&b| b == 0).next().unwrap_or(&[]);
+            sfo_title = String::from_utf8_lossy(trimmed).to_string();
+        } else if key == "MEMSIZE" && data_fmt == 0x0404 && data_len >= 4 {
+            let val = u32::from_le_bytes(sfo[ds..ds + 4].try_into()?);
+            memsize_enabled = val == 1;
+        }
+    }
+
+    let has_icon0_png = offsets[2] > offsets[1]
+        && offsets[1] + 8 <= eboot.len()
+        && &eboot[offsets[1]..offsets[1] + 4] == b"\x89PNG";
+    let has_pic1_png = offsets[5] > offsets[4]
+        && offsets[4] + 8 <= eboot.len()
+        && &eboot[offsets[4]..offsets[4] + 4] == b"\x89PNG";
+
+    // Slot 6 = DATA.PSP (ELF / PRX executable)
+    let psp_start = offsets[6];
+    let psp_end = offsets[7].min(eboot.len());
+    let prx_slice = if psp_end > psp_start {
+        &eboot[psp_start..psp_end]
+    } else {
+        &eboot[psp_start..]
+    };
+    let prx_valid = prx_slice.len() >= 64
+        && (&prx_slice[0..4] == b"\x7fELF" || &prx_slice[0..4] == b"~PSP");
+    if !prx_valid {
+        bail!("DATA.PSP inside EBOOT.PBP is neither a valid ELF nor ~PSP PRX");
+    }
+
+    // Verify TPPK (`data/tp_data.pak`)
+    let pak_path = port_dir.join("data/tp_data.pak");
+    let pak_hdr = fs::read(&pak_path)
+        .with_context(|| format!("missing {}", pak_path.display()))?;
+    if pak_hdr.len() < 44 || u32::from_le_bytes(pak_hdr[0..4].try_into()?) != TPPK_MAGIC {
+        bail!("Invalid TPPK header in {}", pak_path.display());
+    }
+    let gid_slice = pak_hdr[8..16].split(|&b| b == 0).next().unwrap_or(&[]);
+    let pak_game_id = String::from_utf8_lossy(gid_slice).to_string();
+    let pak_entries = u32::from_le_bytes(pak_hdr[20..24].try_into()?);
+
+    // Verify TPDL (`data/dol_sections.bin`)
+    let dol_path = port_dir.join("data/dol_sections.bin");
+    let dol_hdr = fs::read(&dol_path)
+        .with_context(|| format!("missing {}", dol_path.display()))?;
+    if dol_hdr.len() < 24 || u32::from_le_bytes(dol_hdr[0..4].try_into()?) != TPDL_MAGIC {
+        bail!("Invalid TPDL header in {}", dol_path.display());
+    }
+    let dol_sections = u32::from_le_bytes(dol_hdr[8..12].try_into()?);
+
+    // Verify TPTX (`data/tex_cache.ptx`)
+    let tptx_path = port_dir.join("data/tex_cache.ptx");
+    let tptx_hdr = fs::read(&tptx_path)
+        .with_context(|| format!("missing {}", tptx_path.display()))?;
+    if tptx_hdr.len() < 16 || u32::from_le_bytes(tptx_hdr[0..4].try_into()?) != TPTX_MAGIC {
+        bail!("Invalid TPTX header in {}", tptx_path.display());
+    }
+    let tex_cache_count = u32::from_le_bytes(tptx_hdr[8..12].try_into()?);
+
+    Ok(VerificationReport {
+        eboot_bytes: eboot.len(),
+        sfo_title,
+        memsize_enabled,
+        has_icon0_png,
+        has_pic1_png,
+        prx_valid,
+        pak_game_id,
+        pak_entries,
+        dol_sections,
+        tex_cache_count,
+    })
+}

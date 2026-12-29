@@ -1,0 +1,488 @@
+/*
+ * mtx_psp.cpp
+ * GameCube Dolphin MTX / VEC / QUAT implementation for Sony PSP.
+ * Hot matrix & vector operations execute on the PSP's Allegrex VFPU via
+ * the Rust `tp-psp-accel` crate (built on AndrewAltimit/rust-psp `vfpu_asm!`).
+ */
+
+#include <dolphin/mtx.h>
+#include <dolphin/mtx/mtx44ext.h>
+#include <tp_psp_accel.h>
+
+#include <cmath>
+#include <cstring>
+
+static inline float f32_from_bits(uint32_t bits) {
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline uint32_t f32_to_bits(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+extern "C" {
+
+void C_MTXIdentity(Mtx m) {
+    m[0][0] = 1.0f; m[0][1] = 0.0f; m[0][2] = 0.0f; m[0][3] = 0.0f;
+    m[1][0] = 0.0f; m[1][1] = 1.0f; m[1][2] = 0.0f; m[1][3] = 0.0f;
+    m[2][0] = 0.0f; m[2][1] = 0.0f; m[2][2] = 1.0f; m[2][3] = 0.0f;
+}
+
+void C_MTXCopy(const Mtx src, Mtx dst) {
+    if (src == dst) return;
+    std::memcpy(dst, src, sizeof(Mtx));
+}
+
+void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
+    tp_rust_mtx_concat(&a[0][0], &b[0][0], &ab[0][0]);
+}
+
+void C_MTXConcatArray(const Mtx a, const Mtx* srcBase, Mtx* dstBase, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        tp_rust_mtx_concat(&a[0][0], &srcBase[i][0][0], &dstBase[i][0][0]);
+    }
+}
+
+void C_MTXTranspose(const Mtx src, Mtx xPose) {
+    tp_rust_mtx_transpose(&src[0][0], &xPose[0][0]);
+}
+
+u32 C_MTXInverse(const Mtx src, Mtx inv) {
+    return tp_rust_mtx_inverse(&src[0][0], &inv[0][0]);
+}
+
+u32 C_MTXInvXpose(const Mtx src, Mtx invX) {
+    Mtx tmp;
+    if (!tp_rust_mtx_inverse(&src[0][0], &tmp[0][0])) {
+        return 0;
+    }
+    tp_rust_mtx_transpose(&tmp[0][0], &invX[0][0]);
+    return 1;
+}
+
+void C_MTXMultVec(const Mtx m, const Vec* src, Vec* dst) {
+    tp_rust_mtx_mult_vec(&m[0][0], &src->x, &dst->x);
+}
+
+void C_MTXMultVecArray(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
+    tp_rust_mtx_mult_vec_array(&m[0][0], &srcBase[0].x, &dstBase[0].x, count);
+}
+
+void C_MTXMultVecSR(const Mtx m, const Vec* src, Vec* dst) {
+    tp_rust_mtx_mult_vec_sr(&m[0][0], &src->x, &dst->x);
+}
+
+void C_MTXMultVecArraySR(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        tp_rust_mtx_mult_vec_sr(&m[0][0], &srcBase[i].x, &dstBase[i].x);
+    }
+}
+
+void C_MTXROMultVecArray(const ROMtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        const float x = srcBase[i].x;
+        const float y = srcBase[i].y;
+        const float z = srcBase[i].z;
+        dstBase[i].x = m[0][0] * x + m[1][0] * y + m[2][0] * z + m[3][0];
+        dstBase[i].y = m[0][1] * x + m[1][1] * y + m[2][1] * z + m[3][1];
+        dstBase[i].z = m[0][2] * x + m[1][2] * y + m[2][2] * z + m[3][2];
+    }
+}
+
+void C_MTXQuat(Mtx m, const Quaternion* q) {
+    const f32 s = 2.0f / (q->x * q->x + q->y * q->y + q->z * q->z + q->w * q->w);
+    const f32 xs = q->x * s, ys = q->y * s, zs = q->z * s;
+    const f32 wx = q->w * xs, wy = q->w * ys, wz = q->w * zs;
+    const f32 xx = q->x * xs, xy = q->x * ys, xz = q->x * zs;
+    const f32 yy = q->y * ys, yz = q->y * zs, zz = q->z * zs;
+
+    m[0][0] = 1.0f - (yy + zz); m[0][1] = xy - wz;          m[0][2] = xz + wy;          m[0][3] = 0.0f;
+    m[1][0] = xy + wz;          m[1][1] = 1.0f - (xx + zz); m[1][2] = yz - wx;          m[1][3] = 0.0f;
+    m[2][0] = xz - wy;          m[2][1] = yz + wx;          m[2][2] = 1.0f - (xx + yy); m[2][3] = 0.0f;
+}
+
+void C_MTXReflect(Mtx m, const Vec* p, const Vec* n) {
+    const f32 vxy = -2.0f * n->x * n->y;
+    const f32 vxz = -2.0f * n->x * n->z;
+    const f32 vyz = -2.0f * n->y * n->z;
+    const f32 pdotn = 2.0f * (p->x * n->x + p->y * n->y + p->z * n->z);
+
+    m[0][0] = 1.0f - 2.0f * n->x * n->x; m[0][1] = vxy; m[0][2] = vxz; m[0][3] = pdotn * n->x;
+    m[1][0] = vxy; m[1][1] = 1.0f - 2.0f * n->y * n->y; m[1][2] = vyz; m[1][3] = pdotn * n->y;
+    m[2][0] = vxz; m[2][1] = vyz; m[2][2] = 1.0f - 2.0f * n->z * n->z; m[2][3] = pdotn * n->z;
+}
+
+void C_MTXTrans(Mtx m, f32 xT, f32 yT, f32 zT) {
+    C_MTXIdentity(m);
+    m[0][3] = xT;
+    m[1][3] = yT;
+    m[2][3] = zT;
+}
+
+void C_MTXTransApply(const Mtx src, Mtx dst, f32 xT, f32 yT, f32 zT) {
+    if (src != dst) {
+        std::memcpy(dst, src, sizeof(Mtx));
+    }
+    dst[0][3] = src[0][3] + xT;
+    dst[1][3] = src[1][3] + yT;
+    dst[2][3] = src[2][3] + zT;
+}
+
+void C_MTXScale(Mtx m, f32 xS, f32 yS, f32 zS) {
+    C_MTXIdentity(m);
+    m[0][0] = xS;
+    m[1][1] = yS;
+    m[2][2] = zS;
+}
+
+void C_MTXScaleApply(const Mtx src, Mtx dst, f32 xS, f32 yS, f32 zS) {
+    for (int c = 0; c < 4; ++c) {
+        dst[0][c] = src[0][c] * xS;
+        dst[1][c] = src[1][c] * yS;
+        dst[2][c] = src[2][c] * zS;
+    }
+}
+
+void C_MTXRotRad(Mtx m, char axis, f32 rad) {
+    tp_rust_mtx_rot_rad(&m[0][0], static_cast<uint32_t>(static_cast<unsigned char>(axis)), f32_to_bits(rad));
+}
+
+void C_MTXRotTrig(Mtx m, char axis, f32 sinA, f32 cosA) {
+    std::memset(m, 0, sizeof(Mtx));
+    switch (axis) {
+    case 'x': case 'X':
+        m[0][0] = 1.0f;
+        m[1][1] = cosA; m[1][2] = -sinA;
+        m[2][1] = sinA; m[2][2] = cosA;
+        break;
+    case 'y': case 'Y':
+        m[0][0] = cosA;  m[0][2] = sinA;
+        m[1][1] = 1.0f;
+        m[2][0] = -sinA; m[2][2] = cosA;
+        break;
+    default:
+        m[0][0] = cosA; m[0][1] = -sinA;
+        m[1][0] = sinA; m[1][1] = cosA;
+        m[2][2] = 1.0f;
+        break;
+    }
+}
+
+void C_MTXRotAxisRad(Mtx m, const Vec* axis, f32 rad) {
+    Vec v;
+    C_VECNormalize(axis, &v);
+    const f32 s = std::sin(rad);
+    const f32 c = std::cos(rad);
+    const f32 t = 1.0f - c;
+    const f32 x = v.x, y = v.y, z = v.z;
+
+    m[0][0] = t * x * x + c;     m[0][1] = t * x * y - s * z; m[0][2] = t * x * z + s * y; m[0][3] = 0.0f;
+    m[1][0] = t * x * y + s * z; m[1][1] = t * y * y + c;     m[1][2] = t * y * z - s * x; m[1][3] = 0.0f;
+    m[2][0] = t * x * z - s * y; m[2][1] = t * y * z + s * x; m[2][2] = t * z * z + c;     m[2][3] = 0.0f;
+}
+
+void C_MTXLookAt(Mtx m, const Point3d* camPos, const Vec* camUp, const Point3d* target) {
+    Vec vLook{camPos->x - target->x, camPos->y - target->y, camPos->z - target->z};
+    C_VECNormalize(&vLook, &vLook);
+    Vec vRight;
+    C_VECCrossProduct(camUp, &vLook, &vRight);
+    C_VECNormalize(&vRight, &vRight);
+    Vec vUp;
+    C_VECCrossProduct(&vLook, &vRight, &vUp);
+
+    m[0][0] = vRight.x; m[0][1] = vRight.y; m[0][2] = vRight.z; m[0][3] = -C_VECDotProduct(camPos, &vRight);
+    m[1][0] = vUp.x;    m[1][1] = vUp.y;    m[1][2] = vUp.z;    m[1][3] = -C_VECDotProduct(camPos, &vUp);
+    m[2][0] = vLook.x;  m[2][1] = vLook.y;  m[2][2] = vLook.z;  m[2][3] = -C_VECDotProduct(camPos, &vLook);
+}
+
+void C_MTXLightFrustum(Mtx m, f32 t, f32 b, f32 l, f32 r, f32 n, f32 scaleS, f32 scaleT, f32 transS, f32 transT) {
+    const f32 tmp = 1.0f / (r - l);
+    m[0][0] = (2.0f * n * tmp) * scaleS; m[0][1] = 0.0f;
+    m[0][2] = ((r + l) * tmp) * scaleS - transS; m[0][3] = 0.0f;
+    const f32 tmp2 = 1.0f / (t - b);
+    m[1][0] = 0.0f; m[1][1] = (2.0f * n * tmp2) * scaleT;
+    m[1][2] = ((t + b) * tmp2) * scaleT - transT; m[1][3] = 0.0f;
+    m[2][0] = 0.0f; m[2][1] = 0.0f; m[2][2] = -1.0f; m[2][3] = 0.0f;
+}
+
+void C_MTXLightPerspective(Mtx m, f32 fovY, f32 aspect, f32 scaleS, f32 scaleT, f32 transS, f32 transT) {
+    const f32 angle = fovY * 0.5f * 0.01745329252f;
+    const f32 cot = 1.0f / std::tan(angle);
+    m[0][0] = (cot / aspect) * scaleS; m[0][1] = 0.0f; m[0][2] = -transS; m[0][3] = 0.0f;
+    m[1][0] = 0.0f; m[1][1] = cot * scaleT; m[1][2] = -transT; m[1][3] = 0.0f;
+    m[2][0] = 0.0f; m[2][1] = 0.0f; m[2][2] = -1.0f; m[2][3] = 0.0f;
+}
+
+void C_MTXLightOrtho(Mtx m, f32 t, f32 b, f32 l, f32 r, f32 scaleS, f32 scaleT, f32 transS, f32 transT) {
+    const f32 tmp = 1.0f / (r - l);
+    m[0][0] = (2.0f * tmp) * scaleS; m[0][1] = 0.0f; m[0][2] = 0.0f;
+    m[0][3] = (-(r + l) * tmp) * scaleS + transS;
+    const f32 tmp2 = 1.0f / (t - b);
+    m[1][0] = 0.0f; m[1][1] = (2.0f * tmp2) * scaleT; m[1][2] = 0.0f;
+    m[1][3] = (-(t + b) * tmp2) * scaleT + transT;
+    m[2][0] = 0.0f; m[2][1] = 0.0f; m[2][2] = 0.0f; m[2][3] = 1.0f;
+}
+
+/* --- 4x4 Projection Matrices --- */
+void C_MTX44Identity(Mtx44 m) {
+    std::memset(m, 0, sizeof(Mtx44));
+    m[0][0] = m[1][1] = m[2][2] = m[3][3] = 1.0f;
+}
+
+void C_MTX44Copy(const Mtx44 src, Mtx44 dst) {
+    if (src != dst) std::memcpy(dst, src, sizeof(Mtx44));
+}
+
+void C_MTX44Concat(const Mtx44 a, const Mtx44 b, Mtx44 ab) {
+    tp_rust_mtx44_concat(&a[0][0], &b[0][0], &ab[0][0]);
+}
+
+void C_MTXFrustum(Mtx44 m, f32 t, f32 b, f32 l, f32 r, f32 n, f32 f) {
+    std::memset(m, 0, sizeof(Mtx44));
+    m[0][0] = (2.0f * n) / (r - l);
+    m[0][2] = (r + l) / (r - l);
+    m[1][1] = (2.0f * n) / (t - b);
+    m[1][2] = (t + b) / (t - b);
+    m[2][2] = -n / (f - n);
+    m[2][3] = -(f * n) / (f - n);
+    m[3][2] = -1.0f;
+}
+
+void C_MTXPerspective(Mtx44 m, f32 fovY, f32 aspect, f32 n, f32 f) {
+    std::memset(m, 0, sizeof(Mtx44));
+    const f32 angle = fovY * 0.5f * 0.01745329252f;
+    const f32 cot = 1.0f / std::tan(angle);
+    m[0][0] = cot / aspect;
+    m[1][1] = cot;
+    m[2][2] = -n / (f - n);
+    m[2][3] = -(f * n) / (f - n);
+    m[3][2] = -1.0f;
+}
+
+void C_MTXOrtho(Mtx44 m, f32 t, f32 b, f32 l, f32 r, f32 n, f32 f) {
+    std::memset(m, 0, sizeof(Mtx44));
+    m[0][0] = 2.0f / (r - l);
+    m[0][3] = -(r + l) / (r - l);
+    m[1][1] = 2.0f / (t - b);
+    m[1][3] = -(t + b) / (t - b);
+    m[2][2] = -1.0f / (f - n);
+    m[2][3] = -f / (f - n);
+    m[3][3] = 1.0f;
+}
+
+/* --- Vector Operations (Rust VFPU) --- */
+void C_VECAdd(const Vec* a, const Vec* b, Vec* ab) {
+    ab->x = a->x + b->x;
+    ab->y = a->y + b->y;
+    ab->z = a->z + b->z;
+}
+
+void C_VECSubtract(const Vec* a, const Vec* b, Vec* a_b) {
+    a_b->x = a->x - b->x;
+    a_b->y = a->y - b->y;
+    a_b->z = a->z - b->z;
+}
+
+void C_VECScale(const Vec* src, Vec* dst, f32 scale) {
+    dst->x = src->x * scale;
+    dst->y = src->y * scale;
+    dst->z = src->z * scale;
+}
+
+void C_VECNormalize(const Vec* src, Vec* unit) {
+    tp_rust_vec_normalize(&src->x, &unit->x);
+}
+
+f32 C_VECSquareMag(const Vec* v) {
+    return v->x * v->x + v->y * v->y + v->z * v->z;
+}
+
+f32 C_VECMag(const Vec* v) {
+    return f32_from_bits(tp_rust_vec_mag_bits(&v->x));
+}
+
+f32 C_VECDotProduct(const Vec* a, const Vec* b) {
+    return f32_from_bits(tp_rust_vec_dot_bits(&a->x, &b->x));
+}
+
+void C_VECCrossProduct(const Vec* a, const Vec* b, Vec* axb) {
+    tp_rust_vec_cross(&a->x, &b->x, &axb->x);
+}
+
+f32 C_VECSquareDistance(const Vec* a, const Vec* b) {
+    const f32 dx = a->x - b->x;
+    const f32 dy = a->y - b->y;
+    const f32 dz = a->z - b->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+f32 C_VECDistance(const Vec* a, const Vec* b) {
+    const Vec d{a->x - b->x, a->y - b->y, a->z - b->z};
+    return C_VECMag(&d);
+}
+
+void C_VECHalfAngle(const Vec* a, const Vec* b, Vec* half) {
+    Vec a1{-a->x, -a->y, -a->z};
+    Vec b1{-b->x, -b->y, -b->z};
+    C_VECNormalize(&a1, &a1);
+    C_VECNormalize(&b1, &b1);
+    C_VECAdd(&a1, &b1, half);
+    if (C_VECDotProduct(half, half) > 0.0f) {
+        C_VECNormalize(half, half);
+    }
+}
+
+void C_VECReflect(const Vec* src, const Vec* normal, Vec* dst) {
+    Vec a{-src->x, -src->y, -src->z};
+    Vec b = *normal;
+    C_VECNormalize(&a, &a);
+    C_VECNormalize(&b, &b);
+    const f32 dot = C_VECDotProduct(&a, &b);
+    dst->x = 2.0f * b.x * dot - a.x;
+    dst->y = 2.0f * b.y * dot - a.y;
+    dst->z = 2.0f * b.z * dot - a.z;
+    C_VECNormalize(dst, dst);
+}
+
+/* --- Quaternion Operations --- */
+void C_QUATAdd(const Quaternion* p, const Quaternion* q, Quaternion* r) {
+    r->x = p->x + q->x; r->y = p->y + q->y; r->z = p->z + q->z; r->w = p->w + q->w;
+}
+
+void C_QUATSubtract(const Quaternion* p, const Quaternion* q, Quaternion* r) {
+    r->x = p->x - q->x; r->y = p->y - q->y; r->z = p->z - q->z; r->w = p->w - q->w;
+}
+
+void C_QUATMultiply(const Quaternion* p, const Quaternion* q, Quaternion* pq) {
+    Quaternion r;
+    r.w = p->w * q->w - p->x * q->x - p->y * q->y - p->z * q->z;
+    r.x = p->w * q->x + p->x * q->w + p->y * q->z - p->z * q->y;
+    r.y = p->w * q->y + p->y * q->w + p->z * q->x - p->x * q->z;
+    r.z = p->w * q->z + p->z * q->w + p->x * q->y - p->y * q->x;
+    *pq = r;
+}
+
+void C_QUATScale(const Quaternion* q, Quaternion* r, f32 scale) {
+    r->x = q->x * scale; r->y = q->y * scale; r->z = q->z * scale; r->w = q->w * scale;
+}
+
+f32 C_QUATDotProduct(const Quaternion* p, const Quaternion* q) {
+    return p->x * q->x + p->y * q->y + p->z * q->z + p->w * q->w;
+}
+
+void C_QUATNormalize(const Quaternion* src, Quaternion* unit) {
+    const f32 mag = std::sqrt(C_QUATDotProduct(src, src));
+    if (mag >= 0.00001f) {
+        const f32 inv = 1.0f / mag;
+        unit->x = src->x * inv; unit->y = src->y * inv;
+        unit->z = src->z * inv; unit->w = src->w * inv;
+    } else {
+        unit->x = unit->y = unit->z = unit->w = 0.0f;
+    }
+}
+
+void C_QUATInverse(const Quaternion* src, Quaternion* inv) {
+    const f32 norm = C_QUATDotProduct(src, src);
+    const f32 invNorm = (norm > 0.0f) ? (1.0f / norm) : 1.0f;
+    inv->x = -src->x * invNorm;
+    inv->y = -src->y * invNorm;
+    inv->z = -src->z * invNorm;
+    inv->w =  src->w * invNorm;
+}
+
+void C_QUATMtx(Quaternion* r, const Mtx m) {
+    const f32 tr = m[0][0] + m[1][1] + m[2][2];
+    if (tr > 0.0f) {
+        const f32 s = std::sqrt(tr + 1.0f);
+        r->w = s * 0.5f;
+        const f32 inv = 0.5f / s;
+        r->x = (m[2][1] - m[1][2]) * inv;
+        r->y = (m[0][2] - m[2][0]) * inv;
+        r->z = (m[1][0] - m[0][1]) * inv;
+    } else {
+        int i = 0;
+        if (m[1][1] > m[0][0]) i = 1;
+        if (m[2][2] > m[i][i]) i = 2;
+        static const int nxt[3] = {1, 2, 0};
+        const int j = nxt[i], k = nxt[j];
+        const f32 s = std::sqrt((m[i][i] - (m[j][j] + m[k][k])) + 1.0f);
+        f32 q[4];
+        q[i] = s * 0.5f;
+        const f32 inv = (s != 0.0f) ? (0.5f / s) : 0.0f;
+        q[3] = (m[k][j] - m[j][k]) * inv;
+        q[j] = (m[j][i] + m[i][j]) * inv;
+        q[k] = (m[k][i] + m[i][k]) * inv;
+        r->x = q[0]; r->y = q[1]; r->z = q[2]; r->w = q[3];
+    }
+}
+
+void C_QUATSlerp(const Quaternion* p, const Quaternion* q, Quaternion* r, f32 t) {
+    f32 cosTheta = C_QUATDotProduct(p, q);
+    f32 scaleQ = 1.0f;
+    if (cosTheta < 0.0f) {
+        cosTheta = -cosTheta;
+        scaleQ = -1.0f;
+    }
+    f32 s0, s1;
+    if (1.0f - cosTheta > 0.00001f) {
+        const f32 theta = std::acos(cosTheta);
+        const f32 invSin = 1.0f / std::sin(theta);
+        s0 = std::sin((1.0f - t) * theta) * invSin;
+        s1 = std::sin(t * theta) * invSin * scaleQ;
+    } else {
+        s0 = 1.0f - t;
+        s1 = t * scaleQ;
+    }
+    r->x = s0 * p->x + s1 * q->x;
+    r->y = s0 * p->y + s1 * q->y;
+    r->z = s0 * p->z + s1 * q->z;
+    r->w = s0 * p->w + s1 * q->w;
+}
+
+void C_QUATLerp(const Quaternion* p, const Quaternion* q, Quaternion* r, f32 t) {
+    r->x = p->x + t * (q->x - p->x);
+    r->y = p->y + t * (q->y - p->y);
+    r->z = p->z + t * (q->z - p->z);
+    r->w = p->w + t * (q->w - p->w);
+}
+
+void C_QUATRotAxisRad(Quaternion* r, const Vec* axis, f32 rad) {
+    Vec v;
+    C_VECNormalize(axis, &v);
+    const f32 half = rad * 0.5f;
+    const f32 s = std::sin(half);
+    r->x = v.x * s;
+    r->y = v.y * s;
+    r->z = v.z * s;
+    r->w = std::cos(half);
+}
+
+/* --- Matrix Stack --- */
+void MTXInitStack(MtxStack* sPtr, u32 numMtx) {
+    if (sPtr) {
+        sPtr->numMtx = numMtx;
+        sPtr->stackPtr = sPtr->stackBase;
+    }
+}
+
+MtxPtr MTXPush(MtxStack* sPtr, const Mtx m) {
+    if (!sPtr) return nullptr;
+    if (static_cast<u32>(sPtr->stackPtr - sPtr->stackBase) + 1 >= sPtr->numMtx) return nullptr;
+    std::memcpy(sPtr->stackPtr, m, sizeof(Mtx));
+    return sPtr->stackPtr++;
+}
+
+MtxPtr MTXPop(MtxStack* sPtr) {
+    if (!sPtr || sPtr->stackPtr <= sPtr->stackBase) return nullptr;
+    return --sPtr->stackPtr;
+}
+
+MtxPtr MTXGetStackPtr(const MtxStack* sPtr) {
+    return sPtr ? sPtr->stackPtr : nullptr;
+}
+
+} // extern "C"

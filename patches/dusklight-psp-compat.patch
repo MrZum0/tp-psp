@@ -1,0 +1,45 @@
+diff --git a/include/helpers/endian.h b/include/helpers/endian.h
+index b4c0ad6..fef3bd4 100644
+--- a/include/helpers/endian.h
++++ b/include/helpers/endian.h
+@@ -6,7 +6,7 @@
+ #include "dolphin/mtx.h"
+ 
+ // Platform detection - Little Endian targets
+-#if defined(_WIN32) || defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_IX86)
++#if defined(_WIN32) || defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_IX86) || defined(__MIPSEL__) || defined(__PSP__)
+     #define TARGET_LITTLE_ENDIAN 1
+ #else
+     #define TARGET_LITTLE_ENDIAN 0
+@@ -151,6 +151,18 @@ constexpr s32 BE<s32>::swap(s32 val) noexcept {
+     return RES_S32(val);
+ }
+ 
++#if defined(__PSP__) || defined(__MIPSEL__)
++template<>
++constexpr int BE<int>::swap(int val) noexcept {
++    return static_cast<int>(RES_S32(static_cast<s32>(val)));
++}
++
++template<>
++constexpr unsigned int BE<unsigned int>::swap(unsigned int val) noexcept {
++    return static_cast<unsigned int>(RES_U32(static_cast<u32>(val)));
++}
++#endif
++
+ template<>
+ constexpr s64 BE<s64>::swap(s64 val) noexcept {
+     return RES_S64(val);
+diff --git a/src/dusk/config_var.hpp b/src/dusk/config_var.hpp
+index c4d3ac1..e4138f0 100644
+--- a/src/dusk/config_var.hpp
++++ b/src/dusk/config_var.hpp
+@@ -154,6 +154,8 @@ concept ConfigValueInteger =
+     || std::is_same_v<T, u16>
+     || std::is_same_v<T, s32>
+     || std::is_same_v<T, u32>
++    || std::is_same_v<T, int>
++    || std::is_same_v<T, unsigned int>
+     || std::is_same_v<T, s64>
+     || std::is_same_v<T, u64>;
+ 

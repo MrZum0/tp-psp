@@ -1,0 +1,40 @@
+name: CI (Apple Silicon macOS)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  host-and-rust-tests:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner architecture
+        run: uname -m
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run host-tool unit tests (Yaz0, RARC, GX texture, synthetic GC ISO)
+        working-directory: host-tool
+        run: cargo test --locked || cargo test
+
+      - name: Build native Apple Silicon ARM64 release binary
+        working-directory: host-tool
+        run: cargo build --release && file target/release/tp-psp
+
+      - name: Run Rust PSP acceleration kernel unit tests on host
+        working-directory: psp-runtime/rust-accel
+        run: cargo test
+
+      - name: End-to-end synthetic GameCube ROM inspect & convert check
+        run: |
+          ./host-tool/target/release/tp-psp synth-rom /tmp/ci_synth.iso
+          ./host-tool/target/release/tp-psp inspect /tmp/ci_synth.iso
+          ./host-tool/target/release/tp-psp convert /tmp/ci_synth.iso -o /tmp/ci_converted --decompress-yaz0
+          test -f /tmp/ci_converted/data/tp_data.pak
+          test -f /tmp/ci_converted/data/dol_sections.bin
+          test -f /tmp/ci_converted/data/tex_cache.ptx
+          test -f /tmp/ci_converted/controls.ini
