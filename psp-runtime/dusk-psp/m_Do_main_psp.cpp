@@ -62,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 6, 2);
+PSP_MODULE_INFO("TP_PSP", 0, 7, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -76,6 +76,12 @@ void tp_psp_savedata_bind_main_thread(void);
 void tp_psp_gx_begin_frame(void);
 void tp_psp_gx_finish_draw(void);
 void tp_psp_gx_present_frame(void);
+void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
+                             uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
+void tp_psp_gx_get_perf_counters(uint32_t* flushes, uint32_t* evictions,
+                                 uint32_t* dlHits, uint32_t* dlMisses);
+uint32_t tp_psp_gx_get_last_work_us(void);
+uint32_t tp_psp_audio_get_last_work_us(void);
 }
 
 namespace {
@@ -280,6 +286,8 @@ int main(int argc, char* argv[]) {
     dusk::game_clock::initialize();
 
     u32 loopFrames = 0;
+    u32 perfWindowFrames = 0;
+    uint64_t perfWindowStartUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     char lastStage[16]{};
 
     while (!g_exitRequested && dusk::IsRunning) {
@@ -301,6 +309,7 @@ int main(int argc, char* argv[]) {
         dusk::game_clock::commit_sim_tick();
 
         ++loopFrames;
+        ++perfWindowFrames;
         const char* curStage = tp_dusklight_stage_name();
         if (loopFrames == 1 || (curStage && std::strncmp(curStage, lastStage, sizeof(lastStage) - 1) != 0)) {
             std::strncpy(lastStage, curStage ? curStage : "", sizeof(lastStage) - 1);
@@ -309,6 +318,21 @@ int main(int argc, char* argv[]) {
                      loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0);
             log_psp_heap_stats(lastStage);
             tp_psp_log_flush();
+        } else if (perfWindowFrames >= 150u) {
+            const uint64_t nowUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+            const uint64_t dtUs = (nowUs > perfWindowStartUs) ? (nowUs - perfWindowStartUs) : 1ULL;
+            const float avgFps = (static_cast<float>(perfWindowFrames) * 1000000.0f) / static_cast<float>(dtUs);
+            uint32_t draws = 0, verts = 0, skips = 0, texHits = 0, texMisses = 0, tptxHits = 0;
+            uint32_t flushes = 0, evictions = 0, dlHits = 0, dlMisses = 0;
+            tp_psp_gx_get_telemetry(&draws, &verts, &skips, &texHits, &texMisses, &tptxHits);
+            tp_psp_gx_get_perf_counters(&flushes, &evictions, &dlHits, &dlMisses);
+            OSReport("[PERF] stg=%s fps=%.1f work=%.1fms aud=%.1fms drw=%u vtx=%u fl=%u ev=%u tex=%u/%u dl=%u/%u\n",
+                     lastStage, avgFps,
+                     static_cast<float>(tp_psp_gx_get_last_work_us()) * 0.001f,
+                     static_cast<float>(tp_psp_audio_get_last_work_us()) * 0.001f,
+                     draws, verts, flushes, evictions, texHits, texMisses, dlHits, dlMisses);
+            perfWindowFrames = 0;
+            perfWindowStartUs = nowUs;
         }
 
         // Finish PSP GE 3D rasterization, optionally draw Start+Select RGB565 telemetry HUD, then swap

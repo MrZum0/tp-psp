@@ -255,19 +255,33 @@ fn sdf_word(word: &str, x: f32, y: f32, scale_x: f32, scale_y: f32, half_thick: 
     best
 }
 
-fn sdf_dpad(x: f32, y: f32) -> (f32, f32) {
-    // Classic 4-way Sony PSP D-Pad cross + subtle center dimple
-    let horiz = sdf_rounded_box(x, y, 0.78, 0.28, 0.08);
-    let vert = sdf_rounded_box(x, y, 0.28, 0.78, 0.08);
-    let body = horiz.min(vert);
-    let center_ring = ((x * x + y * y).sqrt() - 0.14).abs() - 0.04;
-    (body, center_ring)
+fn sdf_dpad(x: f32, y: f32) -> (f32, f32, f32) {
+    // Sleek Sony PSP segmented 4-direction tapered crystal wedges pointing toward a golden center pivot
+    let wedge_up = |px: f32, py: f32| -> f32 {
+        // Tapered directional cap centered at (0, -0.52)
+        let cy = py + 0.52;
+        let width = (0.24 - (cy + 0.30).max(0.0) * 0.28).clamp(0.08, 0.26);
+        sdf_rounded_box(px, cy, width, 0.26, 0.08)
+    };
+    let d_up = wedge_up(x, y);
+    let d_dn = wedge_up(x, -y);
+    let d_lt = wedge_up(y, x);
+    let d_rt = wedge_up(y, -x);
+    let wedges = d_up.min(d_dn).min(d_lt).min(d_rt);
+    let rad = (x * x + y * y).sqrt();
+    let pivot_disc = rad - 0.16;
+    let pivot_ring = (rad - 0.18).abs() - 0.032;
+    (wedges, pivot_disc, pivot_ring)
 }
 
 fn sample_prompt_pixel(kind: PspPromptKind, nx: f32, ny: f32, mask_mode: bool) -> [f32; 4] {
     // nx, ny in [-1, 1]
+    // Signature PSP x Twilight Princess hybrid design:
+    // - Brushed antique Twilight Gold metallic outer bezels
+    // - Sleek Sony PSP glossy piano-black translucent crystal button domes with top glass sheen
+    // - Luminous PlayStation geometric symbols & crisp tracked shoulder/pill typography
     let rad = (nx * nx + ny * ny).sqrt();
-    let soft = 0.035f32;
+    let soft = 0.030f32;
     let cov = |d: f32| -> f32 { ((soft - d) / (2.0 * soft)).clamp(0.0, 1.0) };
 
     let blend_over = |bg: [f32; 4], fg: [f32; 4]| -> [f32; 4] {
@@ -284,155 +298,257 @@ fn sample_prompt_pixel(kind: PspPromptKind, nx: f32, ny: f32, mask_mode: bool) -
         ]
     };
 
-    // Mask mode returns pure white RGB with clean alpha so Twilight Princess TEV colorization works seamlessly
     let make_mask = |a: f32| -> [f32; 4] { [1.0, 1.0, 1.0, a.clamp(0.0, 1.0)] };
 
-    // Sleek dark PSP glossy circular face-button body for full-color mode
-    let draw_circle_body = |accent: [f32; 3], glyph_d: f32| -> [f32; 4] {
-        let outer = cov(rad - 0.88);
-        let rim = cov((rad - 0.81).abs() - 0.065);
-        let glyph = cov(glyph_d);
-        if mask_mode {
-            // Subtle translucent fill + crisp ring + 100% solid glyph
-            let a = (outer * 0.24).max(rim * 0.88).max(glyph);
-            return make_mask(a);
-        }
-        let shade = (0.14 + 0.09 * (0.5 - ny * 0.5)).clamp(0.08, 0.28);
-        let bg = [shade, shade + 0.01, shade + 0.04, outer * 0.96];
-        let rim_c = [
-            0.35 + accent[0] * 0.45,
-            0.35 + accent[1] * 0.45,
-            0.38 + accent[2] * 0.45,
-            rim * 0.92,
-        ];
-        let fg_c = [accent[0], accent[1], accent[2], glyph];
-        blend_over(blend_over(bg, rim_c), fg_c)
+    // Brushed Twilight Gold metallic gradient (warm sunlit top -> deep antique bronze bottom)
+    let gold_grad = |y: f32| -> [f32; 3] {
+        let t = (0.5 - y * 0.5).clamp(0.0, 1.0);
+        [
+            0.54 + 0.39 * t,
+            0.42 + 0.36 * t,
+            0.18 + 0.28 * t,
+        ]
     };
 
-    // Sleek PSP pill body (L / R / SELECT / START)
-    let draw_pill_body = |hx: f32, hy: f32, radius: f32, text_d: f32, accent: [f32; 3]| -> [f32; 4] {
-        let d_pill = sdf_rounded_box(nx, ny, hx, hy, radius);
-        let outer = cov(d_pill);
-        let rim = cov(d_pill.abs() - 0.055);
-        let glyph = cov(text_d);
+    // Curved Sony PSP crystal acrylic top-crescent glass reflection
+    let glass_crescent = |gx: f32, gy: f32, rx: f32, ry: f32| -> f32 {
+        let ex = gx / rx;
+        let ey = (gy + ry * 0.42) / (ry * 0.52);
+        let d = (ex * ex + ey * ey).sqrt() - 1.0;
+        let mask = cov(d * rx.min(ry) * 0.5);
+        let fade = (0.45 - gy).clamp(0.0, 1.0);
+        mask * fade * 0.52
+    };
+
+    // Sleek PSP Piano-Black Crystal Face Button framed in a brushed Twilight Gold bezel
+    let draw_circle_body = |accent: [f32; 3], glyph_d: f32| -> [f32; 4] {
+        let drop_shadow = cov(((nx * nx + (ny - 0.05) * (ny - 0.05)).sqrt()) - 0.91) * 0.45;
+        let outer = cov(rad - 0.89);
+        let gold_bezel = cov((rad - 0.835).abs() - 0.052);
+        let inner_accent_ring = cov((rad - 0.745).abs() - 0.026);
+        let sheen = glass_crescent(nx, ny, 0.66, 0.66) * cov(rad - 0.75);
+        let glyph_glow = ((0.14 - glyph_d) / 0.16).clamp(0.0, 1.0) * 0.42 * cov(rad - 0.74);
+        let glyph_core = cov(glyph_d);
+        let glyph_hot = cov(glyph_d + 0.042) * 0.38;
+
         if mask_mode {
-            let a = (outer * 0.26).max(rim * 0.90).max(glyph);
+            // Sculpted PSP crystal button in monochrome mask mode so TP's TEV tinting keeps 3D glass depth
+            let a = (outer * 0.28)
+                .max(gold_bezel * 0.92)
+                .max(sheen * 0.55)
+                .max(glyph_glow * 0.45)
+                .max(glyph_core);
             return make_mask(a);
         }
-        let shade = (0.16 + 0.10 * (0.5 - ny * 0.5)).clamp(0.10, 0.30);
-        let bg = [shade, shade + 0.02, shade + 0.05, outer * 0.96];
-        let rim_c = [0.76, 0.82, 0.90, rim * 0.92];
-        let fg_c = [accent[0], accent[1], accent[2], glyph];
-        blend_over(blend_over(bg, rim_c), fg_c)
+
+        // Deep PSP piano-black obsidian interior with subtle radial color underglow
+        let radial_glow = (1.0 - (rad / 0.82)).clamp(0.0, 1.0).powf(1.6) * 0.16;
+        let base_v = (0.07 + 0.08 * (0.5 - ny * 0.5)).clamp(0.05, 0.18);
+        let mut c = [0.02, 0.02, 0.04, drop_shadow];
+        let body = [
+            base_v + accent[0] * radial_glow,
+            base_v + 0.01 + accent[1] * radial_glow,
+            base_v + 0.03 + accent[2] * radial_glow,
+            outer * 0.96,
+        ];
+        c = blend_over(c, body);
+
+        // Brushed Twilight Gold outer bezel + subtle PlayStation inner hairline ring
+        let g = gold_grad(ny);
+        c = blend_over(c, [g[0], g[1], g[2], gold_bezel * 0.96]);
+        c = blend_over(c, [accent[0], accent[1], accent[2], inner_accent_ring * 0.65]);
+
+        // PSP translucent acrylic glass crescent sheen on upper cap
+        c = blend_over(c, [0.92, 0.96, 1.0, sheen]);
+
+        // Subtle luminous glyph bloom + crisp PlayStation symbol + inner specular white core
+        c = blend_over(c, [accent[0], accent[1], accent[2], glyph_glow]);
+        c = blend_over(c, [accent[0], accent[1], accent[2], glyph_core]);
+        c = blend_over(c, [1.0, 1.0, 1.0, glyph_hot]);
+        c
+    };
+
+    // Sleek PSP Translucent Crystal Bumper / Home-Bar Pill framed in Twilight Gold-Silver
+    let draw_pill_body = |hx: f32, hy: f32, radius: f32, text_d: f32, accent: [f32; 3], is_trigger: bool| -> [f32; 4] {
+        let d_pill = sdf_rounded_box(nx, ny, hx, hy, radius);
+        let d_shadow = sdf_rounded_box(nx, ny - 0.045, hx + 0.02, hy + 0.02, radius);
+        let outer = cov(d_pill);
+        let bezel = cov(d_pill.abs() - 0.048);
+        let inner_line = cov((d_pill + 0.068).abs() - 0.018);
+        let sheen = glass_crescent(nx, ny, hx * 0.84, hy * 0.88) * outer;
+        let glyph_glow = ((0.11 - text_d) / 0.13).clamp(0.0, 1.0) * 0.32 * outer;
+        let glyph = cov(text_d);
+
+        if mask_mode {
+            let a = (outer * 0.30).max(bezel * 0.92).max(sheen * 0.50).max(glyph);
+            return make_mask(a);
+        }
+
+        let mut c = [0.02, 0.02, 0.04, cov(d_shadow) * 0.42];
+        // Smoked translucent PSP crystal glass (cool silver-glass for L/R triggers, piano obsidian for START/SEL)
+        let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
+        let body = if is_trigger {
+            [
+                0.14 + 0.16 * top_t,
+                0.16 + 0.17 * top_t,
+                0.22 + 0.20 * top_t,
+                outer * 0.92,
+            ]
+        } else {
+            [
+                0.08 + 0.09 * top_t,
+                0.09 + 0.09 * top_t,
+                0.13 + 0.11 * top_t,
+                outer * 0.96,
+            ]
+        };
+        c = blend_over(c, body);
+
+        // Brushed Twilight Gold + Satin Silver hybrid rim
+        let g = gold_grad(ny);
+        let rim_rgb = if is_trigger {
+            [g[0] * 0.55 + 0.42, g[1] * 0.55 + 0.43, g[2] * 0.55 + 0.45]
+        } else {
+            g
+        };
+        c = blend_over(c, [rim_rgb[0], rim_rgb[1], rim_rgb[2], bezel * 0.95]);
+        c = blend_over(c, [0.90, 0.94, 1.0, inner_line * 0.35]);
+        c = blend_over(c, [0.94, 0.97, 1.0, sheen]);
+        c = blend_over(c, [accent[0], accent[1], accent[2], glyph_glow]);
+        c = blend_over(c, [accent[0], accent[1], accent[2], glyph]);
+        c
     };
 
     match kind {
         PspPromptKind::CrossGlyph => {
-            let a = cov(sdf_cross_glyph(nx, ny, 0.56, 0.13));
-            if mask_mode { make_mask(a) } else { [0.43, 0.69, 1.0, a] }
+            let d = sdf_cross_glyph(nx, ny, 0.55, 0.125);
+            let a = cov(d).max(((0.10 - d) / 0.14).clamp(0.0, 1.0) * 0.35);
+            if mask_mode { make_mask(a) } else { [0.46, 0.74, 1.0, a] }
         }
         PspPromptKind::CircleGlyph => {
-            let a = cov(sdf_circle_glyph(nx, ny, 0.54, 0.125));
-            if mask_mode { make_mask(a) } else { [0.98, 0.39, 0.39, a] }
+            let d = sdf_circle_glyph(nx, ny, 0.53, 0.12);
+            let a = cov(d).max(((0.10 - d) / 0.14).clamp(0.0, 1.0) * 0.35);
+            if mask_mode { make_mask(a) } else { [1.0, 0.42, 0.45, a] }
         }
         PspPromptKind::SquareGlyph => {
-            let a = cov(sdf_square_glyph(nx, ny, 0.50, 0.125));
-            if mask_mode { make_mask(a) } else { [0.94, 0.49, 0.78, a] }
+            let d = sdf_square_glyph(nx, ny, 0.49, 0.12);
+            let a = cov(d).max(((0.10 - d) / 0.14).clamp(0.0, 1.0) * 0.35);
+            if mask_mode { make_mask(a) } else { [0.96, 0.50, 0.80, a] }
         }
         PspPromptKind::TriangleGlyph => {
-            let a = cov(sdf_triangle_glyph(nx, ny, 0.56, 0.12));
-            if mask_mode { make_mask(a) } else { [0.31, 0.86, 0.62, a] }
+            let d = sdf_triangle_glyph(nx, ny, 0.55, 0.115);
+            let a = cov(d).max(((0.10 - d) / 0.14).clamp(0.0, 1.0) * 0.35);
+            if mask_mode { make_mask(a) } else { [0.31, 0.90, 0.65, a] }
         }
         PspPromptKind::LTriggerGlyph => {
-            let a = cov(sdf_letter('L', nx / 0.68, ny / 0.68, 0.22) * 0.68);
-            if mask_mode { make_mask(a) } else { [0.95, 0.97, 1.0, a] }
+            let a = cov(sdf_letter('L', nx / 0.66, ny / 0.66, 0.21) * 0.66);
+            if mask_mode { make_mask(a) } else { [0.96, 0.98, 1.0, a] }
         }
         PspPromptKind::RTriggerGlyph => {
-            let a = cov(sdf_letter('R', nx / 0.68, ny / 0.68, 0.22) * 0.68);
-            if mask_mode { make_mask(a) } else { [0.95, 0.97, 1.0, a] }
+            let a = cov(sdf_letter('R', nx / 0.66, ny / 0.66, 0.21) * 0.66);
+            if mask_mode { make_mask(a) } else { [0.96, 0.98, 1.0, a] }
         }
         PspPromptKind::SelectGlyph => {
-            let a = cov(sdf_word("SEL", nx, ny, 0.82, 0.46, 0.24));
-            if mask_mode { make_mask(a) } else { [0.92, 0.96, 1.0, a] }
+            let a = cov(sdf_word("SEL", nx, ny, 0.80, 0.44, 0.23));
+            if mask_mode { make_mask(a) } else { [0.95, 0.92, 0.82, a] }
         }
         PspPromptKind::RoundFaceBase => {
-            let outer = cov(rad - 0.88);
-            let rim = cov((rad - 0.80).abs() - 0.06);
+            // Sculpted PSP glossy crystal jewel dome with Twilight Gold metallic bevel!
+            let outer = cov(rad - 0.89);
+            let bezel = cov((rad - 0.83).abs() - 0.055);
+            let inner_groove = cov((rad - 0.74).abs() - 0.025);
+            let sheen = glass_crescent(nx, ny, 0.66, 0.66) * cov(rad - 0.76);
             if mask_mode {
-                let v = (0.55 + 0.35 * (0.5 - ny * 0.5)).max(rim);
-                [v, v, v, outer]
+                let luma = (0.34 + 0.24 * (0.5 - ny * 0.5) + sheen * 0.75)
+                    .max(bezel * 0.96)
+                    .min(1.0);
+                [luma, luma, luma, outer]
             } else {
-                let v = (0.17 + 0.14 * (0.5 - ny * 0.5)).clamp(0.10, 0.35);
-                blend_over([v, v, v + 0.04, outer * 0.96], [0.75, 0.78, 0.84, rim * 0.85])
+                let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
+                let g = gold_grad(ny);
+                let mut c = [0.09 + 0.09 * top_t, 0.10 + 0.10 * top_t, 0.14 + 0.12 * top_t, outer * 0.96];
+                c = blend_over(c, [g[0], g[1], g[2], bezel * 0.96]);
+                c = blend_over(c, [0.92, 0.96, 1.0, inner_groove * 0.30]);
+                blend_over(c, [0.95, 0.98, 1.0, sheen])
             }
         }
-        PspPromptKind::ShoulderPillBase => draw_pill_body(0.88, 0.54, 0.26, 10.0, [1.0, 1.0, 1.0]),
-        PspPromptKind::SelectBase => draw_pill_body(0.90, 0.46, 0.42, 10.0, [1.0, 1.0, 1.0]),
+        PspPromptKind::ShoulderPillBase => draw_pill_body(0.89, 0.56, 0.28, 10.0, [1.0, 1.0, 1.0], true),
+        PspPromptKind::SelectBase => draw_pill_body(0.91, 0.44, 0.41, 10.0, [1.0, 1.0, 1.0], false),
         PspPromptKind::CrossBadge => {
-            draw_circle_body([0.45, 0.71, 1.0], sdf_cross_glyph(nx, ny, 0.44, 0.105))
+            draw_circle_body([0.44, 0.74, 1.0], sdf_cross_glyph(nx, ny, 0.42, 0.10))
         }
         PspPromptKind::CircleBadge => {
-            draw_circle_body([0.98, 0.40, 0.40], sdf_circle_glyph(nx, ny, 0.44, 0.105))
+            draw_circle_body([1.0, 0.42, 0.45], sdf_circle_glyph(nx, ny, 0.42, 0.10))
         }
         PspPromptKind::SquareBadge => {
-            draw_circle_body([0.94, 0.50, 0.78], sdf_square_glyph(nx, ny, 0.40, 0.10))
+            draw_circle_body([0.96, 0.50, 0.80], sdf_square_glyph(nx, ny, 0.38, 0.095))
         }
         PspPromptKind::TriangleBadge => {
-            draw_circle_body([0.32, 0.86, 0.62], sdf_triangle_glyph(nx, ny, 0.44, 0.095))
+            draw_circle_body([0.31, 0.90, 0.65], sdf_triangle_glyph(nx, ny, 0.42, 0.092))
         }
         PspPromptKind::LTriggerBadge => {
-            let d = sdf_letter('L', nx / 0.36, ny / 0.34, 0.26) * 0.34;
-            draw_pill_body(0.88, 0.58, 0.28, d, [0.96, 0.98, 1.0])
+            let d = sdf_letter('L', nx / 0.34, ny / 0.33, 0.25) * 0.33;
+            draw_pill_body(0.89, 0.58, 0.28, d, [0.96, 0.98, 1.0], true)
         }
         PspPromptKind::RTriggerBadge => {
-            let d = sdf_letter('R', nx / 0.36, ny / 0.34, 0.26) * 0.34;
-            draw_pill_body(0.88, 0.58, 0.28, d, [0.96, 0.98, 1.0])
+            let d = sdf_letter('R', nx / 0.34, ny / 0.33, 0.25) * 0.33;
+            draw_pill_body(0.89, 0.58, 0.28, d, [0.96, 0.98, 1.0], true)
         }
         PspPromptKind::SelectBadge => {
-            let d = sdf_word("SEL", nx, ny, 0.68, 0.28, 0.26);
-            draw_pill_body(0.90, 0.48, 0.42, d, [0.92, 0.97, 1.0])
+            let d = sdf_word("SEL", nx, ny, 0.64, 0.26, 0.25);
+            draw_pill_body(0.91, 0.45, 0.41, d, [0.95, 0.93, 0.84], false)
         }
         PspPromptKind::StartBadge => {
-            let d = sdf_word("START", nx, ny, 0.76, 0.24, 0.27);
-            draw_pill_body(0.92, 0.46, 0.42, d, [0.95, 0.97, 1.0])
+            let d = sdf_word("START", nx, ny, 0.74, 0.23, 0.26);
+            draw_pill_body(0.92, 0.44, 0.41, d, [0.96, 0.95, 0.88], false)
         }
         PspPromptKind::DPadBadge => {
-            let (body_d, center_d) = sdf_dpad(nx, ny);
-            let outer = cov(body_d);
-            let rim = cov(body_d.abs() - 0.055);
-            let center = cov(center_d);
+            // Iconic PSP 4-wedge translucent crystal D-Pad with Twilight Gold center pivot
+            let (wedges_d, pivot_d, pivot_ring_d) = sdf_dpad(nx, ny);
+            let outer = cov(wedges_d);
+            let rim = cov(wedges_d.abs() - 0.045);
+            let pivot = cov(pivot_d);
+            let pivot_rim = cov(pivot_ring_d);
+            let sheen = glass_crescent(nx, ny, 0.74, 0.74) * outer;
             if mask_mode {
-                let a = (outer * 0.85).max(rim).min(1.0 - center * 0.45);
+                let a = (outer * 0.65).max(rim * 0.95).max(pivot_rim * 0.90).max(sheen * 0.45);
                 make_mask(a)
             } else {
-                let shade = (0.20 + 0.12 * (0.5 - ny * 0.5)).clamp(0.12, 0.36);
-                let bg = [shade, shade + 0.02, shade + 0.05, outer * 0.96];
-                let r1 = blend_over(bg, [0.85, 0.88, 0.94, rim * 0.92]);
-                blend_over(r1, [0.95, 0.86, 0.48, center * 0.85])
+                let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
+                let g = gold_grad(ny);
+                let mut c = [0.11 + 0.11 * top_t, 0.12 + 0.12 * top_t, 0.17 + 0.14 * top_t, outer * 0.96];
+                c = blend_over(c, [0.78, 0.84, 0.92, rim * 0.90]);
+                c = blend_over(c, [0.94, 0.98, 1.0, sheen]);
+                c = blend_over(c, [0.16, 0.14, 0.10, pivot * 0.95]);
+                blend_over(c, [g[0], g[1], g[2], pivot_rim * 0.98])
             }
         }
         PspPromptKind::AnalogNubBadge => {
-            // Flat PSP Analog Nub: outer bevel ring + inner circle + 8 textured grip micro-dots
-            let outer = cov(rad - 0.86);
-            let ring1 = cov((rad - 0.80).abs() - 0.06);
-            let ring2 = cov((rad - 0.54).abs() - 0.045);
+            // Sleek Sony PSP knurled micro-nub thumbstick framed in brushed Twilight Gold
+            let outer = cov(rad - 0.88);
+            let gold_ring = cov((rad - 0.83).abs() - 0.048);
+            let inner_step = cov((rad - 0.60).abs() - 0.036);
+            let sheen = glass_crescent(nx, ny, 0.68, 0.68) * cov(rad - 0.76);
             let mut dot = 0.0f32;
             for k in 0..8 {
                 let ang = (k as f32) * core::f32::consts::TAU / 8.0;
-                let dx = nx - 0.32 * ang.cos();
-                let dy = ny - 0.32 * ang.sin();
-                dot = dot.max(cov((dx * dx + dy * dy).sqrt() - 0.075));
+                let dx = nx - 0.34 * ang.cos();
+                let dy = ny - 0.34 * ang.sin();
+                dot = dot.max(cov((dx * dx + dy * dy).sqrt() - 0.068));
             }
-            let center_dot = cov(rad - 0.085);
+            let center_dot = cov(rad - 0.082);
             let dots = dot.max(center_dot);
             if mask_mode {
-                let a = (outer * 0.28).max(ring1 * 0.92).max(ring2 * 0.80).max(dots);
+                let a = (outer * 0.30).max(gold_ring * 0.95).max(inner_step * 0.75).max(dots);
                 make_mask(a)
             } else {
-                let shade = (0.20 + 0.12 * (0.5 - ny * 0.5)).clamp(0.12, 0.36);
-                let bg = [shade, shade + 0.02, shade + 0.05, outer * 0.96];
-                let r1 = blend_over(bg, [0.82, 0.86, 0.92, ring1.max(ring2 * 0.7)]);
-                blend_over(r1, [0.95, 0.97, 1.0, dots * 0.95])
+                let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
+                let g = gold_grad(ny);
+                let mut c = [0.09 + 0.09 * top_t, 0.10 + 0.10 * top_t, 0.14 + 0.11 * top_t, outer * 0.97];
+                c = blend_over(c, [g[0], g[1], g[2], gold_ring * 0.96]);
+                c = blend_over(c, [0.76, 0.82, 0.90, inner_step * 0.68]);
+                c = blend_over(c, [0.92, 0.96, 1.0, sheen * 0.75]);
+                blend_over(c, [0.95, 0.92, 0.82, dots * 0.95])
             }
         }
     }

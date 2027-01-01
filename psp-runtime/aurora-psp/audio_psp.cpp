@@ -44,8 +44,9 @@ namespace dusk::audio {
 
 namespace {
 
-constexpr int kPspChunkFrames = 576; // 9 * 64 = strict 64-sample Sony PSP alignment @ 32 kHz (18.0 ms)
-constexpr int kRingFrames = 4096;    // 128 ms stereo ring buffer headroom (zero underruns across loads)
+constexpr int kPspChunkFrames = 1024; // 16 * 64 = strict 64-sample Sony PSP alignment @ 32 kHz (32.0 ms, ~1 game frame!)
+constexpr int kRingFrames = 4096;     // 128 ms stereo ring buffer headroom (zero underruns across loads)
+std::atomic<uint32_t> g_lastAudioWorkUs{0};
 
 alignas(64) int16_t g_outBuf[2][kPspChunkFrames * 2];
 int16_t g_ring[kRingFrames * 2];
@@ -121,6 +122,7 @@ int psp_audio_thread(SceSize /*args*/, void* /*argp*/) {
 
         if (g_jasReady.load(std::memory_order_acquire) &&
             !g_audioPaused.load(std::memory_order_relaxed)) {
+            const uint64_t t0 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
             int safety = 0;
             while ((g_ringWrite - g_ringRead) < kPspChunkFrames && safety++ < 8) {
                 render_one_audio_frame();
@@ -133,6 +135,8 @@ int psp_audio_thread(SceSize /*args*/, void* /*argp*/) {
                 out[i * 2 + 1] = g_ring[idx + 1];
             }
             g_ringRead += frames;
+            const uint64_t t1 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+            g_lastAudioWorkUs.store(static_cast<uint32_t>(t1 - t0), std::memory_order_relaxed);
         }
 
         if (g_srcReserved) {
@@ -177,8 +181,8 @@ void Initialize() {
 
     if (!g_audioRunning.load()) {
         g_audioRunning.store(true);
-        // Priority 0x18 (cleanly above user_main 0x20) prevents audio starvation on heavy 3D frames
-        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x18, 0x14000,
+        // Priority 0x1E (just above user_main 0x20) keeps 32 ms chunks smooth without starving gameplay
+        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x1E, 0x14000,
                                               PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
         if (g_audioThread >= 0) {
             sceKernelStartThread(g_audioThread, 0, nullptr);
@@ -245,12 +249,20 @@ u32 g_aiSampleRate = AI_SAMPLERATE_32KHZ;
 
 extern "C" {
 
+uint32_t tp_psp_audio_get_last_work_us(void) {
+    return dusk::audio::g_lastAudioWorkUs.load(std::memory_order_relaxed);
+}
+
 /* --- Dolphin AR / ARQ (Virtual ARAM) --- */
 u32 ARInit(u32* /*stack_index_addr*/, u32 /*num_entries*/) {
     if (!g_arInited) {
-        // Probe malloc() for virtual ARAM while reserving >= 2.5 MiB headroom for
-        // TPTX index, GU texture RAM fallback, and C++ STL containers.
-        const size_t headroomBytes = 2 * 1024 * 1024 + 512 * 1024;
+        // Probe malloc() for virtual ARAM while reserving >= 6.5 MiB headroom on 64 MiB PSP
+        // (for 3 MiB RAM texture spillover + 2.5 MiB 4-way static DL cache + TPTX index + STL),
+        // falling back to 2.5 MiB headroom on 32 MiB PSP-1000.
+        const size_t headroomPasses[] = {
+            6 * 1024 * 1024 + 512 * 1024,
+            2 * 1024 * 1024 + 512 * 1024,
+        };
         const uint32_t candidates[] = {
             16 * 1024 * 1024,
             14 * 1024 * 1024,
@@ -261,16 +273,19 @@ u32 ARInit(u32* /*stack_index_addr*/, u32 /*num_entries*/) {
             4 * 1024 * 1024,
             2 * 1024 * 1024,
         };
-        for (uint32_t cand : candidates) {
-            void* probeHead = std::malloc(headroomBytes);
-            if (!probeHead) continue;
-            void* buf = std::calloc(1, cand);
-            std::free(probeHead);
-            if (buf) {
-                g_aramBuf = static_cast<uint8_t*>(buf);
-                g_aramSize = cand;
-                break;
+        for (size_t headroomBytes : headroomPasses) {
+            for (uint32_t cand : candidates) {
+                void* probeHead = std::malloc(headroomBytes);
+                if (!probeHead) continue;
+                void* buf = std::calloc(1, cand);
+                std::free(probeHead);
+                if (buf) {
+                    g_aramBuf = static_cast<uint8_t*>(buf);
+                    g_aramSize = cand;
+                    break;
+                }
             }
+            if (g_aramBuf) break;
         }
         g_aramAllocPtr = 0x4000;
         g_arInited = (g_aramBuf != nullptr);

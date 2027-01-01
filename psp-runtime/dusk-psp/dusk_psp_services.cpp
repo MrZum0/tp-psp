@@ -116,7 +116,7 @@ DUSK_GAME_DATA s8 mDoMain::developmentMode = 0;
 DUSK_GAME_DATA OSTime mDoMain::sPowerOnTime = 0;
 DUSK_GAME_DATA OSTime mDoMain::sHungUpTime = 0;
 DUSK_GAME_DATA u32 mDoMain::memMargin = 0xFFFFFFFFu;
-DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.6.2    ";
+DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.7.0    ";
 
 namespace dusk {
 

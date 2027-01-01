@@ -26,7 +26,10 @@ uint32_t tp_psp_gx_get_tptx_count(void);
 uint32_t tp_psp_gx_get_draw_buffer_offset(void);
 void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
                              uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
+void tp_psp_gx_get_perf_counters(uint32_t* flushes, uint32_t* evictions,
+                                 uint32_t* dlHits, uint32_t* dlMisses);
 uint32_t tp_psp_gx_get_last_work_us(void);
+uint32_t tp_psp_audio_get_last_work_us(void);
 void tp_dusklight_core_stats(uint32_t* outHeapFreeBytes, uint32_t* outTicks);
 const char* tp_dusklight_stage_name(void);
 
@@ -140,6 +143,8 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
 
     uint32_t draws = 0, verts = 0, skips = 0, hits = 0, misses = 0, tptx = 0;
     tp_psp_gx_get_telemetry(&draws, &verts, &skips, &hits, &misses, &tptx);
+    uint32_t flushes = 0, evictions = 0, dlHits = 0, dlMisses = 0;
+    tp_psp_gx_get_perf_counters(&flushes, &evictions, &dlHits, &dlMisses);
     uint32_t vramUsed = 0, vramFree = 0;
     tp_rust_vram_stats(&vramUsed, &vramFree);
 
@@ -151,18 +156,19 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
     format_gc_buttons(gcButtons, btnStr, sizeof(btnStr));
 
     const float workMs = static_cast<float>(tp_psp_gx_get_last_work_us()) * 0.001f;
+    const float audMs = static_cast<float>(tp_psp_audio_get_last_work_us()) * 0.001f;
 
     pspDebugScreenSetTextColor(0x0060D8FFu);
     pspDebugScreenSetXY(1, 0);
-    pspDebugScreenPrintf("TP-PSP v0.6.2 [%s | %s | %uM] %.1f/30 FPS (%.1fms)",
+    pspDebugScreenPrintf("TP-PSP v0.7.0 [%s | %s | %uM] %.1f/30 FPS (%.1fms A:%.1fms)",
                          gameId, stageName ? stageName : "BOOT",
                          tp_psp_hw_get_edram_size() / (1024u * 1024u),
-                         s_measuredFps, workMs);
+                         s_measuredFps, workMs, audMs);
 
     pspDebugScreenSetTextColor(0x0090FF90u);
     pspDebugScreenSetXY(1, 1);
-    pspDebugScreenPrintf("Draws:%u Vtx:%u | eDRAM:%uK | TPTX:%u | Heap:%uK",
-                         draws, verts, vramFree / 1024, tp_psp_gx_get_tptx_count(), heapFree / 1024);
+    pspDebugScreenPrintf("Drw:%u Vtx:%u Fl:%u Ev:%u DL:%u/%u eDRAM:%uK",
+                         draws, verts, flushes, evictions, dlHits, dlMisses, vramFree / 1024);
 
     pspDebugScreenSetTextColor(0x00D0E0F0u);
     pspDebugScreenSetXY(1, 32);

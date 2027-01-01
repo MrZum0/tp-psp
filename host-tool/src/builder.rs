@@ -286,7 +286,7 @@ pub fn build_psp_runtime(
             "-s",
             "DISC_ID=TPPSP0001",
             "-s",
-            "APP_VER=00.62",
+            "APP_VER=00.70",
             title,
             sfo_path.to_str().unwrap(),
         ])

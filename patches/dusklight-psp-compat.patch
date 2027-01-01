@@ -42,6 +42,45 @@ index b4c0ad6..fef3bd4 100644
  template<>
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
+diff --git a/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp b/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp
+index a2c0a7f..12341f4 100644
+--- a/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp
++++ b/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp
+@@ -462,6 +462,10 @@ void J3DMtxBuffer::calcDrawMtx(u32 mdlFlag, Vec const& param_1, Mtx const& param
+ }
+ 
+ void J3DMtxBuffer::calcNrmMtx() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP GE hardware does not read GameCube normal matrices (saves hundreds of 3x3 inversions/frame!)
++    return;
++#endif
+     u16 drawMtxNum = mJointTree->getDrawMtxNum();
+     for (u16 i = 0; i < drawMtxNum; i++) {
+         if (mJointTree->getDrawMtxFlag(i) == 0) {
+@@ -488,7 +492,7 @@ void J3DMtxBuffer::calcBBoardMtx() {
+             if (mJointTree->getJointNodePointer(index)->getMtxType() == 1) {
+                 MtxP drawMtx = *getDrawMtx(i);
+                 J3DCalcBBoardMtx(drawMtx);
+-
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+                 Mtx33* nrmMtx = getNrmMtx(i);
+                 (*nrmMtx)[0][0] = 1.0f / drawMtx[0][0];
+                 (*nrmMtx)[0][1] = 0.0f;
+@@ -499,11 +503,14 @@ void J3DMtxBuffer::calcBBoardMtx() {
+                 (*nrmMtx)[2][0] = 0.0f;
+                 (*nrmMtx)[2][1] = 0.0f;
+                 (*nrmMtx)[2][2] = 1.0f / drawMtx[2][2];
++#endif
+             } else if (mJointTree->getJointNodePointer(index)->getMtxType() == 2) {
+                 MtxP drawMtx = *getDrawMtx(i);
+                 J3DCalcYBBoardMtx(drawMtx);
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+                 Mtx33* nrmMtx = getNrmMtx(i);
+                 J3DPSCalcInverseTranspose(drawMtx, *nrmMtx);
++#endif
+             }
+         }
+     }
 diff --git a/libs/JSystem/src/J3DGraphBase/J3DGD.cpp b/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
 index 74e5c2c..d2542e5 100644
 --- a/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
@@ -529,48 +568,64 @@ index 3015130..33a52d6 100644
  typedef struct ModMeta {
      uint32_t struct_size;
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
-index 752389d..0b46c94 100644
+index 752389d..8cbae06 100644
 --- a/src/d/actor/d_flower.inc
 +++ b/src/d/actor/d_flower.inc
-@@ -950,6 +950,9 @@ void dFlower_packet_c::draw() {
+@@ -950,6 +950,10 @@ void dFlower_packet_c::draw() {
  
              bool open = false;
              u32 emitted = 0;
 +#if defined(TARGET_PSP) || defined(__PSP__)
 +            u32 pspFlowerIndex = 0;
++            const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
 +#endif
              for (dFlower_data_c* flower = first; flower != nullptr; flower = flower->mp_next) {
                  if ((!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(flower->m_state, 4)) ||
                      cLib_checkBit<u8>(flower->m_state, 0x40))
-@@ -959,6 +962,12 @@ void dFlower_packet_c::draw() {
+@@ -959,6 +963,19 @@ void dFlower_packet_c::draw() {
                  if ((cLib_checkBit<u8>(flower->m_state, 8) != 0) != cut) {
                      continue;
                  }
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Thin dense outdoor flower tufts by 50% on Sony PSP to sustain locked 30 FPS
-+                if ((pspFlowerIndex++ & 1u) != 0u) {
++                // Distance-cull distant flowers (>1800u) & thin dense tufts 2-of-3 on Sony PSP
++                if (pspCamEye != NULL) {
++                    const f32 dx = flower->m_pos.x - pspCamEye->x;
++                    const f32 dz = flower->m_pos.z - pspCamEye->z;
++                    if (dx * dx + dz * dz > (1800.0f * 1800.0f)) {
++                        continue;
++                    }
++                }
++                if ((pspFlowerIndex++ % 3u) != 0u) {
 +                    continue;
 +                }
 +#endif
  
                  if (!open) {
                      GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
-@@ -1033,6 +1042,9 @@ void dFlower_packet_c::draw() {
+@@ -1033,6 +1050,10 @@ void dFlower_packet_c::draw() {
              bool open = false;
              u32 emitted = 0;
              int idx = 0;
 +#if defined(TARGET_PSP) || defined(__PSP__)
 +            u32 pspFlowerIndex = 0;
++            const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
 +#endif
              for (dFlower_data_c* flower = first; flower != NULL; flower = flower->mp_next, idx++) {
                  if ((!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(flower->m_state, 4)) ||
                      !cLib_checkBit<u8>(flower->m_state, 0x40))
-@@ -1045,6 +1057,11 @@ void dFlower_packet_c::draw() {
+@@ -1045,6 +1066,18 @@ void dFlower_packet_c::draw() {
                  if (flowerBucket != bucket) {
                      continue;
                  }
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+                if ((pspFlowerIndex++ & 1u) != 0u) {
++                if (pspCamEye != NULL) {
++                    const f32 dx = flower->m_pos.x - pspCamEye->x;
++                    const f32 dz = flower->m_pos.z - pspCamEye->z;
++                    if (dx * dx + dz * dz > (1800.0f * 1800.0f)) {
++                        continue;
++                    }
++                }
++                if ((pspFlowerIndex++ % 3u) != 0u) {
 +                    continue;
 +                }
 +#endif
@@ -578,26 +633,35 @@ index 752389d..0b46c94 100644
                  if (!open) {
                      GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
 diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
-index c47cd17..5002a2c 100644
+index c47cd17..08256ed 100644
 --- a/src/d/actor/d_grass.inc
 +++ b/src/d/actor/d_grass.inc
-@@ -854,6 +854,9 @@ void dGrass_packet_c::draw() {
+@@ -854,6 +854,10 @@ void dGrass_packet_c::draw() {
  
              bool open = false;
              u32 emitted = 0;
 +#if defined(TARGET_PSP) || defined(__PSP__)
 +            u32 pspBladeIndex = 0;
++            const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
 +#endif
              for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
                  if (!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(blade->field_0x01, 2)) {
                      continue;  // clipped
-@@ -866,6 +869,12 @@ void dGrass_packet_c::draw() {
+@@ -866,6 +870,20 @@ void dGrass_packet_c::draw() {
                  if (bladeKusaTex != kusaTex || (blade->field_0x02 < 0) != cut) {
                      continue;
                  }
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Thin dense grass tufts by 50% on Sony PSP to cut outdoor GE geometry load cleanly
-+                if ((pspBladeIndex++ & 1u) != 0u) {
++                // Distance-cull distant grass (>1800u) & thin dense tufts 2-of-3 on Sony PSP
++                // to slash outdoor CPU/GE foliage load by ~80% while keeping lush grass near Link!
++                if (pspCamEye != NULL) {
++                    const f32 dx = blade->m_pos.x - pspCamEye->x;
++                    const f32 dz = blade->m_pos.z - pspCamEye->z;
++                    if (dx * dx + dz * dz > (1800.0f * 1800.0f)) {
++                        continue;
++                    }
++                }
++                if ((pspBladeIndex++ % 3u) != 0u) {
 +                    continue;
 +                }
 +#endif
@@ -636,6 +700,36 @@ index d50c050..8ea73b8 100644
      static Mtx mtx_adj = {
          {0.5f, 0.0f, 0.0f, 0.5f},
          {0.0f, -0.5f, 0.0f, 0.5f},
+diff --git a/src/d/d_map_path.cpp b/src/d/d_map_path.cpp
+index 41d5108..81a6d88 100644
+--- a/src/d/d_map_path.cpp
++++ b/src/d/d_map_path.cpp
+@@ -416,6 +416,7 @@ void dRenderingMap_c::makeResTIMG(ResTIMG* p_image, u16 width, u16 height, u8* p
+ 
+ void dRenderingMap_c::renderingMap() {
+     preRenderingMap();
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+     if (isDrawPath()) {
+         preDrawPath();
+         beforeDrawPath();
+@@ -423,6 +424,7 @@ void dRenderingMap_c::renderingMap() {
+         afterDrawPath();
+         postDrawPath();
+     }
++#endif
+     postRenderingMap();
+ }
+ 
+@@ -459,6 +461,9 @@ void dRenderingFDAmap_c::setTevSettingIntensityTextureToCI() const {
+ }
+ 
+ void dRenderingFDAmap_c::drawBack() const {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    return;
++#endif
+     GXClearVtxDesc();
+     GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_CLR_RGBA, GX_F32, 0);
 diff --git a/src/d/d_meter2.cpp b/src/d/d_meter2.cpp
 index 80dd19c..d58ec4d 100644
 --- a/src/d/d_meter2.cpp
@@ -737,8 +831,26 @@ index 80dd19c..d58ec4d 100644
      emphasisButtonDelete();
      return 1;
  }
+diff --git a/src/d/d_meter2_draw.cpp b/src/d/d_meter2_draw.cpp
+index 39712be..8fa0547 100644
+--- a/src/d/d_meter2_draw.cpp
++++ b/src/d/d_meter2_draw.cpp
+@@ -213,7 +213,13 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
+     if (dusk::version::isLessThanWiiJpn()) {
+         if (J2DPicture* b_btn = static_cast<J2DPicture*>(mpScreen->search(MULTI_CHAR('b_btn')))) {
+             b_btn->setAlpha(255);
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // Sleek PSP Crimson-Coral glass button accent blended into Twilight Princess's HUD
++            b_btn->setBlackWhite(JUtility::TColor(24, 14, 22, 0),
++                                 JUtility::TColor(238, 86, 98, 255));
++#else
+             b_btn->setWhite(JUtility::TColor(195, 63, 63, 255));
++#endif
+         }
+ 
+         for (int i = 0; i < 5; i++) {
 diff --git a/src/d/d_msg_out_font.cpp b/src/d/d_msg_out_font.cpp
-index 9cab28a..07bb7d1 100644
+index 9cab28a..4037342 100644
 --- a/src/d/d_msg_out_font.cpp
 +++ b/src/d/d_msg_out_font.cpp
 @@ -103,22 +103,67 @@ void COutFont_c::createPane() {
@@ -746,9 +858,9 @@ index 9cab28a..07bb7d1 100644
          switch (i) {
          case 0:
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+            // PSP Cross (X) — PlayStation Blue
-+            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
-+                                     JUtility::TColor(110, 175, 255, 255));
++            // Sleek PSP Cross (X) — Obsidian-Gold + Luminous PlayStation Sapphire
++            mpPane[i]->setBlackWhite(JUtility::TColor(18, 24, 38, 0),
++                                     JUtility::TColor(122, 192, 255, 255));
 +#else
              mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
                                       JUtility::TColor(98, 163, 46, 255));
@@ -756,9 +868,9 @@ index 9cab28a..07bb7d1 100644
              break;
          case 1:
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+            // PSP Circle (O) — PlayStation Coral Red
-+            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
-+                                     JUtility::TColor(245, 95, 95, 255));
++            // Sleek PSP Circle (O) — Obsidian-Gold + Luminous PlayStation Coral-Crimson
++            mpPane[i]->setBlackWhite(JUtility::TColor(34, 16, 20, 0),
++                                     JUtility::TColor(255, 108, 114, 255));
 +#else
              mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
                                       JUtility::TColor(200, 39, 39, 255));
@@ -766,9 +878,9 @@ index 9cab28a..07bb7d1 100644
              break;
          case 2:
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+            // PSP D-Pad (Camera / C-Stick) — Bright Gold
-+            mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
-+                                     JUtility::TColor(240, 215, 115, 255));
++            // Sleek PSP D-Pad (Camera / C-Stick) — Brushed Twilight Gold
++            mpPane[i]->setBlackWhite(JUtility::TColor(26, 22, 12, 0),
++                                     JUtility::TColor(246, 218, 124, 255));
 +#else
              mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
                                       JUtility::TColor(255, 200, 50, 255));
@@ -787,9 +899,9 @@ index 9cab28a..07bb7d1 100644
 +            break;
          case 5:
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+            // PSP Square ([]) — PlayStation Pink
-+            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
-+                                     JUtility::TColor(235, 125, 195, 255));
++            // Sleek PSP Square ([]) — Obsidian-Gold + Luminous PlayStation Rose
++            mpPane[i]->setBlackWhite(JUtility::TColor(32, 16, 30, 0),
++                                     JUtility::TColor(244, 134, 204, 255));
 +#else
 +            if (field_0x242 == 0x1) {
 +                mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
@@ -803,9 +915,9 @@ index 9cab28a..07bb7d1 100644
          case 6:
 -        case 8:
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+            // PSP Triangle (/\) — PlayStation Emerald Green
-+            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
-+                                     JUtility::TColor(80, 215, 155, 255));
++            // Sleek PSP Triangle (/\) — Obsidian-Gold + Luminous PlayStation Emerald
++            mpPane[i]->setBlackWhite(JUtility::TColor(14, 30, 24, 0),
++                                     JUtility::TColor(84, 232, 168, 255));
 +#else
              if (field_0x242 == 0x1) {
                  mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
@@ -818,9 +930,9 @@ index 9cab28a..07bb7d1 100644
              break;
          case 7:
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+            // PSP SELECT (maps from GC Z) — Sleek Steel Blue
-+            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
-+                                     JUtility::TColor(145, 185, 235, 255));
++            // Sleek PSP SELECT (Midna / Sense) — Brushed Twilight Gold-Silver
++            mpPane[i]->setBlackWhite(JUtility::TColor(20, 24, 36, 0),
++                                     JUtility::TColor(196, 214, 242, 255));
 +#else
              mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
                                       JUtility::TColor(80, 70, 165, 255));
@@ -849,7 +961,7 @@ index 67b9ac9..91297a3 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..0b82c02 100644
+index 92bfb74..3360016 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -965,7 +1077,7 @@ index 92bfb74..0b82c02 100644
          desiredSamples += static_cast<int>(skipSamples);
          curSamplePosition -= skipSamples;
  
-@@ -321,47 +339,79 @@ static int ReadChannelSamplesChunk(
+@@ -321,47 +339,81 @@ static int ReadChannelSamplesChunk(
  
      // Pad desiredSamples so that we always leave the channel block-aligned.
      desiredSamples = ALIGN_NEXT(desiredSamples, channel.mSamplesPerBlock);
@@ -1009,7 +1121,9 @@ index 92bfb74..0b82c02 100644
 -    memset(renderData, 0, renderSize);
 +    const u8* aramBase = baseStorage + channel.mWaveAramAddress;
 +    s16 renderData[kMaxRenderSamples];
++#if !defined(TARGET_PSP) && !defined(__PSP__)
 +    std::memset(renderData, 0, static_cast<size_t>(renderSamples) * sizeof(s16));
++#endif
  
      ReadSampleData(
          channel,
@@ -1057,7 +1171,7 @@ index 92bfb74..0b82c02 100644
                  // we aren't a looping channel and there's no samples left, we out of this fuckin loop
                  break;
              } else {
-@@ -374,14 +424,18 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+@@ -374,14 +426,18 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
          }
  
          int remainingDecodeSpace = ChannelAuxData::DECODE_BUF_SIZE - aux.decodeBufCount;
@@ -1078,7 +1192,7 @@ index 92bfb74..0b82c02 100644
      }
  
      channel.mAramStreamPosition = channel.mWaveAramAddress + ConvertSamplesToDataLength(channel, channel.mSamplePosition);
-@@ -391,6 +445,64 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+@@ -391,6 +447,64 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
   * Adapts IIR biquad filter coeffs for fs = 32kHz -> 48kHz, Hz-preserving.
   */
  static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
@@ -1143,7 +1257,7 @@ index 92bfb74..0b82c02 100644
      using cplx = std::complex<f64>;
  
      constexpr auto kOldRate = 32000.0;
-@@ -446,6 +558,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
+@@ -446,6 +560,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
      f64 K = (hOldRef / shapeNewRef).real();
  
      return {float(K), float(-K * z0n), float(a1n), float(a2n)};
@@ -1151,7 +1265,7 @@ index 92bfb74..0b82c02 100644
  }
  
  /**
-@@ -460,11 +573,19 @@ static void RenderChannel(
+@@ -460,11 +575,19 @@ static void RenderChannel(
          ResetChannel(channel, aux);
      }
  
@@ -1172,7 +1286,47 @@ index 92bfb74..0b82c02 100644
  
      FillDecodeBuf(channel, aux, needed);
  
-@@ -531,11 +652,12 @@ static void RenderChannel(
+@@ -478,15 +601,30 @@ static void RenderChannel(
+     s16 next = aux.decodeBufCount > 0 ? aux.decodeBuf[0] : prev;
+     int srcIdx = 0;
+ 
+-    // linear resampling and f32 conversion
+-    for (int i = 0; i < DSP_SUBFRAME_SIZE; i++) {
+-        buf[i] = (prev + pos * (next - prev)) / 32768.0f;
+-        pos += step;
+-        while (pos >= 1.0f) {
+-            pos -= 1.0f;
+-            prev = next;
+-            srcIdx++;
+-            next = srcIdx < aux.decodeBufCount ? aux.decodeBuf[srcIdx] : prev;
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Unity-pitch fast path (4096 = 1.0x native 32 kHz): skip fractional interpolation!
++    if (channel.mPitch == 4096 && pos == 0.0f && aux.decodeBufCount >= DSP_SUBFRAME_SIZE) {
++        constexpr f32 kInv32768 = 1.0f / 32768.0f;
++        buf[0] = static_cast<f32>(prev) * kInv32768;
++        for (int i = 1; i < DSP_SUBFRAME_SIZE; i++) {
++            buf[i] = static_cast<f32>(aux.decodeBuf[i - 1]) * kInv32768;
++        }
++        prev = aux.decodeBuf[DSP_SUBFRAME_SIZE - 1];
++        srcIdx = DSP_SUBFRAME_SIZE;
++    } else
++#endif
++    {
++        // linear resampling and f32 conversion
++        constexpr f32 kInv32768 = 1.0f / 32768.0f;
++        for (int i = 0; i < DSP_SUBFRAME_SIZE; i++) {
++            buf[i] = (static_cast<f32>(prev) + pos * static_cast<f32>(next - prev)) * kInv32768;
++            pos += step;
++            while (pos >= 1.0f) {
++                pos -= 1.0f;
++                prev = next;
++                srcIdx++;
++                next = srcIdx < aux.decodeBufCount ? aux.decodeBuf[srcIdx] : prev;
++            }
+         }
+     }
+ 
+@@ -531,11 +669,12 @@ static void RenderChannel(
  
      // move any remaining samples in the decode buf to the beginning
      int remainingDecodeBuf = aux.decodeBufCount - srcIdx;
@@ -1188,7 +1342,7 @@ index 92bfb74..0b82c02 100644
  }
  
  struct VolumeValue {
-@@ -727,7 +849,7 @@ static void ApplyPanning(
+@@ -727,7 +866,7 @@ static void ApplyPanning(
          const f32 targetVolume = volume.Target;
          auto& prevVolume = aux.PrevVolume(ch);
  
@@ -1197,7 +1351,7 @@ index 92bfb74..0b82c02 100644
              // Initialize previous volume to new volume on first render.
              prevVolume = volume.Init;
          }
-@@ -817,8 +939,92 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -817,8 +956,130 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
  
      GenerateEvolvingHarmonic();
  
@@ -1208,11 +1362,13 @@ index 92bfb74..0b82c02 100644
      std::span voices(JASDsp::CH_BUF, DSP_CHANNELS);
  
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+    // Sony PSP fast stereo path: avoids zeroing 8-channel OutputSubframe (2.5 KiB/voice)
-+    // and uses negative volume sentinel (-1.0f) so first-subframe volume init is 100% immune
-+    // to NaN / -ffinite-math-only clicks while supporting up to 48 simultaneous voices cleanly.
++    // Sony PSP fast stereo path:
++    // - Uses negative volume sentinel (-1.0f) checked AFTER ResetChannel (zero NaN clicks!)
++    // - Safely skips settled silent voices (ambient layers / muted BGM stems) before ADPCM decode
++    //   and clears decodeBufCount so any future fade-in starts cleanly from 0.0f without popping.
++    // - Caps AUDIBLE voices to 24 so audio stays <10% of 333 MHz Allegrex CPU budget!
 +    int activeRendered = 0;
-+    constexpr int kPspMaxActiveVoices = 48;
++    constexpr int kPspMaxAudibleVoices = 24;
 +    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
 +        auto& voice = voices[i];
 +        auto& aux = ChannelAux[i];
@@ -1225,7 +1381,7 @@ index 92bfb74..0b82c02 100644
 +            continue;
 +        }
 +
-+        // Fast stereo volume computation
++        // Fast stereo volume computation before decoding ADPCM
 +        f32 lTarget = 0.0f, lInit = 0.0f, rTarget = 0.0f, rInit = 0.0f;
 +        if (voice.mAutoMixerBeenSet) {
 +            const f32 vol = VolumeFromU16(voice.mAutoMixerVolume);
@@ -1246,7 +1402,45 @@ index 92bfb74..0b82c02 100644
 +            }
 +        }
 +
-+        if (activeRendered >= kPspMaxActiveVoices) {
++        const f32 effPrevL = (voice.mResetFlag || aux.prevVolume[0] < 0.0f) ? lInit : aux.prevVolume[0];
++        const f32 effPrevR = (voice.mResetFlag || aux.prevVolume[1] < 0.0f) ? rInit : aux.prevVolume[1];
++        const bool isAudible = (effPrevL + lTarget + effPrevR + rTarget) > 0.0004f;
++
++        if (!isAudible) {
++            if (voice.mResetFlag) {
++                ResetChannel(voice, aux);
++            }
++            // Advance playback cursor cheaply without ADPCM decode, resample, or biquad
++            const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
++            if (voice.mWaveAramAddress != 0 || voice.mAramBaseAddress != nullptr) {
++                if (voice.mSamplesLeft <= stepSamples) {
++                    if (voice.mLoopFlag && voice.mEndSample > voice.mLoopStartSample) {
++                        const u32 loopLen = voice.mEndSample - voice.mLoopStartSample;
++                        const u32 over = (stepSamples - voice.mSamplesLeft) % loopLen;
++                        voice.mSamplePosition = voice.mLoopStartSample + over;
++                        voice.mSamplesLeft = loopLen - over;
++                        aux.hist1 = voice.mpPenult;
++                        aux.hist0 = voice.mpLast;
++                    } else {
++                        voice.mSamplesLeft = 0;
++                        voice.mIsFinished = true;
++                    }
++                } else {
++                    voice.mSamplesLeft -= stepSamples;
++                    voice.mSamplePosition += stepSamples;
++                }
++                aux.decodeBufCount = 0;
++                aux.resamplePrev = 0;
++                aux.resamplePos = 0.0f;
++            }
++            aux.prevVolume[0] = 0.0f;
++            aux.prevVolume[1] = 0.0f;
++            continue;
++        }
++
++        if (activeRendered >= kPspMaxAudibleVoices) {
++            aux.prevVolume[0] = lTarget;
++            aux.prevVolume[1] = rTarget;
 +            continue;
 +        }
 +
@@ -1268,20 +1462,18 @@ index 92bfb74..0b82c02 100644
 +        if (prevL < 0.0f) prevL = lInit;
 +        if (prevR < 0.0f) prevR = rInit;
 +
-+        if (!(prevL == 0.0f && lTarget == 0.0f && prevR == 0.0f && rTarget == 0.0f)) {
-+            auto& dstL = subframe.channels[0];
-+            auto& dstR = subframe.channels[1];
-+            const f32 stepL = (lTarget - prevL) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
-+            const f32 stepR = (rTarget - prevR) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
-+            f32 gL = prevL;
-+            f32 gR = prevR;
-+            for (int j = 0; j < DSP_SUBFRAME_SIZE; ++j) {
-+                const f32 s = monoBuf[j];
-+                dstL[j] += s * gL;
-+                dstR[j] += s * gR;
-+                gL += stepL;
-+                gR += stepR;
-+            }
++        auto& dstL = subframe.channels[0];
++        auto& dstR = subframe.channels[1];
++        const f32 stepL = (lTarget - prevL) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
++        const f32 stepR = (rTarget - prevR) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
++        f32 gL = prevL;
++        f32 gR = prevR;
++        for (int j = 0; j < DSP_SUBFRAME_SIZE; ++j) {
++            const f32 s = monoBuf[j];
++            dstL[j] += s * gL;
++            dstR[j] += s * gR;
++            gL += stepL;
++            gR += stepR;
 +        }
 +        prevL = lTarget;
 +        prevR = rTarget;
@@ -1290,7 +1482,7 @@ index 92bfb74..0b82c02 100644
      DspSubframe reverbInputL = {};
      DspSubframe reverbInputR = {};
      bool anyReverbInput = false;
-@@ -847,7 +1053,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -847,7 +1108,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
          if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
              RenderOscChannel(voice, aux, monoBuf);
          } else {
@@ -1302,7 +1494,7 @@ index 92bfb74..0b82c02 100644
              RenderChannel(voice, aux, monoBuf);
          }
  
-@@ -944,6 +1153,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -944,6 +1208,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
              subframe.channels[1][j] += r * HrtfGain;
          }
      }

@@ -105,6 +105,9 @@ struct GxTelemetry {
     uint32_t texTptxHits = 0;
     uint32_t texEvictions = 0;
     uint32_t texRamFallbacks = 0;
+    uint32_t midframeFlushes = 0;
+    uint32_t dlCacheHits = 0;
+    uint32_t dlCacheMisses = 0;
 };
 GxTelemetry g_stats{};
 GxTelemetry g_lastFrameStats{};
@@ -210,7 +213,7 @@ struct TptxIndex {
 };
 TptxIndex g_tptx;
 
-// --- Reclaimable LRU eDRAM / RAM Texture Residency Cache ---
+// --- Flat Fixed-Pool LRU eDRAM / RAM Texture Residency Cache (zero epoch storms, zero mid-frame VRAM stalls!) ---
 struct CachedTexture {
     uint64_t key = 0;
     uint32_t vramOffset = 0xFFFFFFFFu;
@@ -220,18 +223,36 @@ struct CachedTexture {
     uint16_t bufWidth = 0;
     uint8_t pspPsm = GU_PSM_4444;
     uint8_t swizzled = 0;
+    uint8_t occupied = 0;
+    uint32_t gen = 1;
     uint32_t lastUsedFrame = 0;
     uint32_t byteSize = 0;
     float uScale = 1.0f;
     float vScale = 1.0f;
 };
 
-constexpr size_t kMaxCachedTextures = 768;
-constexpr uint32_t kMaxTexRamBytes = 2u * 1024u * 1024u; // Strict 2 MiB cap for swizzled RAM texture fallback tier
+constexpr uint16_t kTexPoolCapacity = 1536;
+constexpr uint16_t kInvalidTexSlot = 0xFFFFu;
+constexpr uint32_t kMaxTexRamBytes = 3u * 1024u * 1024u; // 3 MiB swizzled RAM texture spillover tier (GE DMAs directly!)
 uint32_t g_texRamBytesUsed = 0;
-uint32_t g_texCacheEpoch = 1;
-std::unordered_map<uint64_t, CachedTexture> g_texCache;
+CachedTexture g_texPool[kTexPoolCapacity]{};
+uint16_t g_texFreeList[kTexPoolCapacity]{};
+uint16_t g_texFreeCount = 0;
+bool g_texPoolInitDone = false;
+std::unordered_map<uint64_t, uint16_t> g_texKeyToPool;
 std::vector<uint8_t> g_texDecodeScratch;
+
+static void init_tex_pool() {
+    if (g_texPoolInitDone) return;
+    g_texPoolInitDone = true;
+    g_texFreeCount = kTexPoolCapacity;
+    for (uint16_t i = 0; i < kTexPoolCapacity; ++i) {
+        g_texPool[i].occupied = 0;
+        g_texPool[i].gen = 1;
+        g_texFreeList[i] = static_cast<uint16_t>(kTexPoolCapacity - 1u - i);
+    }
+    g_texKeyToPool.reserve(2048);
+}
 
 // Ring of uncaptured EFB/shadow/minimap GXCopyTex targets so they render cleanly (never raw heap static!)
 constexpr size_t kMaxEfbCopyPtrs = 64;
@@ -272,82 +293,129 @@ static inline bool is_valid_gu_dim(uint16_t v) {
     return v >= 8 && v <= 512 && ((v & (v - 1)) == 0);
 }
 
-bool evict_lru_vram_texture() {
-    uint64_t oldestKey = 0;
-    uint32_t oldestFrame = 0xFFFFFFFFu;
-    for (const auto& kv : g_texCache) {
-        if (kv.second.vramOffset != 0xFFFFFFFFu && kv.second.lastUsedFrame < oldestFrame) {
-            oldestFrame = kv.second.lastUsedFrame;
-            oldestKey = kv.first;
-        }
-    }
-    if (oldestKey == 0) return false;
-    auto it = g_texCache.find(oldestKey);
-    if (it == g_texCache.end()) return false;
-    // CRITICAL (matching oot-PSP gfx_scegu_sync_texture_cache): never overwrite VRAM/free RAM
-    // referenced by an in-flight GE draw in the current frame without syncing GE first!
-    if (it->second.lastUsedFrame == g_stats.frameIndex) {
+static void release_tex_pool_slot(uint16_t idx, bool countEviction) {
+    if (idx >= kTexPoolCapacity) return;
+    auto& ct = g_texPool[idx];
+    if (!ct.occupied) return;
+    // Only sync GE if this slot was referenced in the active in-flight frame.
+    if (ct.lastUsedFrame == g_stats.frameIndex) {
         flush_ge_list_midframe();
     }
-    tp_rust_vram_free(it->second.vramOffset);
-    if (it->second.ramPtr) {
-        g_texRamBytesUsed = (g_texRamBytesUsed >= it->second.byteSize) ? (g_texRamBytesUsed - it->second.byteSize) : 0;
-        std::free(it->second.ramPtr);
+    if (ct.vramOffset != 0xFFFFFFFFu) {
+        tp_rust_vram_free(ct.vramOffset);
+        ct.vramOffset = 0xFFFFFFFFu;
     }
-    g_texCache.erase(it);
-    ++g_texCacheEpoch;
-    ++g_stats.texEvictions;
+    if (ct.ramPtr) {
+        g_texRamBytesUsed = (g_texRamBytesUsed >= ct.byteSize) ? (g_texRamBytesUsed - ct.byteSize) : 0u;
+        std::free(ct.ramPtr);
+        ct.ramPtr = nullptr;
+    }
+    g_texKeyToPool.erase(ct.key);
+    const uint32_t nextGen = (ct.gen + 1u) ? (ct.gen + 1u) : 1u;
+    ct = CachedTexture{};
+    ct.gen = nextGen; // Per-slot generation invalidates ONLY memo entries targeting this slot!
+    ct.occupied = 0;
+    g_texFreeList[g_texFreeCount++] = idx;
+    if (countEviction) ++g_stats.texEvictions;
+}
+
+static bool evict_lru_vram_texture() {
+    // HARD INVARIANT: Never evict any VRAM texture used within the last 4 frames!
+    // When eDRAM holds an active scene, spill cleanly to the 3 MiB swizzled RAM tier
+    // instead of thrashing eDRAM and stalling the GE with mid-frame sceGuSync() flushes.
+    uint16_t oldestIdx = kInvalidTexSlot;
+    uint32_t oldestFrame = 0xFFFFFFFFu;
+    const uint32_t curFrame = g_stats.frameIndex;
+    if (curFrame <= 4u) return false;
+    const uint32_t cutoff = curFrame - 4u;
+    for (uint16_t i = 0; i < kTexPoolCapacity; ++i) {
+        const auto& ct = g_texPool[i];
+        if (ct.occupied && ct.vramOffset != 0xFFFFFFFFu &&
+            ct.lastUsedFrame < cutoff && ct.lastUsedFrame < oldestFrame) {
+            oldestFrame = ct.lastUsedFrame;
+            oldestIdx = i;
+        }
+    }
+    if (oldestIdx == kInvalidTexSlot) return false;
+    release_tex_pool_slot(oldestIdx, true);
     return true;
 }
 
-bool evict_lru_ram_texture() {
-    uint64_t oldestKey = 0;
-    uint32_t oldestFrame = 0xFFFFFFFFu;
-    for (const auto& kv : g_texCache) {
-        if (kv.second.ramPtr != nullptr && kv.second.lastUsedFrame < oldestFrame) {
-            oldestFrame = kv.second.lastUsedFrame;
-            oldestKey = kv.first;
+static bool evict_lru_ram_texture() {
+    uint16_t oldestIdle = kInvalidTexSlot;
+    uint32_t oldestIdleFrame = 0xFFFFFFFFu;
+    uint16_t oldestPrior = kInvalidTexSlot;
+    uint32_t oldestPriorFrame = 0xFFFFFFFFu;
+    uint16_t oldestAny = kInvalidTexSlot;
+    uint32_t oldestAnyFrame = 0xFFFFFFFFu;
+    const uint32_t curFrame = g_stats.frameIndex;
+    const uint32_t idleCutoff = (curFrame > 2u) ? (curFrame - 2u) : 0u;
+    for (uint16_t i = 0; i < kTexPoolCapacity; ++i) {
+        const auto& ct = g_texPool[i];
+        if (!ct.occupied || ct.ramPtr == nullptr) continue;
+        if (ct.lastUsedFrame < idleCutoff) {
+            if (ct.lastUsedFrame < oldestIdleFrame) {
+                oldestIdleFrame = ct.lastUsedFrame;
+                oldestIdle = i;
+            }
+        } else if (ct.lastUsedFrame < curFrame) {
+            if (ct.lastUsedFrame < oldestPriorFrame) {
+                oldestPriorFrame = ct.lastUsedFrame;
+                oldestPrior = i;
+            }
+        } else if (ct.lastUsedFrame < oldestAnyFrame) {
+            oldestAnyFrame = ct.lastUsedFrame;
+            oldestAny = i;
         }
     }
-    if (oldestKey == 0) return false;
-    auto it = g_texCache.find(oldestKey);
-    if (it == g_texCache.end()) return false;
-    if (it->second.lastUsedFrame == g_stats.frameIndex) {
-        flush_ge_list_midframe();
-    }
-    g_texRamBytesUsed = (g_texRamBytesUsed >= it->second.byteSize) ? (g_texRamBytesUsed - it->second.byteSize) : 0;
-    std::free(it->second.ramPtr);
-    g_texCache.erase(it);
-    ++g_texCacheEpoch;
-    ++g_stats.texEvictions;
+    const uint16_t victim = (oldestIdle != kInvalidTexSlot) ? oldestIdle
+                          : ((oldestPrior != kInvalidTexSlot) ? oldestPrior : oldestAny);
+    if (victim == kInvalidTexSlot) return false;
+    release_tex_pool_slot(victim, true);
     return true;
 }
 
-void evict_lru_any_texture() {
-    uint64_t oldestKey = 0;
-    uint32_t oldestFrame = 0xFFFFFFFFu;
-    for (const auto& kv : g_texCache) {
-        if (kv.second.lastUsedFrame < oldestFrame) {
-            oldestFrame = kv.second.lastUsedFrame;
-            oldestKey = kv.first;
+static void evict_lru_any_texture() {
+    uint16_t oldestIdle = kInvalidTexSlot;
+    uint32_t oldestIdleFrame = 0xFFFFFFFFu;
+    uint16_t oldestPrior = kInvalidTexSlot;
+    uint32_t oldestPriorFrame = 0xFFFFFFFFu;
+    uint16_t oldestAny = kInvalidTexSlot;
+    uint32_t oldestAnyFrame = 0xFFFFFFFFu;
+    const uint32_t curFrame = g_stats.frameIndex;
+    const uint32_t idleCutoff = (curFrame > 2u) ? (curFrame - 2u) : 0u;
+    for (uint16_t i = 0; i < kTexPoolCapacity; ++i) {
+        const auto& ct = g_texPool[i];
+        if (!ct.occupied) continue;
+        if (ct.lastUsedFrame < idleCutoff) {
+            if (ct.lastUsedFrame < oldestIdleFrame) {
+                oldestIdleFrame = ct.lastUsedFrame;
+                oldestIdle = i;
+            }
+        } else if (ct.lastUsedFrame < curFrame) {
+            if (ct.lastUsedFrame < oldestPriorFrame) {
+                oldestPriorFrame = ct.lastUsedFrame;
+                oldestPrior = i;
+            }
+        } else if (ct.lastUsedFrame < oldestAnyFrame) {
+            oldestAnyFrame = ct.lastUsedFrame;
+            oldestAny = i;
         }
     }
-    if (oldestKey != 0) {
-        auto it = g_texCache.find(oldestKey);
-        if (it != g_texCache.end()) {
-            if (it->second.lastUsedFrame == g_stats.frameIndex) {
-                flush_ge_list_midframe();
-            }
-            if (it->second.vramOffset != 0xFFFFFFFFu) tp_rust_vram_free(it->second.vramOffset);
-            if (it->second.ramPtr) {
-                g_texRamBytesUsed = (g_texRamBytesUsed >= it->second.byteSize) ? (g_texRamBytesUsed - it->second.byteSize) : 0;
-                std::free(it->second.ramPtr);
-            }
-            g_texCache.erase(it);
-            ++g_texCacheEpoch;
-            ++g_stats.texEvictions;
-        }
+    const uint16_t victim = (oldestIdle != kInvalidTexSlot) ? oldestIdle
+                          : ((oldestPrior != kInvalidTexSlot) ? oldestPrior : oldestAny);
+    if (victim != kInvalidTexSlot) {
+        release_tex_pool_slot(victim, true);
     }
+}
+
+static uint16_t alloc_tex_pool_slot() {
+    if (!g_texPoolInitDone) init_tex_pool();
+    if (g_texFreeCount == 0) {
+        evict_lru_any_texture();
+    }
+    if (g_texFreeCount == 0) return kInvalidTexSlot;
+    return g_texFreeList[--g_texFreeCount];
 }
 
 // --- GX Pipeline State ---
@@ -447,10 +515,9 @@ struct GxState {
     GxAttrFmt vtxFmt[GX_MAX_VTXFMT][GX_VA_MAX_ATTR]{};
     GxVtxArray arrays[GX_VA_MAX_ATTR]{};
 
-    // Active GXBegin / GXEnd batch
+    // Active GXBegin / GXEnd batch (uses static aligned g_immVerts[4096] — zero heap reallocs!)
     GXPrimitive activePrim = GX_TRIANGLES;
     GXVtxFmt activeFmt = GX_VTXFMT0;
-    std::vector<PspVertex> batchVerts;
     PspVertex curVert{};
     bool hasCurPos = false;
     bool batchHasPerVertColor = false;
@@ -523,6 +590,10 @@ struct GxState {
 };
 
 GxState g_gx{};
+
+constexpr size_t kImmVertsCap = 4096;
+alignas(16) PspVertex g_immVerts[kImmVertsCap];
+size_t g_immVertCount = 0;
 
 static inline uint32_t pack_abgr(u8 r, u8 g, u8 b, u8 a) {
     return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
@@ -951,13 +1022,16 @@ struct TexHashMemoEntry {
     uint32_t wMid = 0;
     uint32_t wEnd = 0;
     uint64_t hash = 0;
-    uint32_t epoch = 0;
-    CachedTexture* cached = nullptr;
+    uint16_t poolIdx = kInvalidTexSlot;
+    uint32_t poolGen = 0;
 };
 TexHashMemoEntry g_texHashMemo[kTexMemoSets][2]{};
 uint8_t g_texHashMemoLru[kTexMemoSets]{};
 
-static inline TexHashMemoEntry& lookup_tex_memo(const GxTexSlot& slot, uint32_t sz, bool& outHit) {
+static inline TexHashMemoEntry& lookup_tex_memo(const GxTexSlot& slot, uint32_t sz, bool& outHit,
+                                                uint16_t& outStalePoolIdx, uint32_t& outStalePoolGen) {
+    outStalePoolIdx = kInvalidTexSlot;
+    outStalePoolGen = 0;
     const auto* bytes = static_cast<const uint8_t*>(slot.data);
     uint32_t w0 = 0, wMid = 0, wEnd = 0;
     if (sz >= 4) {
@@ -967,13 +1041,19 @@ static inline TexHashMemoEntry& lookup_tex_memo(const GxTexSlot& slot, uint32_t 
     }
     const uintptr_t p = reinterpret_cast<uintptr_t>(slot.data);
     const size_t set = ((p >> 5) ^ (p >> 15)) & (kTexMemoSets - 1u);
+    int mutatedWay = -1;
     for (int way = 0; way < 2; ++way) {
         auto& m = g_texHashMemo[set][way];
         if (m.data == slot.data && m.width == slot.width && m.height == slot.height &&
-            m.fmt == static_cast<u8>(slot.fmt) && m.w0 == w0 && m.wMid == wMid && m.wEnd == wEnd) {
-            g_texHashMemoLru[set] = static_cast<uint8_t>(way ^ 1);
-            outHit = true;
-            return m;
+            m.fmt == static_cast<u8>(slot.fmt)) {
+            if (m.w0 == w0 && m.wMid == wMid && m.wEnd == wEnd) {
+                g_texHashMemoLru[set] = static_cast<uint8_t>(way ^ 1);
+                outHit = true;
+                return m;
+            }
+            mutatedWay = way;
+            outStalePoolIdx = m.poolIdx;
+            outStalePoolGen = m.poolGen;
         }
     }
 
@@ -985,11 +1065,11 @@ static inline TexHashMemoEntry& lookup_tex_memo(const GxTexSlot& slot, uint32_t 
          static_cast<uint64_t>(sz);
     h *= 0x100000001b3ULL;
 
-    const int victim = g_texHashMemoLru[set] & 1;
+    const int victim = (mutatedWay >= 0) ? mutatedWay : (g_texHashMemoLru[set] & 1);
     g_texHashMemoLru[set] = static_cast<uint8_t>(victim ^ 1);
     auto& m = g_texHashMemo[set][victim];
     m = TexHashMemoEntry{slot.data, slot.width, slot.height, static_cast<u8>(slot.fmt),
-                         w0, wMid, wEnd, h, 0, nullptr};
+                         w0, wMid, wEnd, h, kInvalidTexSlot, 0};
     outHit = false;
     return m;
 }
@@ -1021,71 +1101,91 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     if (srcTexBytes == 0 || !is_valid_psp_ptr(slot.data, srcTexBytes)) return nullptr;
 
     bool memoHit = false;
-    TexHashMemoEntry& memo = lookup_tex_memo(slot, srcTexBytes, memoHit);
-    if (memoHit && memo.epoch == g_texCacheEpoch && memo.cached != nullptr) {
-        memo.cached->lastUsedFrame = g_stats.frameIndex;
-        ++g_stats.texCacheHits;
-        return memo.cached;
+    uint16_t stalePoolIdx = kInvalidTexSlot;
+    uint32_t stalePoolGen = 0;
+    TexHashMemoEntry& memo = lookup_tex_memo(slot, srcTexBytes, memoHit, stalePoolIdx, stalePoolGen);
+    if (memoHit && memo.poolIdx < kTexPoolCapacity) {
+        auto& ct = g_texPool[memo.poolIdx];
+        if (ct.occupied && ct.gen == memo.poolGen) {
+            ct.lastUsedFrame = g_stats.frameIndex;
+            ++g_stats.texCacheHits;
+            return &ct;
+        }
     }
 
     const uint64_t key = memo.hash;
-    auto it = g_texCache.find(key);
-    if (it != g_texCache.end()) {
-        it->second.lastUsedFrame = g_stats.frameIndex;
-        memo.cached = &it->second;
-        memo.epoch = g_texCacheEpoch;
-        ++g_stats.texCacheHits;
-        return &it->second;
+    auto it = g_texKeyToPool.find(key);
+    if (it != g_texKeyToPool.end() && it->second < kTexPoolCapacity) {
+        auto& ct = g_texPool[it->second];
+        if (ct.occupied) {
+            ct.lastUsedFrame = g_stats.frameIndex;
+            memo.poolIdx = it->second;
+            memo.poolGen = ct.gen;
+            ++g_stats.texCacheHits;
+            return &ct;
+        }
     }
     ++g_stats.texCacheMisses;
 
-    if (g_texCache.size() >= kMaxCachedTextures) {
-        evict_lru_any_texture();
+    // If a dynamic texture buffer was updated in-place and its prior version is no longer
+    // referenced this frame, recycle its pool/VRAM/RAM slot immediately to prevent leakage.
+    if (stalePoolIdx < kTexPoolCapacity) {
+        auto& oldCt = g_texPool[stalePoolIdx];
+        if (oldCt.occupied && oldCt.gen == stalePoolGen && oldCt.lastUsedFrame < g_stats.frameIndex) {
+            release_tex_pool_slot(stalePoolIdx, false);
+        }
     }
-
-    CachedTexture ct{};
-    ct.key = key;
-    ct.lastUsedFrame = g_stats.frameIndex;
 
     // 1) Fast path: O(1) lookup in pre-converted & downscaled TPTX sidecar cache
     if (const TptxEntry* pre = g_tptx.find(key)) {
         if (is_valid_gu_dim(pre->width) && is_valid_gu_dim(pre->height) && pre->data_size > 0) {
-            ct.width = pre->width;
-            ct.height = pre->height;
-            ct.bufWidth = pre->width;
-            // Auto-repair legacy v0.5.2 TPTX entries where GU_PSM_DXT1 was written as 6 (GU_PSM_T16)
-            ct.pspPsm = (pre->psp_psm == 6u) ? GU_PSM_DXT1 : pre->psp_psm;
-            ct.swizzled = pre->swizzled;
-            ct.byteSize = pre->data_size;
+            const uint16_t poolIdx = alloc_tex_pool_slot();
+            if (poolIdx != kInvalidTexSlot) {
+                auto& ct = g_texPool[poolIdx];
+                const uint32_t savedGen = ct.gen;
+                ct = CachedTexture{};
+                ct.gen = savedGen;
+                ct.key = key;
+                ct.lastUsedFrame = g_stats.frameIndex;
+                ct.width = pre->width;
+                ct.height = pre->height;
+                ct.bufWidth = pre->width;
+                // Auto-repair legacy v0.5.2 TPTX entries where GU_PSM_DXT1 was written as 6 (GU_PSM_T16)
+                ct.pspPsm = (pre->psp_psm == 6u) ? GU_PSM_DXT1 : pre->psp_psm;
+                ct.swizzled = pre->swizzled;
+                ct.byteSize = pre->data_size;
 
-            const uint32_t vramOff = alloc_tex_vram_with_evict(ct.byteSize);
-            void* dst = nullptr;
-            if (vramOff != 0xFFFFFFFFu) {
-                ct.vramOffset = vramOff;
-                dst = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) + vramOff);
-            } else {
-                dst = alloc_tex_ram_capped(ct.byteSize);
-                if (dst) {
-                    ct.ramPtr = dst;
-                    ++g_stats.texRamFallbacks;
+                const uint32_t vramOff = alloc_tex_vram_with_evict(ct.byteSize);
+                void* dst = nullptr;
+                if (vramOff != 0xFFFFFFFFu) {
+                    ct.vramOffset = vramOff;
+                    dst = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) + vramOff);
+                } else {
+                    dst = alloc_tex_ram_capped(ct.byteSize);
+                    if (dst) {
+                        ct.ramPtr = dst;
+                        ++g_stats.texRamFallbacks;
+                    }
                 }
+                if (dst && g_tptx.read_bytes(*pre, dst)) {
+                    if (ct.ramPtr) DCFlushRange(ct.ramPtr, ct.byteSize);
+                    ct.occupied = 1;
+                    g_texKeyToPool[key] = poolIdx;
+                    memo.poolIdx = poolIdx;
+                    memo.poolGen = ct.gen;
+                    ++g_stats.texTptxHits;
+                    return &ct;
+                }
+                if (ct.vramOffset != 0xFFFFFFFFu) tp_rust_vram_free(ct.vramOffset);
+                if (ct.ramPtr) {
+                    g_texRamBytesUsed = (g_texRamBytesUsed >= ct.byteSize) ? (g_texRamBytesUsed - ct.byteSize) : 0u;
+                    std::free(ct.ramPtr);
+                }
+                ct = CachedTexture{};
+                ct.gen = savedGen;
+                ct.occupied = 0;
+                g_texFreeList[g_texFreeCount++] = poolIdx;
             }
-            if (dst && g_tptx.read_bytes(*pre, dst)) {
-                if (ct.ramPtr) DCFlushRange(ct.ramPtr, ct.byteSize);
-                ++g_stats.texTptxHits;
-                auto [ins, _] = g_texCache.emplace(key, ct);
-                memo.cached = &ins->second;
-                memo.epoch = g_texCacheEpoch;
-                return &ins->second;
-            }
-            if (ct.vramOffset != 0xFFFFFFFFu) tp_rust_vram_free(ct.vramOffset);
-            if (ct.ramPtr) {
-                g_texRamBytesUsed = (g_texRamBytesUsed >= ct.byteSize) ? (g_texRamBytesUsed - ct.byteSize) : 0;
-                std::free(ct.ramPtr);
-            }
-            ct = CachedTexture{};
-            ct.key = key;
-            ct.lastUsedFrame = g_stats.frameIndex;
         }
     }
 
@@ -1142,8 +1242,17 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
         }
     }
 
+    const uint16_t poolIdx = alloc_tex_pool_slot();
+    if (poolIdx == kInvalidTexSlot) return nullptr;
+
     const bool doSwizzle = (dstPsm != GU_PSM_DXT1) && (rowBytes >= 16) && (ph >= 8) &&
                            ((rowBytes & 15u) == 0u) && ((ph & 7u) == 0u);
+    auto& ct = g_texPool[poolIdx];
+    const uint32_t savedGen = ct.gen;
+    ct = CachedTexture{};
+    ct.gen = savedGen;
+    ct.key = key;
+    ct.lastUsedFrame = g_stats.frameIndex;
     ct.width = pw;
     ct.height = ph;
     ct.bufWidth = pw;
@@ -1161,7 +1270,13 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
         dstPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) + vramOff);
     } else {
         dstPtr = alloc_tex_ram_capped(outBytes);
-        if (!dstPtr) return nullptr;
+        if (!dstPtr) {
+            ct = CachedTexture{};
+            ct.gen = savedGen;
+            ct.occupied = 0;
+            g_texFreeList[g_texFreeCount++] = poolIdx;
+            return nullptr;
+        }
         ct.ramPtr = dstPtr;
         ++g_stats.texRamFallbacks;
     }
@@ -1175,10 +1290,11 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
         DCFlushRange(ct.ramPtr, outBytes);
     }
 
-    auto [ins, _] = g_texCache.emplace(key, ct);
-    memo.cached = &ins->second;
-    memo.epoch = g_texCacheEpoch;
-    return &ins->second;
+    ct.occupied = 1;
+    g_texKeyToPool[key] = poolIdx;
+    memo.poolIdx = poolIdx;
+    memo.poolGen = ct.gen;
+    return &ct;
 }
 
 // Select the primary diffuse albedo texture map & UV channel across active TEV stages.
@@ -1443,6 +1559,7 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
 
 void flush_ge_list_midframe() {
     if (!g_gx.frameActive) return;
+    ++g_stats.midframeFlushes;
     sceGuFinish();
     sceGuSync(0, 0);
     g_geListIdx ^= 1;
@@ -1470,13 +1587,13 @@ static inline void ensure_ge_list_space(size_t neededBytes) {
     }
 }
 
-void flush_psp_vertices(GXPrimitive prim, const std::vector<PspVertex>& verts, bool identityModelMtx,
+void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCount, bool identityModelMtx,
                         int mapIdx, int texCoordIdx, const TevEvalResult& tev, uint32_t texEnvColor) {
-    if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || verts.empty()) return;
+    if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || !verts || vertCount == 0) return;
 
     if (prim == GX_QUADS) {
         // Zero-allocation direct-to-GE quad expansion in safe chunks
-        const size_t totalQuads = verts.size() / 4u;
+        const size_t totalQuads = vertCount / 4u;
         if (totalQuads == 0) return;
         size_t qOff = 0;
         while (qOff < totalQuads) {
@@ -1519,8 +1636,8 @@ void flush_psp_vertices(GXPrimitive prim, const std::vector<PspVertex>& verts, b
     }
 
     // Chunk massive GX_TRIANGLES batches (e.g. d_grass.inc) safely so nothing ever overflows GE list
-    if (prim == GX_TRIANGLES && verts.size() > 3072u) {
-        const size_t total = (verts.size() / 3u) * 3u;
+    if (prim == GX_TRIANGLES && vertCount > 3072u) {
+        const size_t total = (vertCount / 3u) * 3u;
         size_t off = 0;
         while (off < total) {
             const size_t chunk = std::min<size_t>(total - off, 3072u);
@@ -1529,7 +1646,7 @@ void flush_psp_vertices(GXPrimitive prim, const std::vector<PspVertex>& verts, b
             if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor)) return;
             void* mem = sceGuGetMemory(static_cast<int>(vtxBytes));
             if (!mem) return;
-            tp_rust_memcpy_vfpu(mem, verts.data() + off, static_cast<uint32_t>(vtxBytes));
+            tp_rust_memcpy_vfpu(mem, verts + off, static_cast<uint32_t>(vtxBytes));
             sceGuDrawArray(GU_TRIANGLES,
                            GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
                            static_cast<int>(chunk), nullptr, mem);
@@ -1540,27 +1657,59 @@ void flush_psp_vertices(GXPrimitive prim, const std::vector<PspVertex>& verts, b
         return;
     }
 
-    const size_t count = verts.size();
-    const size_t vtxBytes = count * sizeof(PspVertex);
+    const size_t vtxBytes = vertCount * sizeof(PspVertex);
     if (vtxBytes > kGeListBytes - 32768u) return;
     ensure_ge_list_space(vtxBytes + 2048u);
     if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor)) return;
 
     void* mem = sceGuGetMemory(static_cast<int>(vtxBytes));
     if (!mem) return;
-    tp_rust_memcpy_vfpu(mem, verts.data(), static_cast<uint32_t>(vtxBytes));
+    tp_rust_memcpy_vfpu(mem, verts, static_cast<uint32_t>(vtxBytes));
     sceGuDrawArray(guPrim,
                    GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
-                   static_cast<int>(count), nullptr, mem);
+                   static_cast<int>(vertCount), nullptr, mem);
     ++g_stats.drawCalls;
-    g_stats.vertices += static_cast<uint32_t>(count);
+    g_stats.vertices += static_cast<uint32_t>(vertCount);
 }
 
-void push_pending_vertex_if_ready() {
-    if (g_gx.hasCurPos) {
-        g_gx.batchVerts.push_back(g_gx.curVert);
-        g_gx.hasCurPos = false;
+static void flush_current_imm_batch() {
+    if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || g_immVertCount == 0) {
+        g_immVertCount = 0;
+        return;
     }
+    int texCoordIdx = 0;
+    bool skippedEfb = false;
+    const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb);
+    if (skippedEfb && mapIdx < 0) {
+        g_immVertCount = 0;
+        return;
+    }
+    const TevEvalResult& tev = get_cached_tev_state(mapIdx);
+    const uint32_t envClr = tev.useBlendTfx
+                                ? compute_blend_env_color(tev, g_immVerts[0].color, g_gx.batchHasPerVertColor)
+                                : 0x00FFFFFFu;
+    if (!(tev.isIdentityMod && g_gx.batchHasPerVertColor)) {
+        for (size_t i = 0; i < g_immVertCount; ++i) {
+            g_immVerts[i].color = transform_vertex_color(tev, g_immVerts[i].color, g_gx.batchHasPerVertColor);
+        }
+    }
+    flush_psp_vertices(g_gx.activePrim, g_immVerts, g_immVertCount, false, mapIdx, texCoordIdx, tev, envClr);
+    g_immVertCount = 0;
+}
+
+static inline void push_pending_vertex_if_ready() {
+    if (!g_gx.hasCurPos) return;
+    g_gx.hasCurPos = false;
+    const size_t flushLimit = (g_gx.activePrim == GX_TRIANGLES) ? 4095u : kImmVertsCap;
+    if (g_immVertCount >= flushLimit) {
+        if (g_gx.activePrim == GX_TRIANGLES || g_gx.activePrim == GX_QUADS ||
+            g_gx.activePrim == GX_LINES || g_gx.activePrim == GX_POINTS) {
+            flush_current_imm_batch();
+        } else {
+            return;
+        }
+    }
+    g_immVerts[g_immVertCount++] = g_gx.curVert;
 }
 
 void read_indexed_pos(u16 idx, GXVtxFmt fmtIdx, float& x, float& y, float& z) {
@@ -2180,6 +2329,19 @@ static inline void decode_pos_cached(const DlVtxCache& c, u32 idx, float& x, flo
             x = sx * c.posScale; y = sy * c.posScale; z = sz * c.posScale;
             return;
         }
+    } else {
+        if (c.posType == GX_F32) {
+            x = read_be_f32(p);
+            y = read_be_f32(p + 4);
+            z = (c.posComps == 3) ? read_be_f32(p + 8) : 0.0f;
+            return;
+        }
+        if (c.posType == GX_S16) {
+            x = static_cast<int16_t>(read_be16(p)) * c.posScale;
+            y = static_cast<int16_t>(read_be16(p + 2)) * c.posScale;
+            z = (c.posComps == 3) ? (static_cast<int16_t>(read_be16(p + 4)) * c.posScale) : 0.0f;
+            return;
+        }
     }
     read_indexed_pos(static_cast<u16>(idx), c.fmt, x, y, z);
 }
@@ -2207,6 +2369,22 @@ static inline void decode_uv_cached(const DlVtxCache& c, u32 idx, float& u, floa
             u = su * c.uvScale; v = sv * c.uvScale;
             return;
         }
+    } else {
+        if (c.uvType == GX_S16) {
+            u = static_cast<int16_t>(read_be16(p)) * c.uvScale;
+            v = (c.uvComps == 2) ? (static_cast<int16_t>(read_be16(p + 2)) * c.uvScale) : 0.0f;
+            return;
+        }
+        if (c.uvType == GX_F32) {
+            u = read_be_f32(p);
+            v = (c.uvComps == 2) ? read_be_f32(p + 4) : 0.0f;
+            return;
+        }
+        if (c.uvType == GX_U16) {
+            u = static_cast<uint16_t>(read_be16(p)) * c.uvScale;
+            v = (c.uvComps == 2) ? (static_cast<uint16_t>(read_be16(p + 2)) * c.uvScale) : 0.0f;
+            return;
+        }
     }
     read_indexed_uv(static_cast<u16>(idx), c.fmt, static_cast<GXAttr>(c.targetTc), u, v);
 }
@@ -2230,6 +2408,23 @@ static inline void decode_nrm_cached(const DlVtxCache& c, u32 idx, float& nx, fl
             nz = static_cast<int8_t>(p[2]) * c.nrmScale;
             return;
         }
+    } else {
+        if (c.nrmType == GX_S16) {
+            nx = static_cast<int16_t>(read_be16(p)) * c.nrmScale;
+            ny = static_cast<int16_t>(read_be16(p + 2)) * c.nrmScale;
+            nz = static_cast<int16_t>(read_be16(p + 4)) * c.nrmScale;
+            return;
+        }
+        if (c.nrmType == GX_S8) {
+            nx = static_cast<int8_t>(p[0]) * c.nrmScale;
+            ny = static_cast<int8_t>(p[1]) * c.nrmScale;
+            nz = static_cast<int8_t>(p[2]) * c.nrmScale;
+            return;
+        }
+        if (c.nrmType == GX_F32) {
+            nx = read_be_f32(p); ny = read_be_f32(p + 4); nz = read_be_f32(p + 8);
+            return;
+        }
     }
     read_indexed_nrm(static_cast<u16>(idx), c.fmt, nx, ny, nz);
 }
@@ -2249,7 +2444,10 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
     u32 vtxMtxSlot = g_gx.curPosMtx % 10u;
 
     if (c.pnMtxDesc == GX_DIRECT && p < end) {
-        vtxMtxSlot = ((*p++) / 3u) % 10u;
+        const u32 rawIdx = *p++;
+        // Exact (rawIdx / 3) % 10 without two 35-cycle MIPS divu stalls!
+        vtxMtxSlot = (rawIdx * 171u) >> 9;
+        if (vtxMtxSlot >= 10u) vtxMtxSlot %= 10u;
     }
     if (c.texMtxSkipBytes && p + c.texMtxSkipBytes <= end) {
         p += c.texMtxSkipBytes;
@@ -2406,7 +2604,163 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
     }
 }
 
-// --- Flat O(1) 2-Way Set-Associative Static J3D Vertex Buffer Cache (zero pointer chasing, zero modulo!) ---
+// Specialized tight batch decoder for the 95%+ common Twilight Princess J3D vertex stream:
+// INDEX16 POS + optional DIRECT PNMTXIDX + optional INDEX16 NRM + optional single INDEX16 TEX0
+// (eliminates per-vertex bounds checks, descriptor branches, and MIPS divu stalls for skinned & static meshes!)
+static u16 decode_dl_vertices_batch(const u8*& p, const u8* end, u16 vcount,
+                                    const DlVtxCache& c, PspVertex* dst) {
+    const bool hasUv = c.onlySingleTex0 && (c.uvBase != nullptr);
+    if (c.posDesc == GX_INDEX16 && c.posBase != nullptr && c.posComps == 3 &&
+        c.clr0Desc == GX_NONE && c.clr1Desc == GX_NONE && c.texMtxSkipBytes == 0 &&
+        (c.nrmDesc == GX_NONE || c.nrmDesc == GX_INDEX16) &&
+        (c.texActiveMask == 0 || (c.onlySingleTex0 && c.texDesc[0] == GX_INDEX16)) &&
+        (!hasUv || c.uvComps == 2)) {
+        const bool hasPnMtx = (c.pnMtxDesc == GX_DIRECT);
+        const bool hasNrm = (c.nrmDesc == GX_INDEX16);
+        const bool skipUv = c.onlySingleTex0 && (c.uvBase == nullptr);
+        const size_t stride = (hasPnMtx ? 1u : 0u) + 2u + (hasNrm ? 2u : 0u) + (c.onlySingleTex0 ? 2u : 0u);
+        const size_t avail = static_cast<size_t>(end - p) / stride;
+        const u16 n = (static_cast<size_t>(vcount) <= avail) ? vcount : static_cast<u16>(avail);
+
+        const u8* cur = p;
+        const u8* const posBase = c.posBase;
+        const u32 posStride = c.posStride;
+        const float posScale = c.posScale;
+        const u8* const uvBase = c.uvBase;
+        const u32 uvStride = c.uvStride;
+        const float uvScale = c.uvScale;
+        const uint32_t defClr = c.defaultClr;
+        const uint32_t defR = defClr & 0xFFu;
+        const uint32_t defG = (defClr >> 8) & 0xFFu;
+        const uint32_t defB = (defClr >> 16) & 0xFFu;
+        const uint32_t defA = defClr & 0xFF000000u;
+        const bool doHemi = hasNrm && c.doHemisphere;
+        const bool doSkin = c.perVertMtx;
+        const u32 fallbackSlot = g_gx.curPosMtx % 10u;
+
+        const int posMode = (c.posType == GX_F32) ? (c.posLE ? 0 : 1)
+                          : ((c.posType == GX_S16) ? (c.posLE ? 2 : 3) : 4);
+        const int uvMode = !hasUv ? -1
+                         : ((c.uvType == GX_S16) ? (c.uvLE ? 0 : 1)
+                         : ((c.uvType == GX_F32) ? (c.uvLE ? 2 : 3)
+                         : ((c.uvType == GX_U16) ? (c.uvLE ? 4 : 5) : 6)));
+
+        for (u16 i = 0; i < n; ++i) {
+            PspVertex& pv = dst[i];
+            u32 mtxSlot = fallbackSlot;
+            if (hasPnMtx) {
+                const u32 rawIdx = *cur++;
+                mtxSlot = (rawIdx * 171u) >> 9;
+                if (mtxSlot >= 10u) mtxSlot %= 10u;
+            }
+
+            const u32 posIdx = (static_cast<u32>(cur[0]) << 8) | cur[1];
+            cur += 2;
+            const u8* pp = posBase + posIdx * posStride;
+            float vx, vy, vz;
+            switch (posMode) {
+            case 0:
+                std::memcpy(&vx, pp, 4); std::memcpy(&vy, pp + 4, 4); std::memcpy(&vz, pp + 8, 4);
+                break;
+            case 1:
+                vx = read_be_f32(pp); vy = read_be_f32(pp + 4); vz = read_be_f32(pp + 8);
+                break;
+            case 2: {
+                int16_t sx, sy, sz;
+                std::memcpy(&sx, pp, 2); std::memcpy(&sy, pp + 2, 2); std::memcpy(&sz, pp + 4, 2);
+                vx = sx * posScale; vy = sy * posScale; vz = sz * posScale;
+                break;
+            }
+            case 3:
+                vx = static_cast<int16_t>(read_be16(pp)) * posScale;
+                vy = static_cast<int16_t>(read_be16(pp + 2)) * posScale;
+                vz = static_cast<int16_t>(read_be16(pp + 4)) * posScale;
+                break;
+            default:
+                decode_pos_cached(c, posIdx, vx, vy, vz);
+                break;
+            }
+
+            if (doSkin) {
+                const Mtx& m = g_gx.posMtx[mtxSlot];
+                pv.x = m[0][0] * vx + m[0][1] * vy + m[0][2] * vz + m[0][3];
+                pv.y = m[1][0] * vx + m[1][1] * vy + m[1][2] * vz + m[1][3];
+                pv.z = m[2][0] * vx + m[2][1] * vy + m[2][2] * vz + m[2][3];
+            } else {
+                pv.x = vx; pv.y = vy; pv.z = vz;
+            }
+
+            uint32_t clr = defClr;
+            if (hasNrm) {
+                if (doHemi) {
+                    const u32 nrmIdx = (static_cast<u32>(cur[0]) << 8) | cur[1];
+                    float nx, ny, nz;
+                    decode_nrm_cached(c, nrmIdx, nx, ny, nz);
+                    float ndotl = nx * 0.35f + ny * 0.80f + nz * 0.48f;
+                    if (ndotl < 0.0f) ndotl = 0.0f;
+                    else if (ndotl > 1.0f) ndotl = 1.0f;
+                    const uint32_t s8 = static_cast<uint32_t>(158.1f + 96.9f * ndotl);
+                    clr = (((defR * s8) >> 8)) |
+                          ((((defG * s8) >> 8)) << 8) |
+                          ((((defB * s8) >> 8)) << 16) |
+                          defA;
+                }
+                cur += 2;
+            }
+            pv.color = clr;
+
+            if (hasUv) {
+                const u32 uvIdx = (static_cast<u32>(cur[0]) << 8) | cur[1];
+                cur += 2;
+                const u8* up = uvBase + uvIdx * uvStride;
+                switch (uvMode) {
+                case 0: {
+                    int16_t su, sv;
+                    std::memcpy(&su, up, 2); std::memcpy(&sv, up + 2, 2);
+                    pv.u = su * uvScale; pv.v = sv * uvScale;
+                    break;
+                }
+                case 1:
+                    pv.u = static_cast<int16_t>(read_be16(up)) * uvScale;
+                    pv.v = static_cast<int16_t>(read_be16(up + 2)) * uvScale;
+                    break;
+                case 2:
+                    std::memcpy(&pv.u, up, 4); std::memcpy(&pv.v, up + 4, 4);
+                    break;
+                case 3:
+                    pv.u = read_be_f32(up); pv.v = read_be_f32(up + 4);
+                    break;
+                case 4: {
+                    uint16_t su, sv;
+                    std::memcpy(&su, up, 2); std::memcpy(&sv, up + 2, 2);
+                    pv.u = su * uvScale; pv.v = sv * uvScale;
+                    break;
+                }
+                case 5:
+                    pv.u = static_cast<uint16_t>(read_be16(up)) * uvScale;
+                    pv.v = static_cast<uint16_t>(read_be16(up + 2)) * uvScale;
+                    break;
+                default:
+                    decode_uv_cached(c, uvIdx, pv.u, pv.v);
+                    break;
+                }
+            } else {
+                pv.u = 0.0f; pv.v = 0.0f;
+                if (skipUv) cur += 2;
+            }
+        }
+        p = cur;
+        return n;
+    }
+
+    u16 parsed = 0;
+    for (; parsed < vcount && p < end; ++parsed) {
+        parse_dl_vertex_fast(p, end, c, dst[parsed]);
+    }
+    return parsed;
+}
+
+// --- Flat O(1) 4-Way Set-Associative Static J3D Vertex Buffer Cache (ZERO mid-frame GPU sync stalls!) ---
 struct CompiledDlEntry {
     const u8* dlPtr = nullptr;
     const void* posBase = nullptr;
@@ -2425,10 +2779,10 @@ struct CompiledDlEntry {
     PspVertex* verts = nullptr;
 };
 
-constexpr size_t kCompiledDlSets = 512; // 512 x 2 = 1,024 flat cache slots (& 511 = 1 cycle!)
-constexpr uint32_t kMaxCompiledDlBytes = 2u * 1024u * 1024u; // Strict 2 MiB aligned cache cap
-CompiledDlEntry g_compiledDlTable[kCompiledDlSets][2]{};
-uint8_t g_compiledDlLru[kCompiledDlSets]{};
+constexpr size_t kCompiledDlSets = 512; // 512 x 4 = 2,048 flat cache slots (& 511 = 1 cycle!)
+constexpr int kCompiledDlWays = 4;
+constexpr uint32_t kMaxCompiledDlBytes = 2560u * 1024u; // 2.5 MiB aligned static J3D cache (~109k cached verts!)
+CompiledDlEntry g_compiledDlTable[kCompiledDlSets][kCompiledDlWays]{};
 uint32_t g_compiledDlBytesUsed = 0;
 size_t g_compiledDlSweep = 0;
 
@@ -2451,11 +2805,9 @@ static inline uint32_t compute_dl_state_hash(const DlVtxCache& c, const TevEvalR
     return h;
 }
 
-static inline void free_compiled_dl_slot(CompiledDlEntry& e) {
+static inline void free_compiled_dl_slot_idle(CompiledDlEntry& e) {
     if (!e.verts) return;
-    if (e.lastUsedFrame == g_stats.frameIndex) {
-        flush_ge_list_midframe();
-    }
+    // Callers guarantee e.lastUsedFrame + 1 < g_stats.frameIndex, so GE never references e.verts!
     g_compiledDlBytesUsed = (g_compiledDlBytesUsed >= e.byteSize)
                                 ? (g_compiledDlBytesUsed - e.byteSize)
                                 : 0u;
@@ -2464,21 +2816,24 @@ static inline void free_compiled_dl_slot(CompiledDlEntry& e) {
 }
 
 static bool evict_some_compiled_dl() {
-    // O(1) bounded CLOCK sweep across at most 64 sets for an idle entry from a prior frame
+    // O(1) bounded CLOCK sweep across at most 64 sets for an IDLE entry (never current/previous frame!)
+    const uint32_t curFrame = g_stats.frameIndex;
+    if (curFrame <= 1u) return false;
+    const uint32_t idleCutoff = curFrame - 1u;
     size_t bestSet = 0;
     int bestWay = -1;
     uint32_t oldestFrame = 0xFFFFFFFFu;
     for (size_t step = 0; step < 64; ++step) {
         const size_t s = (g_compiledDlSweep + step) & (kCompiledDlSets - 1u);
-        for (int w = 0; w < 2; ++w) {
+        for (int w = 0; w < kCompiledDlWays; ++w) {
             const auto& e = g_compiledDlTable[s][w];
-            if (e.verts && e.lastUsedFrame < oldestFrame) {
+            if (e.verts && e.lastUsedFrame < idleCutoff && e.lastUsedFrame < oldestFrame) {
                 oldestFrame = e.lastUsedFrame;
                 bestSet = s;
                 bestWay = w;
-                if (oldestFrame + 4u < g_stats.frameIndex) {
+                if (curFrame > 4u && oldestFrame < curFrame - 4u) {
                     g_compiledDlSweep = (s + 1u) & (kCompiledDlSets - 1u);
-                    free_compiled_dl_slot(g_compiledDlTable[bestSet][bestWay]);
+                    free_compiled_dl_slot_idle(g_compiledDlTable[bestSet][bestWay]);
                     return true;
                 }
             }
@@ -2486,7 +2841,7 @@ static bool evict_some_compiled_dl() {
     }
     g_compiledDlSweep = (g_compiledDlSweep + 64u) & (kCompiledDlSets - 1u);
     if (bestWay >= 0) {
-        free_compiled_dl_slot(g_compiledDlTable[bestSet][bestWay]);
+        free_compiled_dl_slot_idle(g_compiledDlTable[bestSet][bestWay]);
         return true;
     }
     return false;
@@ -2509,7 +2864,7 @@ static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_
     const size_t set = ((pAddr >> 5) ^ (pAddr >> 14) ^ (stateHash >> 7) ^ (c.defaultClr >> 11)) &
                        (kCompiledDlSets - 1u);
 
-    for (int way = 0; way < 2; ++way) {
+    for (int way = 0; way < kCompiledDlWays; ++way) {
         auto& e = g_compiledDlTable[set][way];
         if (e.verts && e.dlPtr == p && e.posBase == c.posBase && e.uvBase == c.uvBase &&
             e.sentDl0 == sentDl0 && e.sentDlEnd == sentDlEnd &&
@@ -2517,22 +2872,44 @@ static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_
             e.defaultClr == c.defaultClr && e.stateHash == stateHash &&
             e.vertCount == vcount && e.guPrim == guPrim && e.vtxFmt == static_cast<u8>(fmt)) {
             e.lastUsedFrame = g_stats.frameIndex;
-            g_compiledDlLru[set] = static_cast<uint8_t>(way ^ 1);
+            ++g_stats.dlCacheHits;
             p += payloadBytes;
             outVerts = e.vertCount;
             return e.verts;
         }
     }
+    ++g_stats.dlCacheMisses;
 
     const uint32_t byteSize = static_cast<uint32_t>(vcount) * static_cast<uint32_t>(sizeof(PspVertex));
     if (byteSize > (kMaxCompiledDlBytes / 4u)) {
         return nullptr;
     }
 
-    const int victim = g_compiledDlLru[set] & 1;
+    // Pick an empty slot or an IDLE slot strictly unused for 2+ frames.
+    // HARD INVARIANT: If all 4 ways are hot this frame, return nullptr so the draw streams
+    // directly into sceGuGetMemory with ZERO mid-frame sceGuSync() stalls and ZERO heap churn!
+    const uint32_t curFrame = g_stats.frameIndex;
+    const uint32_t idleCutoff = (curFrame > 1u) ? (curFrame - 1u) : 0u;
+    int victim = -1;
+    uint32_t oldestFrame = 0xFFFFFFFFu;
+    for (int way = 0; way < kCompiledDlWays; ++way) {
+        const auto& e = g_compiledDlTable[set][way];
+        if (!e.verts) {
+            victim = way;
+            break;
+        }
+        if (e.lastUsedFrame < idleCutoff && e.lastUsedFrame < oldestFrame) {
+            oldestFrame = e.lastUsedFrame;
+            victim = way;
+        }
+    }
+    if (victim < 0) {
+        return nullptr;
+    }
+
     auto& slot = g_compiledDlTable[set][victim];
     if (slot.verts) {
-        free_compiled_dl_slot(slot);
+        free_compiled_dl_slot_idle(slot);
     }
     int tries = 0;
     while (g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes && tries++ < 16) {
@@ -2547,17 +2924,13 @@ static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_
     }
 
     const u8* dlStart = p;
-    u16 parsed = 0;
-    for (; parsed < vcount && p < end; ++parsed) {
-        parse_dl_vertex_fast(p, end, c, verts[parsed]);
-    }
+    const u16 parsed = decode_dl_vertices_batch(p, end, vcount, c, verts);
     if (parsed == 0) {
         std::free(verts);
         return nullptr;
     }
     DCFlushRange(verts, static_cast<int>(parsed * sizeof(PspVertex)));
     g_compiledDlBytesUsed += byteSize;
-    g_compiledDlLru[set] = static_cast<uint8_t>(victim ^ 1);
 
     slot.dlPtr = dlStart;
     slot.posBase = c.posBase;
@@ -2612,6 +2985,14 @@ void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* sta
     if (texHits) *texHits = g_lastFrameStats.texCacheHits;
     if (texMisses) *texMisses = g_lastFrameStats.texCacheMisses;
     if (tptxHits) *tptxHits = g_lastFrameStats.texTptxHits;
+}
+
+void tp_psp_gx_get_perf_counters(uint32_t* flushes, uint32_t* evictions,
+                                 uint32_t* dlHits, uint32_t* dlMisses) {
+    if (flushes) *flushes = g_lastFrameStats.midframeFlushes;
+    if (evictions) *evictions = g_lastFrameStats.texEvictions;
+    if (dlHits) *dlHits = g_lastFrameStats.dlCacheHits;
+    if (dlMisses) *dlMisses = g_lastFrameStats.dlCacheMisses;
 }
 
 uint32_t tp_psp_gx_get_tptx_count(void) {
@@ -2754,6 +3135,7 @@ GXFifoObj* GXInit(void* base, u32 size) {
         sceGuDisplay(GU_TRUE);
 
         tp_rust_vram_init(kVramTexBase, vramTexSize);
+        init_tex_pool();
         g_tptx.init();
 
         for (int i = 0; i < 10; ++i) {
@@ -3179,16 +3561,11 @@ void GXSetArray(GXAttr attr, const void* base_ptr, u32 /*size*/, u8 stride, bool
     if (attr < GX_VA_MAX_ATTR) g_gx.arrays[attr] = GxVtxArray{base_ptr, stride, le};
 }
 
-/* --- Immediate-Mode Vertices (with J2D/J3D fractional fixed-point scaling) --- */
-void GXBegin(GXPrimitive type, GXVtxFmt vtxfmt, u16 nverts) {
+/* --- Immediate-Mode Vertices (zero-allocation flat g_immVerts[4096] with J2D/J3D fixed-point scaling) --- */
+void GXBegin(GXPrimitive type, GXVtxFmt vtxfmt, u16 /*nverts*/) {
     g_gx.activePrim = type;
     g_gx.activeFmt = vtxfmt;
-    g_gx.batchVerts.clear();
-    // Clamp reserve so Aurora's GX_AUTO (0xFFFF) does NOT reserve 1.57 MiB on the PSP heap!
-    const size_t safeCap = (nverts > 2048u) ? 2048u : static_cast<size_t>(nverts);
-    if (g_gx.batchVerts.capacity() < safeCap) {
-        g_gx.batchVerts.reserve(safeCap);
-    }
+    g_immVertCount = 0;
     g_gx.batchHasPerVertColor = (g_gx.vtxDesc[GX_VA_CLR0] != GX_NONE);
     g_gx.curVert = PspVertex{0, 0, 0xFFFFFFFFu, 0, 0, 0};
     g_gx.hasCurPos = false;
@@ -3196,28 +3573,7 @@ void GXBegin(GXPrimitive type, GXVtxFmt vtxfmt, u16 nverts) {
 
 void GXEnd(void) {
     push_pending_vertex_if_ready();
-    if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || g_gx.batchVerts.empty()) {
-        g_gx.batchVerts.clear();
-        return;
-    }
-    int texCoordIdx = 0;
-    bool skippedEfb = false;
-    const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb);
-    if (skippedEfb && mapIdx < 0) {
-        g_gx.batchVerts.clear();
-        return;
-    }
-    const TevEvalResult& tev = get_cached_tev_state(mapIdx);
-    const uint32_t envClr = tev.useBlendTfx
-                                ? compute_blend_env_color(tev, g_gx.batchVerts[0].color, g_gx.batchHasPerVertColor)
-                                : 0x00FFFFFFu;
-    if (!(tev.isIdentityMod && g_gx.batchHasPerVertColor)) {
-        for (auto& v : g_gx.batchVerts) {
-            v.color = transform_vertex_color(tev, v.color, g_gx.batchHasPerVertColor);
-        }
-    }
-    flush_psp_vertices(g_gx.activePrim, g_gx.batchVerts, false, mapIdx, texCoordIdx, tev, envClr);
-    g_gx.batchVerts.clear();
+    flush_current_imm_batch();
 }
 
 void GXPosition3f32(f32 x, f32 y, f32 z) {
@@ -3525,12 +3881,11 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                     p = (p + payloadBytes <= end) ? (p + payloadBytes) : end;
                     continue;
                 }
-                // Fast path #1: Compiled Static J3D Vertex Buffer Cache (zero CPU decode + zero GE copy!)
-                // Compile/lookup BEFORE apply_gu_pipeline_state so any LRU flush_ge_list_midframe()
-                // never clobbers the bound texture/blend/matrix state for this draw!
+                g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
+                const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, perVertMtx);
+
+                // Fast path #1: 4-way Compiled Static J3D Vertex Buffer Cache (zero CPU decode + zero GE copy!)
                 if (!perVertMtx && vcount >= 3u && vcount <= 4096u) {
-                    g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
-                    const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, false);
                     u16 compiledCount = 0;
                     if (PspVertex* cachedVerts = lookup_or_compile_static_dl(
                             p, end, payloadBytes, vcount, static_cast<u8>(guPrim), fmt, vcache, tev, compiledCount)) {
@@ -3546,7 +3901,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                     }
                 }
 
-                // Fast path #2: Direct-to-GE zero-copy streaming (skinned / tiny / huge batches)
+                // Fast path #2: Direct-to-GE zero-copy streaming with tight J3D batch decoder
                 const size_t vtxBytes = static_cast<size_t>(vcount) * sizeof(PspVertex);
                 ensure_ge_list_space(vtxBytes + 2048u);
                 if (!apply_gu_pipeline_state(perVertMtx, mapIdx, texCoordIdx, tev, envClr)) {
@@ -3558,11 +3913,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                     p = (p + payloadBytes <= end) ? (p + payloadBytes) : end;
                     continue;
                 }
-                const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, perVertMtx);
-                u16 parsed = 0;
-                for (; parsed < vcount && p < end; ++parsed) {
-                    parse_dl_vertex_fast(p, end, vcache, dst[parsed]);
-                }
+                const u16 parsed = decode_dl_vertices_batch(p, end, vcount, vcache, dst);
                 if (parsed > 0) {
                     sceGuDrawArray(guPrim,
                                    GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
@@ -3573,16 +3924,22 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
             } else {
                 g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
                 const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, perVertMtx);
-                g_gx.batchVerts.clear();
-                const size_t safeCap = (vcount > 4096u) ? 4096u : static_cast<size_t>(vcount);
-                if (g_gx.batchVerts.capacity() < safeCap) g_gx.batchVerts.reserve(safeCap);
-                for (u16 v = 0; v < vcount && p < end; ++v) {
-                    PspVertex pv{};
-                    parse_dl_vertex_fast(p, end, vcache, pv);
-                    g_gx.batchVerts.push_back(pv);
+                const u16 maxChunk = (prim == GX_TRIANGLES) ? 4095u
+                                   : ((prim == GX_QUADS) ? 4096u : 4096u);
+                u16 remaining = vcount;
+                while (remaining > 0 && p < end) {
+                    const u16 chunk = (remaining > maxChunk) ? maxChunk : remaining;
+                    const u16 parsed = decode_dl_vertices_batch(p, end, chunk, vcache, g_immVerts);
+                    if (parsed == 0) break;
+                    flush_psp_vertices(prim, g_immVerts, parsed, perVertMtx, mapIdx, texCoordIdx, tev, envClr);
+                    remaining = static_cast<u16>(remaining - parsed);
+                    if (prim != GX_TRIANGLES && prim != GX_QUADS && prim != GX_LINES && prim != GX_POINTS) {
+                        // Advance past any unsupported huge strip/fan tail cleanly
+                        const size_t remBytes = static_cast<size_t>(remaining) * vtxStride;
+                        p = (p + remBytes <= end) ? (p + remBytes) : end;
+                        break;
+                    }
                 }
-                flush_psp_vertices(prim, g_gx.batchVerts, perVertMtx, mapIdx, texCoordIdx, tev, envClr);
-                g_gx.batchVerts.clear();
             }
         } else {
             break;
