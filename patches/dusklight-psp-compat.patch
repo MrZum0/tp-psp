@@ -335,10 +335,10 @@ index dc88090..415642f 100644
  #else
      if (ptr == NULL) {
 diff --git a/libs/JSystem/src/JKernel/JKRHeap.cpp b/libs/JSystem/src/JKernel/JKRHeap.cpp
-index 3c329e0..6f08441 100644
+index 3c329e0..cbe42d9 100644
 --- a/libs/JSystem/src/JKernel/JKRHeap.cpp
 +++ b/libs/JSystem/src/JKernel/JKRHeap.cpp
-@@ -42,12 +42,52 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
+@@ -42,12 +42,64 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sSystemHeap;
  // We can't do this as we're (currently) using true OS threads. So use a true thread local.
  // On Linux/GCC, thread_local in a shared library requires global-dynamic TLS model
  // (the default local-exec is incompatible with -fPIC). MSVC and macOS/Clang handle this automatically.
@@ -354,23 +354,35 @@ index 3c329e0..6f08441 100644
 +};
 +static PspHeapSlot s_pspHeapSlots[32];
 +static JKRHeap* s_pspFallbackHeap = nullptr;
++static SceUID s_pspLastTid = 0;
++static int s_pspLastSlot = -1;
 +
 +inline JKRHeap*& psp_current_heap_ref() {
 +    const SceUID tid = sceKernelGetThreadId();
++    const int cached = s_pspLastSlot;
++    if (cached >= 0 && s_pspLastTid == tid && s_pspHeapSlots[cached].thid == tid) {
++        return s_pspHeapSlots[cached].heap;
++    }
 +    for (int i = 0; i < 32; ++i) {
 +        if (s_pspHeapSlots[i].thid == tid) {
++            s_pspLastTid = tid;
++            s_pspLastSlot = i;
 +            return s_pspHeapSlots[i].heap;
 +        }
 +    }
 +    const unsigned int intr = sceKernelCpuSuspendIntr();
 +    for (int i = 0; i < 32; ++i) {
 +        if (s_pspHeapSlots[i].thid == tid) {
++            s_pspLastTid = tid;
++            s_pspLastSlot = i;
 +            sceKernelCpuResumeIntr(intr);
 +            return s_pspHeapSlots[i].heap;
 +        }
 +        if (s_pspHeapSlots[i].thid == 0) {
 +            s_pspHeapSlots[i].thid = tid;
 +            s_pspHeapSlots[i].heap = JKRHeap::getSystemHeap() ? JKRHeap::getSystemHeap() : s_pspFallbackHeap;
++            s_pspLastTid = tid;
++            s_pspLastSlot = i;
 +            sceKernelCpuResumeIntr(intr);
 +            return s_pspHeapSlots[i].heap;
 +        }
@@ -624,6 +636,107 @@ index d50c050..8ea73b8 100644
      static Mtx mtx_adj = {
          {0.5f, 0.0f, 0.0f, 0.5f},
          {0.0f, -0.5f, 0.0f, 0.5f},
+diff --git a/src/d/d_meter2.cpp b/src/d/d_meter2.cpp
+index 80dd19c..d58ec4d 100644
+--- a/src/d/d_meter2.cpp
++++ b/src/d/d_meter2.cpp
+@@ -250,7 +250,16 @@ int dMeter2_c::_create() {
+ 
+     mpHeap->getTotalFreeSize();
+     mpSubHeap = fopMsgM_createExpHeap(HEAP_SIZE(0x5000, 0x6500), mpHeap);
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (mpSubHeap == NULL) {
++        mpSubHeap = fopMsgM_createExpHeap(HEAP_SIZE(0x5000, 0x6500), NULL);
++    }
++    if (mpSubHeap != NULL) {
++        JKRHEAP_NAME(mpSubHeap, "dMeter2_c mpSubHeap");
++    }
++#else
+     JKRHEAP_NAME(mpSubHeap, "dMeter2_c mpSubHeap");
++#endif
+     field_0x108 = NULL;
+     mpSubContents = NULL;
+     mpSubSubContents = NULL;
+@@ -385,8 +394,10 @@ int dMeter2_c::_draw() {
+ }
+ 
+ int dMeter2_c::_delete() {
+-    mpHeap->getTotalFreeSize();
+-    JKRHeap* heap = mDoExt_setCurrentHeap(mpHeap);
++    if (mpHeap != NULL) {
++        mpHeap->getTotalFreeSize();
++    }
++    JKRHeap* heap = mpHeap != NULL ? mDoExt_setCurrentHeap(mpHeap) : mDoExt_getCurrentHeap();
+ 
+     if (isRupeeSoundBit(2)) {
+         mDoAud_seStart(Z2SE_LUPY_INC_CNT_2, 0, 0, 0);
+@@ -397,19 +408,25 @@ int dMeter2_c::_delete() {
+     }
+ 
+     if (isArrowSoundBit(2) && (isArrowEquip() || isPachinkoEquip()) &&
+-        mpMeterDraw->isButtonVisible())
++        mpMeterDraw != NULL && mpMeterDraw->isButtonVisible())
+     {
+         mDoAud_seStart(Z2SE_CONSUM_INC_CNT_2, 0, 0, 0);
+     }
+ 
+-    mpHeap->getTotalFreeSize();
++    if (mpHeap != NULL) {
++        mpHeap->getTotalFreeSize();
++    }
+     if (mpMap != NULL) {
+         JKR_DELETE(mpMap);
+         mpMap = NULL;
+     }
+ 
+-    mpHeap->getTotalFreeSize();
+-    mDoExt_setCurrentHeap(mpSubHeap);
++    if (mpHeap != NULL) {
++        mpHeap->getTotalFreeSize();
++    }
++    if (mpSubHeap != NULL) {
++        mDoExt_setCurrentHeap(mpSubHeap);
++    }
+     if (mpSubContents != NULL) {
+         JKR_DELETE(mpSubContents);
+         mpSubContents = NULL;
+@@ -420,18 +437,30 @@ int dMeter2_c::_delete() {
+         mpSubSubContents = NULL;
+     }
+ 
+-    mpHeap->getTotalFreeSize();
++    if (mpHeap != NULL) {
++        mpHeap->getTotalFreeSize();
++    }
+     if (field_0x11c != NULL) {
+         JKR_DELETE(field_0x11c);
+         field_0x11c = NULL;
+     }
+ 
+-    mDoExt_setCurrentHeap(heap);
+-    JKR_DELETE(mpMeterDraw);
+-    mpMeterDraw = NULL;
++    if (heap != NULL) {
++        mDoExt_setCurrentHeap(heap);
++    }
++    if (mpMeterDraw != NULL) {
++        JKR_DELETE(mpMeterDraw);
++        mpMeterDraw = NULL;
++    }
+ 
+-    fopMsgM_destroyExpHeap(mpSubHeap);
+-    fopMsgM_destroyExpHeap(mpHeap);
++    if (mpSubHeap != NULL) {
++        fopMsgM_destroyExpHeap(mpSubHeap);
++        mpSubHeap = NULL;
++    }
++    if (mpHeap != NULL) {
++        fopMsgM_destroyExpHeap(mpHeap);
++        mpHeap = NULL;
++    }
+     emphasisButtonDelete();
+     return 1;
+ }
 diff --git a/src/d/d_msg_out_font.cpp b/src/d/d_msg_out_font.cpp
 index 9cab28a..07bb7d1 100644
 --- a/src/d/d_msg_out_font.cpp
@@ -736,7 +849,7 @@ index 67b9ac9..91297a3 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..c2d4f70 100644
+index 92bfb74..0b82c02 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -769,6 +882,15 @@ index 92bfb74..c2d4f70 100644
  
      aux.hist0 = 0;
      aux.hist1 = 0;
+@@ -129,7 +130,7 @@ static void ResetChannel(JASDsp::TChannel& channel, ChannelAuxData& aux) {
+     aux.biq_out2 = 0.0f;
+ 
+     for (auto& volume : aux.prevVolume) {
+-        volume = NAN;
++        volume = -1.0f; // negative sentinel (safe even under -ffinite-math-only; volumes are always >= 0)
+     }
+ 
+     channel.mResetFlag = false;
 @@ -266,25 +267,26 @@ static void ReadSampleData(
      size_t dataLength,
      s16* pcm,
@@ -1066,7 +1188,16 @@ index 92bfb74..c2d4f70 100644
  }
  
  struct VolumeValue {
-@@ -817,8 +939,107 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -727,7 +849,7 @@ static void ApplyPanning(
+         const f32 targetVolume = volume.Target;
+         auto& prevVolume = aux.PrevVolume(ch);
+ 
+-        if (std::isnan(prevVolume)) {
++        if (prevVolume < 0.0f || std::isnan(prevVolume)) {
+             // Initialize previous volume to new volume on first render.
+             prevVolume = volume.Init;
+         }
+@@ -817,8 +939,92 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
  
      GenerateEvolvingHarmonic();
  
@@ -1077,11 +1208,11 @@ index 92bfb74..c2d4f70 100644
      std::span voices(JASDsp::CH_BUF, DSP_CHANNELS);
  
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+    // Sony PSP fast stereo path: avoid zeroing 8-channel OutputSubframe (2.5 KiB/voice),
-+    // skip silent non-streaming voices before ADPCM decode, and cap active voices to 20
-+    // so Allegrex keeps >= 90% CPU headroom for 3D gameplay & GE command generation.
++    // Sony PSP fast stereo path: avoids zeroing 8-channel OutputSubframe (2.5 KiB/voice)
++    // and uses negative volume sentinel (-1.0f) so first-subframe volume init is 100% immune
++    // to NaN / -ffinite-math-only clicks while supporting up to 48 simultaneous voices cleanly.
 +    int activeRendered = 0;
-+    constexpr int kPspMaxActiveVoices = 20;
++    constexpr int kPspMaxActiveVoices = 48;
 +    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
 +        auto& voice = voices[i];
 +        auto& aux = ChannelAux[i];
@@ -1094,7 +1225,7 @@ index 92bfb74..c2d4f70 100644
 +            continue;
 +        }
 +
-+        // Fast stereo volume computation before decoding ADPCM
++        // Fast stereo volume computation
 +        f32 lTarget = 0.0f, lInit = 0.0f, rTarget = 0.0f, rInit = 0.0f;
 +        if (voice.mAutoMixerBeenSet) {
 +            const f32 vol = VolumeFromU16(voice.mAutoMixerVolume);
@@ -1115,28 +1246,7 @@ index 92bfb74..c2d4f70 100644
 +            }
 +        }
 +
-+        f32& prevL = aux.prevVolume[0];
-+        f32& prevR = aux.prevVolume[1];
-+        if (std::isnan(prevL)) prevL = lInit;
-+        if (std::isnan(prevR)) prevR = rInit;
-+
-+        const bool isSilent = (prevL == 0.0f && lTarget == 0.0f && prevR == 0.0f && rTarget == 0.0f);
-+        if (isSilent && voice.mResetFlag == 0 && !voice.mLoopFlag) {
-+            // Advance sample counter cheaply without decoding muted non-looping SFX
-+            const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
-+            if (voice.mSamplesLeft <= stepSamples) {
-+                voice.mSamplesLeft = 0;
-+                voice.mIsFinished = true;
-+            } else {
-+                voice.mSamplesLeft -= stepSamples;
-+                voice.mSamplePosition += stepSamples;
-+            }
-+            continue;
-+        }
-+
 +        if (activeRendered >= kPspMaxActiveVoices) {
-+            prevL = lTarget;
-+            prevR = rTarget;
 +            continue;
 +        }
 +
@@ -1152,7 +1262,13 @@ index 92bfb74..c2d4f70 100644
 +        }
 +        ++activeRendered;
 +
-+        if (!isSilent) {
++        // Read prevVolume AFTER RenderChannel (which may have called ResetChannel -> -1.0f!)
++        f32& prevL = aux.prevVolume[0];
++        f32& prevR = aux.prevVolume[1];
++        if (prevL < 0.0f) prevL = lInit;
++        if (prevR < 0.0f) prevR = rInit;
++
++        if (!(prevL == 0.0f && lTarget == 0.0f && prevR == 0.0f && rTarget == 0.0f)) {
 +            auto& dstL = subframe.channels[0];
 +            auto& dstR = subframe.channels[1];
 +            const f32 stepL = (lTarget - prevL) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
@@ -1166,15 +1282,15 @@ index 92bfb74..c2d4f70 100644
 +                gL += stepL;
 +                gR += stepR;
 +            }
-+            prevL = lTarget;
-+            prevR = rTarget;
 +        }
++        prevL = lTarget;
++        prevR = rTarget;
 +    }
 +#else
      DspSubframe reverbInputL = {};
      DspSubframe reverbInputR = {};
      bool anyReverbInput = false;
-@@ -847,7 +1068,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -847,7 +1053,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
          if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
              RenderOscChannel(voice, aux, monoBuf);
          } else {
@@ -1186,7 +1302,7 @@ index 92bfb74..c2d4f70 100644
              RenderChannel(voice, aux, monoBuf);
          }
  
-@@ -944,6 +1168,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -944,6 +1153,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
              subframe.channels[1][j] += r * HrtfGain;
          }
      }
@@ -1275,6 +1391,22 @@ index 6d8c621..a3662a9 100644
  }
  
  DUSK_GAME_DATA fapGm_HIO_c g_HIO;
+diff --git a/src/f_op/f_op_msg_mng.cpp b/src/f_op/f_op_msg_mng.cpp
+index 812c9ec..4ecc759 100644
+--- a/src/f_op/f_op_msg_mng.cpp
++++ b/src/f_op/f_op_msg_mng.cpp
+@@ -346,6 +346,11 @@ JKRExpHeap* fopMsgM_createExpHeap(u32 i_heapSize, JKRHeap* i_heap) {
+ }
+ 
+ void fopMsgM_destroyExpHeap(JKRExpHeap* i_heap) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (i_heap == NULL) {
++        return;
++    }
++#endif
+ #if DEBUG
+     if (!i_heap->check()) {
+         // EXPHeap is corrupted %08x
 diff --git a/src/f_pc/f_pc_profile.cpp b/src/f_pc/f_pc_profile.cpp
 index 34eafc1..cbe3f73 100644
 --- a/src/f_pc/f_pc_profile.cpp
@@ -1327,6 +1459,46 @@ index 9be3b5d..8220817 100644
              const int audioMemSize = 0xA00000;
  #else
              const int audioMemSize = 0xB00000;
+diff --git a/src/m_Do/m_Do_ext.cpp b/src/m_Do/m_Do_ext.cpp
+index f2f4216..afb3c37 100644
+--- a/src/m_Do/m_Do_ext.cpp
++++ b/src/m_Do/m_Do_ext.cpp
+@@ -1084,6 +1084,11 @@ u32 mDoExt_adjustSolidHeapToSystem(JKRSolidHeap* i_heap) {
+ }
+ 
+ void mDoExt_destroySolidHeap(JKRSolidHeap* i_heap) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (i_heap == NULL) {
++        return;
++    }
++#endif
+     JKRDestroySolidHeap(i_heap);
+     if (g_printOtherHeapDebug) {
+         // "Solid heap destruction"
+@@ -1092,6 +1097,11 @@ void mDoExt_destroySolidHeap(JKRSolidHeap* i_heap) {
+ }
+ 
+ void mDoExt_destroyExpHeap(JKRExpHeap* i_heap) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (i_heap == NULL) {
++        return;
++    }
++#endif
+     ASSERTLINE(2576, i_heap != mDoExt_getCurrentHeap());
+     JKRDestroyExpHeap(i_heap);
+ #if DEBUG
+@@ -1102,6 +1112,11 @@ void mDoExt_destroyExpHeap(JKRExpHeap* i_heap) {
+ }
+ 
+ JKRHeap* mDoExt_setCurrentHeap(JKRHeap* heap) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (heap == NULL) {
++        return JKRGetCurrentHeap();
++    }
++#endif
+     JUT_ASSERT(2594, heap != NULL);
+     JKRHeap* result = JKRSetCurrentHeap(heap);
+     if (mDoExt::CurrentHeapAdjustVerbose) {
 diff --git a/src/m_Do/m_Do_graphic.cpp b/src/m_Do/m_Do_graphic.cpp
 index 6bc98b2..78df340 100644
 --- a/src/m_Do/m_Do_graphic.cpp
@@ -1389,7 +1561,7 @@ index 6bc98b2..78df340 100644
                  #if DEBUG
                  if (g_kankyoHIO.navy.field_0x30d != 0 && dKy_darkworld_check() == TRUE) {
 diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
-index 3d0acca..7d13e2f 100644
+index 3d0acca..5dfb44d 100644
 --- a/src/m_Do/m_Do_machine.cpp
 +++ b/src/m_Do/m_Do_machine.cpp
 @@ -853,7 +853,7 @@ int mDoMch_Create() {
@@ -1411,7 +1583,7 @@ index 3d0acca..7d13e2f 100644
 +    {
 +        const u32 totalArena = ((uintptr_t)OSGetArenaHi() - (uintptr_t)OSGetArenaLo()) - 0x100;
 +        if (totalArena >= 20 * 1024 * 1024) {
-+            gameHeapSize += 0x100000;    // 5.30 MiB (vs 4.30 MiB GC retail)
++            gameHeapSize += 0x180000;    // 5.80 MiB (headroom for 32-bit Dusklight sub-heaps)
 +            archiveHeapSize += 0x100000; // 9.68 MiB (vs 8.68 MiB GC retail)
 +        }
 +        const u32 fixedHeaps = archiveHeapSize + j2dHeapSize + gameHeapSize +

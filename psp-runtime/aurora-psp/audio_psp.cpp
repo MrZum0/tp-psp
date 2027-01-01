@@ -44,8 +44,8 @@ namespace dusk::audio {
 
 namespace {
 
-constexpr int kPspChunkFrames = DSP_SUBFRAME_SIZE * 7; // 560 stereo frames @ 32 kHz (17.5 ms, exact 1:1 JAS frame!)
-constexpr int kRingFrames = 2048;
+constexpr int kPspChunkFrames = 576; // 9 * 64 = strict 64-sample Sony PSP alignment @ 32 kHz (18.0 ms)
+constexpr int kRingFrames = 4096;    // 128 ms stereo ring buffer headroom (zero underruns across loads)
 
 alignas(64) int16_t g_outBuf[2][kPspChunkFrames * 2];
 int16_t g_ring[kRingFrames * 2];
@@ -62,6 +62,10 @@ AIDCallback g_aiDmaCb = nullptr;
 OutputSubframe g_subframeBuf{};
 
 static inline int16_t float_to_s16(f32 s) {
+    // Bitwise IEEE-754 finite guard: immune to -ffinite-math-only, guarantees zero NaN/-32768 rail blasts!
+    uint32_t bits = 0;
+    std::memcpy(&bits, &s, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u) return 0;
     if (s > 1.0f) s = 1.0f;
     else if (s < -1.0f) s = -1.0f;
     return static_cast<int16_t>(s * 32767.0f);
@@ -173,7 +177,8 @@ void Initialize() {
 
     if (!g_audioRunning.load()) {
         g_audioRunning.store(true);
-        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x1C, 0x14000,
+        // Priority 0x18 (cleanly above user_main 0x20) prevents audio starvation on heavy 3D frames
+        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x18, 0x14000,
                                               PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
         if (g_audioThread >= 0) {
             sceKernelStartThread(g_audioThread, 0, nullptr);

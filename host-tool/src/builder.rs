@@ -280,7 +280,16 @@ pub fn build_psp_runtime(
     generate_psp_xmb_art(&icon_path, &pic1_path)?;
 
     let sfo_status = Command::new(psp_bin.join(format!("mksfoex{EXE_EXT}")))
-        .args(["-d", "MEMSIZE=1", title, sfo_path.to_str().unwrap()])
+        .args([
+            "-d",
+            "MEMSIZE=1",
+            "-s",
+            "DISC_ID=TPPSP0001",
+            "-s",
+            "APP_VER=00.62",
+            title,
+            sfo_path.to_str().unwrap(),
+        ])
         .env("PATH", &path_env)
         .status()
         .context("failed to run mksfoex")?;

@@ -47,6 +47,7 @@
 #include <vector>
 
 extern "C" {
+void tp_psp_savedata_service_frame(void);
 GXRenderModeObj GXNtsc480IntDf = {
     VI_TVMODE_NTSC_INT,
     608, 448, 448, 27, 16, 666, 448,
@@ -1374,7 +1375,6 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
                                   : tex->ramPtr;
             sceGuTexImage(0, tex->width, tex->height, tex->bufWidth, ptr);
             sceGuTexScale(tex->uScale, tex->vScale);
-            sceGuTexOffset(0.0f, 0.0f);
             const auto& slot = g_gx.textures[mapIdx];
             sceGuTexWrap(slot.wrapS == GX_CLAMP ? GU_CLAMP : GU_REPEAT,
                          slot.wrapT == GX_CLAMP ? GU_CLAMP : GU_REPEAT);
@@ -2672,6 +2672,9 @@ void tp_psp_gx_present_frame(void) {
     }
     sceGuSync(0, 0);
 
+    // Pump any pending Sony PSP sceUtilitySavedata request safely while GE is 100% idle.
+    tp_psp_savedata_service_frame();
+
     // Unified Sony PSP Hardware 2-VBlank Pacer:
     // Targets exactly 2 VBlanks per frame (59.94 Hz / 2 = locked 29.97 / 30.0 FPS),
     // giving every frame the full continuous 33.37 ms CPU + GE budget without double-VBlank
@@ -2737,11 +2740,16 @@ GXFifoObj* GXInit(void* base, u32 size) {
         sceGuFrontFace(GU_CCW);
         sceGuShadeModel(GU_SMOOTH);
         sceGuEnable(GU_CLIP_PLANES);
+        sceGuTexOffset(0.0f, 0.0f);
         sceGuClearColor(g_gx.clearColorAbgr);
         sceGuClearDepth(65535);
         sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
         sceGuFinish();
         sceGuSync(0, 0);
+        // Zero both RGB565 framebuffers in uncached eDRAM before enabling display so residual
+        // 32-bit pspDebugScreen boot text in dispBuf never flashes as garbled red stripes!
+        std::memset(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) | 0x40000000u),
+                    0, kFbSize * 2u);
         sceDisplayWaitVblankStart();
         sceGuDisplay(GU_TRUE);
 

@@ -62,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 6, 1);
+PSP_MODULE_INFO("TP_PSP", 0, 6, 2);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -72,6 +72,7 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
                                   int8_t cstickX, int8_t cstickY);
 bool tp_psp_dvd_is_ready(void);
 void tp_psp_log_flush(void);
+void tp_psp_savedata_bind_main_thread(void);
 void tp_psp_gx_begin_frame(void);
 void tp_psp_gx_finish_draw(void);
 void tp_psp_gx_present_frame(void);
@@ -196,6 +197,7 @@ int main(int argc, char* argv[]) {
     scePowerSetClockFrequency(333, 333, 166);
 
     OSInit();
+    tp_psp_savedata_bind_main_thread();
     DVDInit();
     dusk::version::init();
     apply_psp_optimized_settings();

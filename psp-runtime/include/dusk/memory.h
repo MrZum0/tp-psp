@@ -6,7 +6,10 @@
  * 52-56 MiB user RAM (MEMSIZE=1).
  */
 #if defined(__PSP__) || defined(TARGET_PSP)
-#define HEAP_SIZE(original, dusk) (original)
+// Use midpoint between 32-bit GameCube retail and 64-bit desktop Dusklight budgets
+// so Dusklight's extra TARGET_PC C++ fields (e.g. dMeter2_c, d_s_name, d_s_play)
+// never exhaust sub-heaps while still fitting comfortably in 64 MiB PSP RAM.
+#define HEAP_SIZE(original, dusk) ((original) + (((dusk) - (original)) / 2))
 #elif TARGET_PC
 #define HEAP_SIZE(original, dusk) (dusk)
 #else
