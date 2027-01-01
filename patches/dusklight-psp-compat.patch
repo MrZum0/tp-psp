@@ -646,6 +646,22 @@ index 3015130..33a52d6 100644
  
  typedef struct ModMeta {
      uint32_t struct_size;
+diff --git a/src/d/actor/d_a_alink_swindow.inc b/src/d/actor/d_a_alink_swindow.inc
+index 33f1fee..4a9382c 100644
+--- a/src/d/actor/d_a_alink_swindow.inc
++++ b/src/d/actor/d_a_alink_swindow.inc
+@@ -40,8 +40,10 @@ void daAlink_c::setOriginalHeap(JKRExpHeap** i_ppheap, u32 i_size) {
+         u32 var_r29 = 0x90;
+         u32 var_r28 = 0x10;
+         u32 size = ROUND(i_size, 16);
+-#if TARGET_PC
++#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+         size *= 20; // Increase Link's heap size to prevent mods from crashing with higher-quality models.
++#elif defined(TARGET_PSP) || defined(__PSP__)
++        size += (size >> 2); // 1.25x headroom for 32-bit Dusklight structs (avoids 12.7 MiB GameHeap OOM!)
+ #endif
+         JKRHeap* parent = mDoExt_getGameHeap();
+ 
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
 index 752389d..82d094e 100644
 --- a/src/d/actor/d_flower.inc
@@ -1896,7 +1912,7 @@ index 6bc98b2..78df340 100644
                  #if DEBUG
                  if (g_kankyoHIO.navy.field_0x30d != 0 && dKy_darkworld_check() == TRUE) {
 diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
-index 3d0acca..5dfb44d 100644
+index 3d0acca..7cb7d2e 100644
 --- a/src/m_Do/m_Do_machine.cpp
 +++ b/src/m_Do/m_Do_machine.cpp
 @@ -853,7 +853,7 @@ int mDoMch_Create() {
@@ -1917,8 +1933,8 @@ index 3d0acca..5dfb44d 100644
 +    // headroom for GameHeap/ArchiveHeap on 64 MiB PSP (MEMSIZE=1).
 +    {
 +        const u32 totalArena = ((uintptr_t)OSGetArenaHi() - (uintptr_t)OSGetArenaLo()) - 0x100;
-+        if (totalArena >= 20 * 1024 * 1024) {
-+            gameHeapSize += 0x180000;    // 5.80 MiB (headroom for 32-bit Dusklight sub-heaps)
++        if (totalArena >= 18 * 1024 * 1024) {
++            gameHeapSize += 0x100000;    // 5.30 MiB (plenty with Alink 1.25x heap fix!)
 +            archiveHeapSize += 0x100000; // 9.68 MiB (vs 8.68 MiB GC retail)
 +        }
 +        const u32 fixedHeaps = archiveHeapSize + j2dHeapSize + gameHeapSize +
@@ -1936,9 +1952,9 @@ index 3d0acca..5dfb44d 100644
 +    JFWSystem::setFifoBufSize(0x1000);
 +    {
 +        const u32 pspAramTotal = ARGetSize();
-+        // Reserve 6.125 MiB for JKRAramHeap (AlAnm, fmapres, dmapres, main2D, msgres)
-+        // and assign remaining virtual ARAM to Z2AudioLib.
-+        const u32 pspAramAudio = (pspAramTotal > 0x680000) ? (pspAramTotal - 0x620000) : (pspAramTotal / 3);
++        // Reserve 5.75 MiB for JKRAramHeap (AlAnm, fmapres, dmapres, main2D, msgres)
++        // and assign remaining virtual ARAM (~7.75 MiB on 13.5 MiB ARAM) to Z2AudioLib.
++        const u32 pspAramAudio = (pspAramTotal > 0x620000) ? (pspAramTotal - 0x5C0000) : (pspAramTotal / 3);
 +        JFWSystem::setAramAudioBufSize(pspAramAudio);
 +    }
 +#else

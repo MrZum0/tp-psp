@@ -62,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 7, 2);
+PSP_MODULE_INFO("TP_PSP", 0, 7, 3);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -176,7 +176,21 @@ extern "C" const char* tp_dusklight_stage_name(void) {
 }
 
 void psp_terminate_handler() {
-    OSPanic("C++", 0, "Unhandled C++ exception / std::terminate()");
+    const char* what = "(no active exception / direct std::terminate)";
+    if (auto eptr = std::current_exception()) {
+        try {
+            std::rethrow_exception(eptr);
+        } catch (const std::exception& e) {
+            what = e.what() ? e.what() : "(std::exception null what)";
+        } catch (...) {
+            what = "(non-std::exception thrown)";
+        }
+    }
+    const char* stg = tp_dusklight_stage_name();
+    OSPanic("C++", 0, "std::terminate [%s | th=0x%x]: %s",
+            stg ? stg : "?",
+            static_cast<unsigned>(sceKernelGetThreadId()),
+            what);
 }
 
 void log_psp_heap_stats(const char* tag) {

@@ -56,10 +56,11 @@ alignas(64) uint8_t g_pakReadBuf[kPakReadBufSize];
 uint32_t g_pakBufStart = 0;
 uint32_t g_pakBufLen = 0;
 
-// Transient 1-entry Yaz0 cache so header peeks (offset=0, len=32) followed by full reads
-// never double-read or double-decompress compressed TPPK entries; released once consumed!
+// Transient 1-entry non-throwing Yaz0 cache so header peeks (offset=0, len=32) followed by full reads
+// never double-read or double-decompress compressed TPPK entries; released immediately on miss/consume!
 int32_t g_yaz0CacheEntry = -1;
-std::vector<uint8_t> g_yaz0CacheData;
+uint8_t* g_yaz0CacheBuf = nullptr;
+uint32_t g_yaz0CacheSize = 0;
 
 bool read_exact(SceUID fd, uint32_t offset, void* dst, uint32_t size) {
     if (fd < 0) return false;
@@ -296,33 +297,59 @@ s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 /
     } else if (e.compression == TPPK_COMP_YAZ0) {
         const int32_t entryIdx = static_cast<int32_t>(h - 1);
         if (g_yaz0Sema >= 0) sceKernelWaitSema(g_yaz0Sema, 1, nullptr);
-        if (g_yaz0CacheEntry == entryIdx && g_yaz0CacheData.size() == e.orig_size) {
-            std::memcpy(addr, g_yaz0CacheData.data() + offset, toRead);
+        if (g_yaz0CacheEntry == entryIdx && g_yaz0CacheBuf != nullptr && g_yaz0CacheSize == e.orig_size) {
+            std::memcpy(addr, g_yaz0CacheBuf + offset, toRead);
             if (static_cast<uint32_t>(offset) + toRead >= e.orig_size) {
+                std::free(g_yaz0CacheBuf);
+                g_yaz0CacheBuf = nullptr;
+                g_yaz0CacheSize = 0;
                 g_yaz0CacheEntry = -1;
-                std::vector<uint8_t>().swap(g_yaz0CacheData);
             }
             if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
-        } else if (offset == 0 && toRead == e.orig_size) {
-            if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
-            std::vector<uint8_t> comp(e.data_size);
-            if (!read_exact(g_pakFd, e.data_offset, comp.data(), e.data_size)) return -1;
-            const int32_t rc = tp_rust_yaz0_decode(comp.data(), e.data_size,
-                                                   static_cast<uint8_t*>(addr), e.orig_size);
-            if (rc < 0) return -1;
         } else {
+            // Release any stale cached entry BEFORE allocating new decompression buffers (prevents OOM!)
+            if (g_yaz0CacheBuf != nullptr) {
+                std::free(g_yaz0CacheBuf);
+                g_yaz0CacheBuf = nullptr;
+                g_yaz0CacheSize = 0;
+                g_yaz0CacheEntry = -1;
+            }
             if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
-            std::vector<uint8_t> comp(e.data_size);
-            if (!read_exact(g_pakFd, e.data_offset, comp.data(), e.data_size)) return -1;
-            std::vector<uint8_t> dec(e.orig_size);
-            const int32_t rc = tp_rust_yaz0_decode(comp.data(), e.data_size, dec.data(), e.orig_size);
-            if (rc < 0) return -1;
-            std::memcpy(addr, dec.data() + offset, toRead);
-            if (e.orig_size <= 2u * 1024u * 1024u && static_cast<uint32_t>(offset) + toRead < e.orig_size) {
-                if (g_yaz0Sema >= 0) sceKernelWaitSema(g_yaz0Sema, 1, nullptr);
-                g_yaz0CacheEntry = entryIdx;
-                g_yaz0CacheData = std::move(dec);
-                if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
+
+            auto* comp = static_cast<uint8_t*>(std::malloc(e.data_size));
+            if (!comp) return -1;
+            if (!read_exact(g_pakFd, e.data_offset, comp, e.data_size)) {
+                std::free(comp);
+                return -1;
+            }
+            if (offset == 0 && toRead == e.orig_size) {
+                const int32_t rc = tp_rust_yaz0_decode(comp, e.data_size,
+                                                       static_cast<uint8_t*>(addr), e.orig_size);
+                std::free(comp);
+                if (rc < 0) return -1;
+            } else {
+                auto* dec = static_cast<uint8_t*>(std::malloc(e.orig_size));
+                if (!dec) {
+                    std::free(comp);
+                    return -1;
+                }
+                const int32_t rc = tp_rust_yaz0_decode(comp, e.data_size, dec, e.orig_size);
+                std::free(comp);
+                if (rc < 0) {
+                    std::free(dec);
+                    return -1;
+                }
+                std::memcpy(addr, dec + offset, toRead);
+                if (e.orig_size <= 512u * 1024u && static_cast<uint32_t>(offset) + toRead < e.orig_size) {
+                    if (g_yaz0Sema >= 0) sceKernelWaitSema(g_yaz0Sema, 1, nullptr);
+                    if (g_yaz0CacheBuf != nullptr) std::free(g_yaz0CacheBuf);
+                    g_yaz0CacheBuf = dec;
+                    g_yaz0CacheSize = e.orig_size;
+                    g_yaz0CacheEntry = entryIdx;
+                    if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
+                } else {
+                    std::free(dec);
+                }
             }
         }
     }

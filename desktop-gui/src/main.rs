@@ -845,7 +845,7 @@ impl PorterApp {
                 } else {
                     self.rebuild_from_source = false;
                     ui.label(
-                        RichText::new("✓ Bundled v0.7.2 PSP Runtime Ready (Fixed character eyes, NPC textboxes, floor/shadows & 30 FPS)")
+                        RichText::new("✓ Bundled v0.7.3 PSP Runtime Ready (Fixed boot OOM, character eyes, NPC textboxes & 30 FPS)")
                             .small()
                             .color(GREEN_OK),
                     );
@@ -1610,7 +1610,7 @@ impl PorterApp {
                 .color(Color32::WHITE),
         );
         ui.label(
-            RichText::new("v0.7.2 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
+            RichText::new("v0.7.3 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
                 .color(GOLD),
         );
         ui.add_space(14.0);

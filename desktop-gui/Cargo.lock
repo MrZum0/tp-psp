@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "tp-psp"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3294,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "tp-psp-gui"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "eframe",

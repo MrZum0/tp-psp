@@ -152,6 +152,21 @@ void tp_psp_log_flush(void) { log_flush_now(); }
 
 size_t tp_psp_os_get_arena_size(void) { return g_arenaBytes; }
 
+static void* __attribute__((noinline))
+psp_os_malloc_with_headroom(size_t bytes, size_t headroomBytes) {
+    void* volatile head = std::malloc(headroomBytes);
+    if (!head) return nullptr;
+    // Touch volatile bytes + compiler barrier so GCC -O3 can NEVER delete this headroom probe!
+    volatile uint8_t* hp = static_cast<volatile uint8_t*>(head);
+    hp[0] = 0x5Au;
+    hp[headroomBytes - 1u] = 0xA5u;
+    __asm__ volatile("" : "+r"(head) :: "memory");
+    void* buf = std::malloc(bytes);
+    __asm__ volatile("" : "+r"(buf), "+r"(head) :: "memory");
+    std::free(head);
+    return buf;
+}
+
 void OSInit(void) {
     if (g_osInited) return;
     g_osInited = true;
@@ -159,13 +174,18 @@ void OSInit(void) {
     g_mainThread.priority = 16;
     register_thread(sceKernelGetThreadId(), &g_mainThread);
 
-    // Probe usable malloc heap on PSP while reserving >= 16.5 MiB headroom on 64 MiB PSP
-    // (for 14 MiB Virtual ARAM + TPPK/TPTX indices + GU fallback + STL), or 5 MiB on 32 MiB PSP-1000.
-    const size_t headroomPasses[] = { 16 * 1024 * 1024 + 512 * 1024, 13 * 1024 * 1024 + 512 * 1024, 5 * 1024 * 1024 };
+    // Probe usable malloc heap on PSP while genuinely reserving >= 17.5 MiB headroom on 64 MiB PSP
+    // (for 13-13.5 MiB Virtual ARAM + 6.5 MiB post-ARAM malloc headroom for TPTX/DL/RAM-tex/STL),
+    // or 5 MiB on 32 MiB PSP-1000. Uses volatile noinline probe immune to GCC -O3 dead-store elimination.
+    const size_t headroomPasses[] = {
+        17 * 1024 * 1024 + 512 * 1024,
+        14 * 1024 * 1024 + 512 * 1024,
+        5 * 1024 * 1024,
+    };
     const size_t candidates[] = {
-        21 * 1024 * 1024,
-        20 * 1024 * 1024,
-        18 * 1024 * 1024,
+        19 * 1024 * 1024 + 512 * 1024,
+        18 * 1024 * 1024 + 512 * 1024,
+        17 * 1024 * 1024 + 512 * 1024,
         16 * 1024 * 1024,
         12 * 1024 * 1024,
         8 * 1024 * 1024,
@@ -174,10 +194,7 @@ void OSInit(void) {
     size_t target = 0;
     for (size_t headroomBytes : headroomPasses) {
         for (size_t cand : candidates) {
-            void* probeHeadroom = std::malloc(headroomBytes);
-            if (!probeHeadroom) continue;
-            void* probeArena = std::malloc(cand);
-            std::free(probeHeadroom);
+            void* probeArena = psp_os_malloc_with_headroom(cand, headroomBytes);
             if (probeArena) {
                 g_arenaBase = probeArena;
                 target = cand;

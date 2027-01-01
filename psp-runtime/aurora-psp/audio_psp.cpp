@@ -253,20 +253,37 @@ uint32_t tp_psp_audio_get_last_work_us(void) {
     return dusk::audio::g_lastAudioWorkUs.load(std::memory_order_relaxed);
 }
 
+static void* __attribute__((noinline))
+psp_ar_calloc_with_headroom(size_t bytes, size_t headroomBytes) {
+    void* volatile head = std::malloc(headroomBytes);
+    if (!head) return nullptr;
+    // Touch volatile bytes + compiler barrier so GCC -O3 can NEVER delete this headroom probe!
+    volatile uint8_t* hp = static_cast<volatile uint8_t*>(head);
+    hp[0] = 0x3Cu;
+    hp[headroomBytes - 1u] = 0xC3u;
+    __asm__ volatile("" : "+r"(head) :: "memory");
+    void* buf = std::calloc(1, bytes);
+    __asm__ volatile("" : "+r"(buf), "+r"(head) :: "memory");
+    std::free(head);
+    return buf;
+}
+
 /* --- Dolphin AR / ARQ (Virtual ARAM) --- */
 u32 ARInit(u32* /*stack_index_addr*/, u32 /*num_entries*/) {
     if (!g_arInited) {
-        // Probe malloc() for virtual ARAM while reserving >= 6.5 MiB headroom on 64 MiB PSP
-        // (for 3 MiB RAM texture spillover + 2.5 MiB 4-way static DL cache + TPTX index + STL),
-        // falling back to 2.5 MiB headroom on 32 MiB PSP-1000.
+        // Probe calloc() for virtual ARAM while genuinely reserving >= 6.5 MiB headroom on 64 MiB PSP
+        // (for 2.25 MiB RAM texture spillover + 2.25 MiB 4-way static DL cache + TPTX index + DVD/STL),
+        // falling back to 3.5 MiB headroom on 32 MiB PSP-1000.
         const size_t headroomPasses[] = {
             6 * 1024 * 1024 + 512 * 1024,
-            2 * 1024 * 1024 + 512 * 1024,
+            3 * 1024 * 1024 + 512 * 1024,
         };
         const uint32_t candidates[] = {
-            16 * 1024 * 1024,
-            14 * 1024 * 1024,
+            13 * 1024 * 1024 + 512 * 1024,
+            13 * 1024 * 1024,
             12 * 1024 * 1024,
+            11 * 1024 * 1024,
+            10 * 1024 * 1024 + 512 * 1024,
             10 * 1024 * 1024,
             8 * 1024 * 1024,
             6 * 1024 * 1024,
@@ -275,10 +292,7 @@ u32 ARInit(u32* /*stack_index_addr*/, u32 /*num_entries*/) {
         };
         for (size_t headroomBytes : headroomPasses) {
             for (uint32_t cand : candidates) {
-                void* probeHead = std::malloc(headroomBytes);
-                if (!probeHead) continue;
-                void* buf = std::calloc(1, cand);
-                std::free(probeHead);
+                void* buf = psp_ar_calloc_with_headroom(cand, headroomBytes);
                 if (buf) {
                     g_aramBuf = static_cast<uint8_t*>(buf);
                     g_aramSize = cand;

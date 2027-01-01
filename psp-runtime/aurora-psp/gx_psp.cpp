@@ -240,7 +240,7 @@ struct CachedTexture {
 
 constexpr uint16_t kTexPoolCapacity = 1536;
 constexpr uint16_t kInvalidTexSlot = 0xFFFFu;
-constexpr uint32_t kMaxTexRamBytes = 3u * 1024u * 1024u; // 3 MiB swizzled RAM texture spillover tier (GE DMAs directly!)
+constexpr uint32_t kMaxTexRamBytes = 2304u * 1024u; // 2.25 MiB swizzled RAM texture spillover tier (GE DMAs directly!)
 uint32_t g_texRamBytesUsed = 0;
 CachedTexture g_texPool[kTexPoolCapacity]{};
 uint16_t g_texFreeList[kTexPoolCapacity]{};
@@ -3220,13 +3220,14 @@ SkinnedDlHint g_skinnedDlHint[kSkinnedHintSize]{};
 
 constexpr size_t kCompiledDlSets = 512; // 512 x 4 = 2,048 flat cache slots (& 511 = 1 cycle!)
 constexpr int kCompiledDlWays = 4;
-constexpr uint32_t kMaxCompiledDlBytes = 3072u * 1024u; // 3.0 MiB aligned static J3D cache (~131k cached verts!)
+constexpr uint32_t kMaxCompiledDlBytes = 2304u * 1024u; // 2.25 MiB aligned static J3D cache (~98k cached verts!)
 CompiledDlEntry g_compiledDlTable[kCompiledDlSets][kCompiledDlWays]{};
 uint32_t g_compiledDlBytesUsed = 0;
 size_t g_compiledDlSweep = 0;
 
-std::vector<PspVertex> g_subdivScratchA;
-std::vector<PspVertex> g_subdivScratchB;
+constexpr size_t kMaxSubdivVerts = 3072u;
+PspVertex* g_subdivBufA = nullptr;
+PspVertex* g_subdivBufB = nullptr;
 
 static inline float vtx_edge_sq(const PspVertex& a, const PspVertex& b) {
     const float dx = a.x - b.x;
@@ -3251,8 +3252,9 @@ static inline PspVertex vtx_midpoint(const PspVertex& a, const PspVertex& b) {
 // Compile-time adaptive longest-edge bisection for large 3D perspective floor/cliff triangles.
 // Runs ONCE per static DL on first load (0.000 ms/frame thereafter!) and guarantees every edge
 // stays <= 115 world units so near-camera triangles NEVER overflow PSP's [0..4095] guard band!
+// Uses non-throwing lazily-allocated raw scratch buffers (zero std::vector / std::bad_alloc!).
 static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 inGuPrim,
-                                     std::vector<PspVertex>& outTris) {
+                                     const PspVertex*& outPtr, u16& outCount) {
     if (g_gx.projType != GX_PERSPECTIVE || inCount < 3u) return false;
     if (inGuPrim != GU_TRIANGLES && inGuPrim != GU_TRIANGLE_STRIP && inGuPrim != GU_TRIANGLE_FAN) {
         return false;
@@ -3260,7 +3262,6 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
 
     constexpr float kMaxEdgeSq = 115.0f * 115.0f;
     constexpr float kSkyCutoffSq = 3500.0f * 3500.0f; // Skip giant distant skybox domes
-    constexpr size_t kMaxOutVerts = 3072u;
 
     auto scanTri = [&](const PspVertex& a, const PspVertex& b, const PspVertex& c, float& maxE2) {
         const float e01 = vtx_edge_sq(a, b);
@@ -3290,16 +3291,29 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
         return false;
     }
 
+    if (!g_subdivBufA) {
+        g_subdivBufA = static_cast<PspVertex*>(std::malloc(kMaxSubdivVerts * sizeof(PspVertex)));
+    }
+    if (!g_subdivBufB) {
+        g_subdivBufB = static_cast<PspVertex*>(std::malloc(kMaxSubdivVerts * sizeof(PspVertex)));
+    }
+    if (!g_subdivBufA || !g_subdivBufB) {
+        return false;
+    }
+
     // Expand non-degenerate triangles preserving exact CW/CCW winding parity
-    outTris.clear();
+    PspVertex* bufA = g_subdivBufA;
+    PspVertex* bufB = g_subdivBufB;
+    size_t countA = 0;
     auto emitTri = [&](const PspVertex& a, const PspVertex& b, const PspVertex& c) {
+        if (countA + 3u > kMaxSubdivVerts) return;
         const float e01 = vtx_edge_sq(a, b);
         const float e12 = vtx_edge_sq(b, c);
         const float e20 = vtx_edge_sq(c, a);
         if (e01 < 1e-4f || e12 < 1e-4f || e20 < 1e-4f) return;
-        outTris.push_back(a);
-        outTris.push_back(b);
-        outTris.push_back(c);
+        bufA[countA++] = a;
+        bufA[countA++] = b;
+        bufA[countA++] = c;
     };
 
     if (inGuPrim == GU_TRIANGLES) {
@@ -3316,48 +3330,51 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
             emitTri(inVerts[0], inVerts[i], inVerts[i + 1u]);
         }
     }
-    if (outTris.empty() || outTris.size() >= kMaxOutVerts) {
+    if (countA == 0 || countA >= kMaxSubdivVerts) {
         return false;
     }
 
     // Up to 6 adaptive longest-edge bisection passes (splits ONLY triangles > 115u!)
     for (int pass = 0; pass < 6; ++pass) {
-        g_subdivScratchB.clear();
+        size_t countB = 0;
         bool didSplit = false;
-        const size_t n = outTris.size();
-        for (size_t i = 0; i + 2u < n; i += 3u) {
-            const PspVertex& a = outTris[i];
-            const PspVertex& b = outTris[i + 1u];
-            const PspVertex& c = outTris[i + 2u];
+        for (size_t i = 0; i + 2u < countA; i += 3u) {
+            const PspVertex& a = bufA[i];
+            const PspVertex& b = bufA[i + 1u];
+            const PspVertex& c = bufA[i + 2u];
             const float e01 = vtx_edge_sq(a, b);
             const float e12 = vtx_edge_sq(b, c);
             const float e20 = vtx_edge_sq(c, a);
             const float mx = std::max(e01, std::max(e12, e20));
-            if (mx > kMaxEdgeSq && g_subdivScratchB.size() + 6u <= kMaxOutVerts) {
+            if (mx > kMaxEdgeSq && countB + 6u <= kMaxSubdivVerts) {
                 if (e01 >= e12 && e01 >= e20) {
                     const PspVertex m = vtx_midpoint(a, b);
-                    g_subdivScratchB.push_back(a); g_subdivScratchB.push_back(m); g_subdivScratchB.push_back(c);
-                    g_subdivScratchB.push_back(m); g_subdivScratchB.push_back(b); g_subdivScratchB.push_back(c);
+                    bufB[countB++] = a; bufB[countB++] = m; bufB[countB++] = c;
+                    bufB[countB++] = m; bufB[countB++] = b; bufB[countB++] = c;
                 } else if (e12 >= e20) {
                     const PspVertex m = vtx_midpoint(b, c);
-                    g_subdivScratchB.push_back(a); g_subdivScratchB.push_back(b); g_subdivScratchB.push_back(m);
-                    g_subdivScratchB.push_back(a); g_subdivScratchB.push_back(m); g_subdivScratchB.push_back(c);
+                    bufB[countB++] = a; bufB[countB++] = b; bufB[countB++] = m;
+                    bufB[countB++] = a; bufB[countB++] = m; bufB[countB++] = c;
                 } else {
                     const PspVertex m = vtx_midpoint(c, a);
-                    g_subdivScratchB.push_back(a); g_subdivScratchB.push_back(b); g_subdivScratchB.push_back(m);
-                    g_subdivScratchB.push_back(m); g_subdivScratchB.push_back(b); g_subdivScratchB.push_back(c);
+                    bufB[countB++] = a; bufB[countB++] = b; bufB[countB++] = m;
+                    bufB[countB++] = m; bufB[countB++] = b; bufB[countB++] = c;
                 }
                 didSplit = true;
-            } else if (g_subdivScratchB.size() + 3u <= kMaxOutVerts) {
-                g_subdivScratchB.push_back(a);
-                g_subdivScratchB.push_back(b);
-                g_subdivScratchB.push_back(c);
+            } else if (countB + 3u <= kMaxSubdivVerts) {
+                bufB[countB++] = a;
+                bufB[countB++] = b;
+                bufB[countB++] = c;
             }
         }
-        outTris.swap(g_subdivScratchB);
+        std::swap(bufA, bufB);
+        countA = countB;
         if (!didSplit) break;
     }
-    return !outTris.empty();
+    if (countA == 0) return false;
+    outPtr = bufA;
+    outCount = static_cast<u16>(countA);
+    return true;
 }
 
 static inline int detect_uniform_pnmtx_slot(const u8* p, size_t payloadBytes,
@@ -3535,9 +3552,11 @@ static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_
     const PspVertex* srcVerts = g_immVerts;
     u16 finalCount = parsed;
     u8 finalPrim = guPrim;
-    if (try_subdivide_large_tris(g_immVerts, parsed, guPrim, g_subdivScratchA)) {
-        srcVerts = g_subdivScratchA.data();
-        finalCount = static_cast<u16>(g_subdivScratchA.size());
+    const PspVertex* subPtr = nullptr;
+    u16 subCount = 0;
+    if (try_subdivide_large_tris(g_immVerts, parsed, guPrim, subPtr, subCount)) {
+        srcVerts = subPtr;
+        finalCount = subCount;
         finalPrim = GU_TRIANGLES;
     }
 
