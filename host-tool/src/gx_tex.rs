@@ -425,7 +425,149 @@ pub fn swizzle_psp_16x8(src: &[u8], row_bytes: usize, height: usize) -> Vec<u8> 
     dst
 }
 
+/// Fast pure-Rust Sony PSP hardware `GU_PSM_DXT1` block compressor (4 bits/pixel).
+/// Encodes 4x4 RGBA8888 blocks into PSP's exact DXT1 layout:
+///   bytes 0..4: 4 rows of LSB-first 2-bit color indices
+///   bytes 4..6: c0 (little-endian RGB565)
+///   bytes 6..8: c1 (little-endian RGB565)
+/// Uses bounding-box endpoint selection (opaque mode when all pixels are opaque,
+/// 1-bit alpha transparency mode when any pixel has alpha < 128), cutting downscaled
+/// 3D world textures by 4x vs 16-bit 5650/5551 (e.g. 128x128 = only 8 KiB in VRAM!).
+pub fn encode_rgba_to_psp_dxt1(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    let mut dst = vec![0u8; bw * bh * 8];
+
+    #[inline]
+    fn rgb888_to_565(r: u8, g: u8, b: u8) -> u16 {
+        (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+    }
+
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut blk = [[0u8; 4]; 16];
+            let mut has_alpha = false;
+            let mut min_r = 255u8;
+            let mut min_g = 255u8;
+            let mut min_b = 255u8;
+            let mut max_r = 0u8;
+            let mut max_g = 0u8;
+            let mut max_b = 0u8;
+
+            for y in 0..4 {
+                let py = (by * 4 + y).min(h - 1);
+                for x in 0..4 {
+                    let px = (bx * 4 + x).min(w - 1);
+                    let o = (py * w + px) * 4;
+                    let c = [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]];
+                    blk[y * 4 + x] = c;
+                    if c[3] < 128 {
+                        has_alpha = true;
+                    } else {
+                        min_r = min_r.min(c[0]);
+                        min_g = min_g.min(c[1]);
+                        min_b = min_b.min(c[2]);
+                        max_r = max_r.max(c[0]);
+                        max_g = max_g.max(c[1]);
+                        max_b = max_b.max(c[2]);
+                    }
+                }
+            }
+
+            // Inset bounding box slightly by 1/16 to reduce outlier endpoint error
+            if max_r >= min_r {
+                let ir = (max_r - min_r) >> 4;
+                let ig = (max_g - min_g) >> 4;
+                let ib = (max_b - min_b) >> 4;
+                min_r = min_r.saturating_add(ir);
+                min_g = min_g.saturating_add(ig);
+                min_b = min_b.saturating_add(ib);
+                max_r = max_r.saturating_sub(ir);
+                max_g = max_g.saturating_sub(ig);
+                max_b = max_b.saturating_sub(ib);
+            } else {
+                min_r = 0; min_g = 0; min_b = 0;
+                max_r = 0; max_g = 0; max_b = 0;
+            }
+
+            let mut c0 = rgb888_to_565(max_r, max_g, max_b);
+            let mut c1 = rgb888_to_565(min_r, min_g, min_b);
+
+            if has_alpha {
+                if c0 > c1 {
+                    core::mem::swap(&mut c0, &mut c1);
+                }
+            } else {
+                if c0 < c1 {
+                    core::mem::swap(&mut c0, &mut c1);
+                }
+                if c0 == c1 {
+                    if c0 < 0xFFFF {
+                        c0 += 1;
+                    } else {
+                        c1 -= 1;
+                    }
+                }
+            }
+
+            let p0 = decode_rgb565_be(c0);
+            let p1 = decode_rgb565_be(c1);
+            let mut pal = [[0u8; 3]; 4];
+            pal[0] = [p0[0], p0[1], p0[2]];
+            pal[1] = [p1[0], p1[1], p1[2]];
+            let active_colors = if has_alpha {
+                for ch in 0..3 {
+                    pal[2][ch] = ((p0[ch] as u16 + p1[ch] as u16) / 2) as u8;
+                }
+                3
+            } else {
+                for ch in 0..3 {
+                    pal[2][ch] = ((2 * p0[ch] as u16 + p1[ch] as u16) / 3) as u8;
+                    pal[3][ch] = ((p0[ch] as u16 + 2 * p1[ch] as u16) / 3) as u8;
+                }
+                4
+            };
+
+            let d_off = (by * bw + bx) * 8;
+            for row in 0..4 {
+                let mut bits = 0u8;
+                for col in 0..4 {
+                    let px = blk[row * 4 + col];
+                    let best_idx = if has_alpha && px[3] < 128 {
+                        3u8
+                    } else {
+                        let mut best = 0u8;
+                        let mut best_err = u32::MAX;
+                        for ci in 0..active_colors {
+                            let dr = px[0] as i32 - pal[ci][0] as i32;
+                            let dg = px[1] as i32 - pal[ci][1] as i32;
+                            let db = px[2] as i32 - pal[ci][2] as i32;
+                            let err = (dr * dr * 2 + dg * dg * 4 + db * db) as u32;
+                            if err < best_err {
+                                best_err = err;
+                                best = ci as u8;
+                            }
+                        }
+                        best
+                    };
+                    // PSP DXT1 uses LSB-first 2-bit indices per row
+                    bits |= best_idx << (col * 2);
+                }
+                dst[d_off + row] = bits;
+            }
+            dst[d_off + 4] = (c0 & 0xFF) as u8;
+            dst[d_off + 5] = (c0 >> 8) as u8;
+            dst[d_off + 6] = (c1 & 0xFF) as u8;
+            dst[d_off + 7] = (c1 >> 8) as u8;
+        }
+    }
+    dst
+}
+
 /// Convert a single GameCube GX texture into a PSP-native pre-swizzled GU texture.
+/// When `is_world_3d` is true, gently downscales large 3D world/model textures and
+/// encodes opaque / 1-bit-cutout textures into hardware `GU_PSM_DXT1` (4 bpp) so
+/// entire 3D scenes stay resident in PSP eDRAM without thrashing!
 pub fn convert_gx_texture(
     tex_data: &[u8],
     w: u16,
@@ -435,14 +577,39 @@ pub fn convert_gx_texture(
     tlut_fmt: u8,
     max_dim: u16,
 ) -> Option<ConvertedPspTexture> {
+    convert_gx_texture_ex(tex_data, w, h, fmt, tlut, tlut_fmt, max_dim, false)
+}
+
+pub fn convert_gx_texture_ex(
+    tex_data: &[u8],
+    w: u16,
+    h: u16,
+    fmt: u8,
+    tlut: &[u8],
+    tlut_fmt: u8,
+    max_dim: u16,
+    is_world_3d: bool,
+) -> Option<ConvertedPspTexture> {
     if w == 0 || h == 0 || w > 1024 || h > 1024 || tex_data.is_empty() {
         return None;
     }
     let gx_hash = compute_gx_tex_hash(tex_data, w, h, fmt);
-    let pw = clamp_pow2(w, max_dim);
-    let ph = clamp_pow2(h, max_dim);
+    // Gently downscale large 3D model/world textures (>= 128px) by 1 power-of-2 step when
+    // targeting Slim/Fat PSP profiles, keeping 2D UI/HUD crisp at full max_dim.
+    let target_w = if is_world_3d && w >= 128 && max_dim <= 128 {
+        (w / 2).max(16)
+    } else {
+        w
+    };
+    let target_h = if is_world_3d && h >= 128 && max_dim <= 128 {
+        (h / 2).max(16)
+    } else {
+        h
+    };
+    let pw = clamp_pow2(target_w, max_dim);
+    let ph = clamp_pow2(target_h, max_dim);
 
-    // Zero-recompression CMPR -> PSP hardware DXT1 when already power-of-2 within max_dim
+    // Zero-recompression CMPR -> PSP hardware DXT1 when already exact power-of-2 size
     if fmt == GX_TF_CMPR && w == pw && h == ph && (w & 3) == 0 && (h & 3) == 0 {
         let dxt1 = convert_cmpr_to_psp_dxt1(tex_data, w, h);
         return Some(ConvertedPspTexture {
@@ -461,9 +628,10 @@ pub fn convert_gx_texture(
     let rgba_orig = decode_gx_to_rgba(tex_data, w, h, fmt, tlut, tlut_fmt);
     let rgba = resample_rgba_bilinear(&rgba_orig, w as usize, h as usize, pw as usize, ph as usize);
 
-    // Pick compact 16-bit PSP format:
-    // - GU_PSM_5650 for opaque textures (best RGB precision)
-    // - GU_PSM_5551 for 1-bit cutout/foliage alpha (5-bit RGB + 1-bit alpha)
+    // Pick compact PSP format:
+    // - GU_PSM_DXT1 (4 bpp!) for opaque or 1-bit cutout 3D world textures >= 16x16
+    // - GU_PSM_5650 for opaque 2D/UI textures (best RGB precision)
+    // - GU_PSM_5551 for 1-bit cutout 2D/UI textures
     // - GU_PSM_4444 for smooth translucent alpha
     let mut has_transparent = false;
     let mut has_semi_alpha = false;
@@ -476,6 +644,22 @@ pub fn convert_gx_texture(
             }
         }
     }
+
+    if is_world_3d && !has_semi_alpha && pw >= 16 && ph >= 16 && (pw & 3) == 0 && (ph & 3) == 0 {
+        let dxt1 = encode_rgba_to_psp_dxt1(&rgba, pw as usize, ph as usize);
+        return Some(ConvertedPspTexture {
+            gx_hash,
+            orig_width: w,
+            orig_height: h,
+            width: pw,
+            height: ph,
+            orig_gx_fmt: fmt,
+            psp_psm: GU_PSM_DXT1,
+            swizzled: false,
+            bytes: dxt1,
+        });
+    }
+
     let psp_psm = if !has_transparent {
         GU_PSM_5650
     } else if !has_semi_alpha {
@@ -531,6 +715,14 @@ pub fn convert_gx_texture(
 
 /// Parse a standalone `.bti` binary image (32-byte Nintendo BTI header + texels + optional TLUT).
 pub fn parse_and_convert_bti(bti: &[u8], max_dim: u16) -> Option<ConvertedPspTexture> {
+    parse_and_convert_bti_ex(bti, max_dim, false)
+}
+
+pub fn parse_and_convert_bti_ex(
+    bti: &[u8],
+    max_dim: u16,
+    is_world_3d: bool,
+) -> Option<ConvertedPspTexture> {
     if bti.len() < 32 {
         return None;
     }
@@ -557,11 +749,11 @@ pub fn parse_and_convert_bti(bti: &[u8], max_dim: u16) -> Option<ConvertedPspTex
         &[]
     };
 
-    convert_gx_texture(tex_data, w, h, fmt, tlut, pal_fmt, max_dim)
+    convert_gx_texture_ex(tex_data, w, h, fmt, tlut, pal_fmt, max_dim, is_world_3d)
 }
 
 /// Scan a Nintendo J3D `.bmd` / `.bdl` model file for its `TEX1` section and convert
-/// every embedded BTI texture header into PSP-native GU textures.
+/// every embedded BTI texture header into downscaled & DXT1-optimized PSP-native GU textures.
 pub fn extract_and_convert_bmd_textures(bmd: &[u8], max_dim: u16) -> Vec<ConvertedPspTexture> {
     let mut results = Vec::new();
     if bmd.len() < 0x40 || (&bmd[0..4] != b"J3D2") {
@@ -585,7 +777,7 @@ pub fn extract_and_convert_bmd_textures(bmd: &[u8], max_dim: u16) -> Vec<Convert
                     break;
                 }
                 let entry = &chunk[h_off..];
-                if let Some(conv) = parse_and_convert_bti(entry, max_dim) {
+                if let Some(conv) = parse_and_convert_bti_ex(entry, max_dim, true) {
                     results.push(conv);
                 }
             }
@@ -611,5 +803,16 @@ mod tests {
             compute_gx_tex_hash(&fra, 64, 64, GX_TF_I4),
             "Textures with >128 bytes of shared leading padding must not collide in TPTX v2"
         );
+    }
+
+    #[test]
+    fn test_world_3d_downscale_and_dxt1_compression() {
+        // 256x256 opaque RGB565 texture (128 KiB) -> Slim world max 128px -> 128x128 DXT1 (8 KiB!)
+        let src = vec![0xF8u8; gx_tex_byte_size(GX_TF_RGB565, 256, 256)];
+        let conv = convert_gx_texture_ex(&src, 256, 256, GX_TF_RGB565, &[], 0, 128, true).unwrap();
+        assert_eq!(conv.width, 128);
+        assert_eq!(conv.height, 128);
+        assert_eq!(conv.psp_psm, GU_PSM_DXT1);
+        assert_eq!(conv.bytes.len(), (128 / 4) * (128 / 4) * 8);
     }
 }

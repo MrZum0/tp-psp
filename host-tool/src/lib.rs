@@ -161,14 +161,18 @@ where
     }
 
     let max_tex = max_tex_override.unwrap_or_else(|| profile.default_max_tex());
+    let world_max_tex = max_tex_override
+        .map(|m| (m / 2).max(64))
+        .unwrap_or_else(|| profile.default_world_max_tex());
     log(&format!(
-        "Reading {} [{} | {} | rev {}] (profile={}, max_tex={}px)",
+        "Reading {} [{} | {} | rev {}] (profile={}, ui_tex={}px, world_3d_tex={}px+DXT1)",
         rom_path.display(),
         disc.header.game_id,
         disc.header.region.name(),
         disc.header.revision,
         profile.name(),
-        max_tex
+        max_tex,
+        world_max_tex
     ));
 
     let fst = disc.parse_fst()?;
@@ -243,7 +247,7 @@ where
                                 textures.push(conv);
                             }
                         } else if rname.ends_with(".bmd") || rname.ends_with(".bdl") {
-                            textures.extend(extract_and_convert_bmd_textures(rf.data, max_tex));
+                            textures.extend(extract_and_convert_bmd_textures(rf.data, world_max_tex));
                         }
                     }
                 }
@@ -252,7 +256,7 @@ where
                     textures.push(conv);
                 }
             } else if lower.ends_with(".bmd") || lower.ends_with(".bdl") {
-                textures.extend(extract_and_convert_bmd_textures(inspect_slice, max_tex));
+                textures.extend(extract_and_convert_bmd_textures(inspect_slice, world_max_tex));
             } else if lower.ends_with(".ast") {
                 ast = parse_ast_header(&entry.path, inspect_slice);
             } else if lower.ends_with(".thp") {

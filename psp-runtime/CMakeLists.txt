@@ -21,6 +21,8 @@ set(TP_PSP_COMMON_FLAGS
     -Os
     -G0
     -fsigned-char
+    -fno-math-errno
+    -fno-trapping-math
     -ffunction-sections
     -fdata-sections
     -Wno-multichar
@@ -94,12 +96,13 @@ add_library(aurora_psp STATIC
     aurora-psp/audio_psp.cpp
     aurora-psp/gx_psp.cpp
     aurora-psp/gd_psp.cpp
+    aurora-psp/me_psp.cpp
     aurora-psp/aurora_psp.cpp
     aurora-psp/psp_hud.cpp
 )
 target_include_directories(aurora_psp PUBLIC ${TP_PSP_INCLUDE_DIRS})
 target_compile_definitions(aurora_psp PUBLIC ${TP_PSP_COMPILE_DEFS})
-target_compile_options(aurora_psp PRIVATE ${TP_PSP_COMMON_FLAGS})
+target_compile_options(aurora_psp PRIVATE ${TP_PSP_COMMON_FLAGS} -O2)
 
 # -------------------------------------------------------------------------
 # 2. Full Upstream TwilitRealm/dusklight Engine (JSYSTEM + SSYSTEM + DOLZEL + Z2AudioLib)
@@ -198,6 +201,11 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
         ${TP_PSP_COMMON_FLAGS}
         $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
     )
+    set_source_files_properties(
+        "${DUSKLIGHT_ROOT}/src/dusk/audio/Adpcm.cpp"
+        "${DUSKLIGHT_ROOT}/src/dusk/audio/DuskDsp.cpp"
+        PROPERTIES COMPILE_OPTIONS "-O2"
+    )
 
     # DOLZEL + Z2AudioLib + Dusk settings + Profile Table as OBJECT library so all 24
     # DOLZEL scene/overlap profiles (LOGO_SCENE, NAME_SCENE, ROOM_SCENE, OVERLAP0..11, etc.)
@@ -276,7 +284,7 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.42"
+        VERSION "00.50"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX

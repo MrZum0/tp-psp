@@ -6,6 +6,7 @@
 
 #include <dolphin/pad.h>
 #include <tp_psp_accel.h>
+#include "me_psp.h"
 
 #include <pspdebug.h>
 #include <pspdisplay.h>
@@ -92,8 +93,10 @@ void tp_psp_hud_show_boot_banner(const char* statusLine) {
                          static_cast<unsigned>(tp_psp_os_get_arena_size() / 1024),
                          static_cast<unsigned>(sceKernelMaxFreeMemSize() / 1024));
     pspDebugScreenSetXY(2, 12);
-    pspDebugScreenPrintf("eDRAM Cache : %u KiB free / %u KiB used",
-                         vramFree / 1024, vramUsed / 1024);
+    pspDebugScreenPrintf("eDRAM VRAM  : %u MiB (%u KiB free) | ME Co-Proc: %s",
+                         tp_psp_hw_get_edram_size() / (1024u * 1024u),
+                         vramFree / 1024,
+                         tp_psp_me_is_active() ? "ACTIVE" : "Allegrex+VFPU");
 
     pspDebugScreenSetTextColor(0x0080FF80u);
     pspDebugScreenSetXY(2, 15);
@@ -148,13 +151,16 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
 
     pspDebugScreenSetTextColor(0x0060D8FFu);
     pspDebugScreenSetXY(1, 0);
-    pspDebugScreenPrintf("TP-PSP v0.4.2 [%s | Stage:%s | %u TPTX] %.1f FPS",
-                         gameId, stageName ? stageName : "BOOT", tp_psp_gx_get_tptx_count(), s_measuredFps);
+    pspDebugScreenPrintf("TP-PSP v0.5.0 [%s | %s | %uM VRAM | ME:%s] %.1f FPS",
+                         gameId, stageName ? stageName : "BOOT",
+                         tp_psp_hw_get_edram_size() / (1024u * 1024u),
+                         tp_psp_me_is_active() ? "ON" : "CPU",
+                         s_measuredFps);
 
     pspDebugScreenSetTextColor(0x0090FF90u);
     pspDebugScreenSetXY(1, 1);
-    pspDebugScreenPrintf("Draws:%u Vtx:%u | eDRAM:%uK | Heap:%uK | Tick:%u",
-                         draws, verts, vramFree / 1024, heapFree / 1024, coreTicks);
+    pspDebugScreenPrintf("Draws:%u Vtx:%u | eDRAM:%uK | TPTX:%u | Heap:%uK",
+                         draws, verts, vramFree / 1024, tp_psp_gx_get_tptx_count(), heapFree / 1024);
 
     pspDebugScreenSetTextColor(0x00D0E0F0u);
     pspDebugScreenSetXY(1, 32);

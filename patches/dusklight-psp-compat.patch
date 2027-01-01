@@ -149,6 +149,32 @@ index 3c329e0..6f08441 100644
  #else
  JKRHeap* JKRHeap::sCurrentHeap;
  #endif
+diff --git a/libs/JSystem/src/JUtility/JUTResFont.cpp b/libs/JSystem/src/JUtility/JUTResFont.cpp
+index 3f31961..60fdcf4 100644
+--- a/libs/JSystem/src/JUtility/JUTResFont.cpp
++++ b/libs/JSystem/src/JUtility/JUTResFont.cpp
+@@ -58,6 +58,12 @@ bool JUTResFont::initiate(const ResFONT* pFont, JKRHeap* pHeap) {
+ 
+ #if TARGET_PC
+ void JUTResFont::initJoinedTexture() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Sony PSP GU hardware max texture dimension is 512x512; joining all font glyph pages
++    // vertically exceeds 512px and breaks font rendering. Use GameCube per-page textures instead.
++    mJoinedTextureHeight = 0;
++    return;
++#endif
+     if (mGly1BlockNum != 1) {
+         CRASH("mGly1BlockNum must be 1!");
+     }
+@@ -491,7 +497,7 @@ void JUTResFont::loadImage(int code, GXTexMapID id FONT_DRAW_CTX){
+         mWidth = cellCol * cellW;
+         mHeight = cellRow * cellH;
+ 
+-#if TARGET_PC
++#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+         mHeight += texH * pageIdx;
+ 
+         if (!context || !context->isTextureLoaded) {
 diff --git a/libs/JSystem/src/JUtility/JUTXfb.cpp b/libs/JSystem/src/JUtility/JUTXfb.cpp
 index ac66621..56572aa 100644
 --- a/libs/JSystem/src/JUtility/JUTXfb.cpp
@@ -222,6 +248,33 @@ index 3015130..33a52d6 100644
  
  typedef struct ModMeta {
      uint32_t struct_size;
+diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
+index c47cd17..5002a2c 100644
+--- a/src/d/actor/d_grass.inc
++++ b/src/d/actor/d_grass.inc
+@@ -854,6 +854,9 @@ void dGrass_packet_c::draw() {
+ 
+             bool open = false;
+             u32 emitted = 0;
++#if defined(TARGET_PSP) || defined(__PSP__)
++            u32 pspBladeIndex = 0;
++#endif
+             for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
+                 if (!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(blade->field_0x01, 2)) {
+                     continue;  // clipped
+@@ -866,6 +869,12 @@ void dGrass_packet_c::draw() {
+                 if (bladeKusaTex != kusaTex || (blade->field_0x02 < 0) != cut) {
+                     continue;
+                 }
++#if defined(TARGET_PSP) || defined(__PSP__)
++                // Thin dense grass tufts by 50% on Sony PSP to cut outdoor GE geometry load cleanly
++                if ((pspBladeIndex++ & 1u) != 0u) {
++                    continue;
++                }
++#endif
+ 
+                 if (!open) {
+                     if (kusaTex) {
 diff --git a/src/dusk/audio/Adpcm.cpp b/src/dusk/audio/Adpcm.cpp
 index 67b9ac9..91297a3 100644
 --- a/src/dusk/audio/Adpcm.cpp
@@ -243,7 +296,7 @@ index 67b9ac9..91297a3 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..b8b7a37 100644
+index 92bfb74..e2d95da 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -463,7 +516,76 @@ index 92bfb74..b8b7a37 100644
      }
  
      channel.mAramStreamPosition = channel.mWaveAramAddress + ConvertSamplesToDataLength(channel, channel.mSamplePosition);
-@@ -460,11 +514,19 @@ static void RenderChannel(
+@@ -391,6 +445,60 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+  * Adapts IIR biquad filter coeffs for fs = 32kHz -> 48kHz, Hz-preserving.
+  */
+ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Sony PSP Allegrex has NO hardware double-precision FPU: evaluate strictly in
++    // single-precision float (`f32`) to avoid expensive software `f64` math per voice!
++    constexpr f32 kOldRate = 32000.0f;
++    constexpr f32 kNewRate = static_cast<f32>(SampleRate);
++    constexpr f32 kGamma = kOldRate / kNewRate;
++
++    if (b1 == 0.0f && b2 == 0.0f && a1 == 0.0f && a2 == 0.0f) {
++        return {0.0f, 0.0f, 0.0f, 0.0f};
++    }
++
++    auto mapReal = [&](f32 r) -> f32 {
++        const f32 ar = fabsf(r);
++        if (ar < 1e-7f) return 0.0f;
++        const f32 p = powf(ar, kGamma);
++        return (r >= 0.0f) ? p : -p;
++    };
++
++    f32 p1r, p1i, p2r, p2i;
++    f32 p1nr, p1ni, p2nr, p2ni;
++    const f32 disc = a1 * a1 + 4.0f * a2;
++    if (disc >= 0.0f) {
++        const f32 sq = sqrtf(disc);
++        p1r = (a1 + sq) * 0.5f; p1i = 0.0f;
++        p2r = (a1 - sq) * 0.5f; p2i = 0.0f;
++        p1nr = mapReal(p1r); p1ni = 0.0f;
++        p2nr = mapReal(p2r); p2ni = 0.0f;
++    } else {
++        const f32 sq = sqrtf(-disc);
++        p1r = a1 * 0.5f; p1i =  sq * 0.5f;
++        p2r = a1 * 0.5f; p2i = -sq * 0.5f;
++        const f32 rad = sqrtf(p1r * p1r + p1i * p1i);
++        const f32 th  = atan2f(p1i, p1r);
++        const f32 nr  = (rad > 1e-7f) ? powf(rad, kGamma) : 0.0f;
++        const f32 nt  = th * kGamma;
++        p1nr = nr * cosf(nt); p1ni =  nr * sinf(nt);
++        p2nr = p1nr;          p2ni = -p1ni;
++    }
++    const f32 a1n = p1nr + p2nr;
++    const f32 a2n = -(p1nr * p2nr - p1ni * p2ni);
++    const f32 z0n = (b1 == 0.0f) ? 0.0f : mapReal(-b2 / b1);
++
++    // DC gain matching (fRef = 0) with fallback when DC pole is on unit circle
++    const f32 denOldDc = 1.0f - a1 - a2;
++    const f32 denNewDc = 1.0f - a1n - a2n;
++    f32 K = 1.0f;
++    if (fabsf(denOldDc) > 1e-4f && fabsf(denNewDc) > 1e-4f && fabsf(1.0f - z0n) > 1e-4f) {
++        K = ((b1 + b2) / denOldDc) * (denNewDc / (1.0f - z0n));
++    } else {
++        K = b1;
++    }
++    if (!std::isfinite(K)) K = 0.0f;
++    return {K, -K * z0n, a1n, a2n};
++#else
+     using cplx = std::complex<f64>;
+ 
+     constexpr auto kOldRate = 32000.0;
+@@ -446,6 +554,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
+     f64 K = (hOldRef / shapeNewRef).real();
+ 
+     return {float(K), float(-K * z0n), float(a1n), float(a2n)};
++#endif
+ }
+ 
+ /**
+@@ -460,11 +569,19 @@ static void RenderChannel(
          ResetChannel(channel, aux);
      }
  
@@ -484,7 +606,7 @@ index 92bfb74..b8b7a37 100644
  
      FillDecodeBuf(channel, aux, needed);
  
-@@ -531,11 +593,12 @@ static void RenderChannel(
+@@ -531,11 +648,12 @@ static void RenderChannel(
  
      // move any remaining samples in the decode buf to the beginning
      int remainingDecodeBuf = aux.decodeBufCount - srcIdx;
@@ -500,7 +622,7 @@ index 92bfb74..b8b7a37 100644
  }
  
  struct VolumeValue {
-@@ -817,6 +880,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -817,8 +935,107 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
  
      GenerateEvolvingHarmonic();
  
@@ -510,8 +632,105 @@ index 92bfb74..b8b7a37 100644
 +
      std::span voices(JASDsp::CH_BUF, DSP_CHANNELS);
  
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Sony PSP fast stereo path: avoid zeroing 8-channel OutputSubframe (2.5 KiB/voice),
++    // skip silent non-streaming voices before ADPCM decode, and cap active voices to 24
++    // so Allegrex keeps >= 90% CPU headroom for 3D gameplay & GE command generation.
++    int activeRendered = 0;
++    constexpr int kPspMaxActiveVoices = 24;
++    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
++        auto& voice = voices[i];
++        auto& aux = ChannelAux[i];
++
++        if (!voice.mIsActive || voice.mPauseFlag) {
++            continue;
++        }
++        if (voice.mForcedStop) {
++            voice.mIsFinished = true;
++            continue;
++        }
++
++        // Fast stereo volume computation before decoding ADPCM
++        f32 lTarget = 0.0f, lInit = 0.0f, rTarget = 0.0f, rInit = 0.0f;
++        if (voice.mAutoMixerBeenSet) {
++            const f32 vol = VolumeFromU16(voice.mAutoMixerVolume);
++            const f32 initVol = VolumeFromU16(voice.mAutoMixerInitVolume);
++            const f32 right = static_cast<f32>(voice.mAutoMixerPanDolby >> 8) * (1.0f / 127.0f);
++            const f32 left = 1.0f - right;
++            lTarget = left * vol; lInit = left * initVol;
++            rTarget = right * vol; rInit = right * initVol;
++        } else {
++            for (const auto& outChannel : voice.mOutputChannels) {
++                if (outChannel.mBusConnect == 0x0D00) {
++                    lTarget = VolumeFromU16(outChannel.mTargetVolume);
++                    lInit = VolumeFromU16(outChannel.mCurrentVolume);
++                } else if (outChannel.mBusConnect == 0x0D60) {
++                    rTarget = VolumeFromU16(outChannel.mTargetVolume);
++                    rInit = VolumeFromU16(outChannel.mCurrentVolume);
++                }
++            }
++        }
++
++        f32& prevL = aux.prevVolume[0];
++        f32& prevR = aux.prevVolume[1];
++        if (std::isnan(prevL)) prevL = lInit;
++        if (std::isnan(prevR)) prevR = rInit;
++
++        const bool isSilent = (prevL == 0.0f && lTarget == 0.0f && prevR == 0.0f && rTarget == 0.0f);
++        if (isSilent && voice.mResetFlag == 0 && !voice.mLoopFlag) {
++            // Advance sample counter cheaply without decoding muted non-looping SFX
++            const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
++            if (voice.mSamplesLeft <= stepSamples) {
++                voice.mSamplesLeft = 0;
++                voice.mIsFinished = true;
++            } else {
++                voice.mSamplesLeft -= stepSamples;
++                voice.mSamplePosition += stepSamples;
++            }
++            continue;
++        }
++
++        if (activeRendered >= kPspMaxActiveVoices) {
++            prevL = lTarget;
++            prevR = rTarget;
++            continue;
++        }
++
++        DspSubframe monoBuf = {};
++        if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
++            RenderOscChannel(voice, aux, monoBuf);
++        } else {
++            if (!ValidateChannelWaveFormat(voice)) {
++                voice.mIsFinished = true;
++                continue;
++            }
++            RenderChannel(voice, aux, monoBuf);
++        }
++        ++activeRendered;
++
++        if (!isSilent) {
++            auto& dstL = subframe.channels[0];
++            auto& dstR = subframe.channels[1];
++            const f32 stepL = (lTarget - prevL) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
++            const f32 stepR = (rTarget - prevR) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
++            f32 gL = prevL;
++            f32 gR = prevR;
++            for (int j = 0; j < DSP_SUBFRAME_SIZE; ++j) {
++                const f32 s = monoBuf[j];
++                dstL[j] += s * gL;
++                dstR[j] += s * gR;
++                gL += stepL;
++                gR += stepR;
++            }
++            prevL = lTarget;
++            prevR = rTarget;
++        }
++    }
++#else
      DspSubframe reverbInputL = {};
-@@ -847,7 +914,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+     DspSubframe reverbInputR = {};
+     bool anyReverbInput = false;
+@@ -847,7 +1064,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
          if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
              RenderOscChannel(voice, aux, monoBuf);
          } else {
@@ -523,6 +742,14 @@ index 92bfb74..b8b7a37 100644
              RenderChannel(voice, aux, monoBuf);
          }
  
+@@ -944,6 +1164,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+             subframe.channels[1][j] += r * HrtfGain;
+         }
+     }
++#endif
+ 
+     for (int i = 0; i < OutChannelCount; i++) {
+         auto& channel = subframe.channels[i];
 diff --git a/src/dusk/config_var.hpp b/src/dusk/config_var.hpp
 index c4d3ac1..e4138f0 100644
 --- a/src/dusk/config_var.hpp

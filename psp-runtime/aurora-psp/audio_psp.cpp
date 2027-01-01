@@ -27,6 +27,7 @@
 #include <dusk/audio/DuskAudioSystem.h>
 #include <dusk/audio/DuskDsp.hpp>
 #include <tp_psp_accel.h>
+#include "me_psp.h"
 
 #include <pspaudio.h>
 #include <pspkernel.h>
@@ -43,7 +44,7 @@ namespace dusk::audio {
 
 namespace {
 
-constexpr int kPspChunkFrames = DSP_SUBFRAME_SIZE * 4; // 320 stereo frames @ 48 kHz (~6.67 ms)
+constexpr int kPspChunkFrames = DSP_SUBFRAME_SIZE * 8; // 640 stereo frames @ 48 kHz (~13.33 ms, half context-switch overhead)
 constexpr int kRingFrames = 4096;
 constexpr int kExtChannels = 2;
 constexpr int kExtSrcInSampleCount = DSP_SUBFRAME_SIZE * 2;
@@ -144,7 +145,9 @@ void render_one_audio_frame() {
 
     JASAudioThread::setDSPSyncCount(countSubframes);
     for (u32 i = 0; i < countSubframes; ++i) {
-        g_subframeBuf = {};
+        // Only clear active stereo channels (0..1) instead of all 8 surround channels
+        g_subframeBuf.channels[0].fill(0.0f);
+        g_subframeBuf.channels[1].fill(0.0f);
         JASDriver::updateDSP();
         DspRender(g_subframeBuf);
 
@@ -177,7 +180,7 @@ int psp_audio_thread(SceSize /*args*/, void* /*argp*/) {
         if (g_jasReady.load(std::memory_order_acquire) &&
             !g_audioPaused.load(std::memory_order_relaxed)) {
             int safety = 0;
-            while ((g_ringWrite - g_ringRead) < kPspChunkFrames && safety++ < 4) {
+            while ((g_ringWrite - g_ringRead) < kPspChunkFrames && safety++ < 8) {
                 render_one_audio_frame();
             }
             const uint32_t avail = g_ringWrite - g_ringRead;
@@ -193,7 +196,7 @@ int psp_audio_thread(SceSize /*args*/, void* /*argp*/) {
         if (g_srcReserved) {
             sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, out);
         } else {
-            sceKernelDelayThread(7000);
+            sceKernelDelayThread(13000);
         }
         bufIdx ^= 1;
     }
@@ -227,9 +230,11 @@ void Initialize() {
 
     g_jasReady.store(true, std::memory_order_release);
 
+    tp_psp_me_init();
+
     if (!g_audioRunning.load()) {
         g_audioRunning.store(true);
-        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x16, 0x14000,
+        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x1C, 0x14000,
                                               PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
         if (g_audioThread >= 0) {
             sceKernelStartThread(g_audioThread, 0, nullptr);

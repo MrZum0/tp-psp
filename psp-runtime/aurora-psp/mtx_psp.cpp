@@ -175,8 +175,8 @@ void C_MTXRotTrig(Mtx m, char axis, f32 sinA, f32 cosA) {
 void C_MTXRotAxisRad(Mtx m, const Vec* axis, f32 rad) {
     Vec v;
     C_VECNormalize(axis, &v);
-    const f32 s = std::sin(rad);
-    const f32 c = std::cos(rad);
+    const f32 s = sinf(rad);
+    const f32 c = cosf(rad);
     const f32 t = 1.0f - c;
     const f32 x = v.x, y = v.y, z = v.z;
 
@@ -211,7 +211,7 @@ void C_MTXLightFrustum(Mtx m, f32 t, f32 b, f32 l, f32 r, f32 n, f32 scaleS, f32
 
 void C_MTXLightPerspective(Mtx m, f32 fovY, f32 aspect, f32 scaleS, f32 scaleT, f32 transS, f32 transT) {
     const f32 angle = fovY * 0.5f * 0.01745329252f;
-    const f32 cot = 1.0f / std::tan(angle);
+    const f32 cot = 1.0f / tanf(angle);
     m[0][0] = (cot / aspect) * scaleS; m[0][1] = 0.0f; m[0][2] = -transS; m[0][3] = 0.0f;
     m[1][0] = 0.0f; m[1][1] = cot * scaleT; m[1][2] = -transT; m[1][3] = 0.0f;
     m[2][0] = 0.0f; m[2][1] = 0.0f; m[2][2] = -1.0f; m[2][3] = 0.0f;
@@ -255,7 +255,7 @@ void C_MTXFrustum(Mtx44 m, f32 t, f32 b, f32 l, f32 r, f32 n, f32 f) {
 void C_MTXPerspective(Mtx44 m, f32 fovY, f32 aspect, f32 n, f32 f) {
     std::memset(m, 0, sizeof(Mtx44));
     const f32 angle = fovY * 0.5f * 0.01745329252f;
-    const f32 cot = 1.0f / std::tan(angle);
+    const f32 cot = 1.0f / tanf(angle);
     m[0][0] = cot / aspect;
     m[1][1] = cot;
     m[2][2] = -n / (f - n);
@@ -375,7 +375,7 @@ f32 C_QUATDotProduct(const Quaternion* p, const Quaternion* q) {
 }
 
 void C_QUATNormalize(const Quaternion* src, Quaternion* unit) {
-    const f32 mag = std::sqrt(C_QUATDotProduct(src, src));
+    const f32 mag = sqrtf(C_QUATDotProduct(src, src));
     if (mag >= 0.00001f) {
         const f32 inv = 1.0f / mag;
         unit->x = src->x * inv; unit->y = src->y * inv;
@@ -397,7 +397,7 @@ void C_QUATInverse(const Quaternion* src, Quaternion* inv) {
 void C_QUATMtx(Quaternion* r, const Mtx m) {
     const f32 tr = m[0][0] + m[1][1] + m[2][2];
     if (tr > 0.0f) {
-        const f32 s = std::sqrt(tr + 1.0f);
+        const f32 s = sqrtf(tr + 1.0f);
         r->w = s * 0.5f;
         const f32 inv = 0.5f / s;
         r->x = (m[2][1] - m[1][2]) * inv;
@@ -409,7 +409,7 @@ void C_QUATMtx(Quaternion* r, const Mtx m) {
         if (m[2][2] > m[i][i]) i = 2;
         static const int nxt[3] = {1, 2, 0};
         const int j = nxt[i], k = nxt[j];
-        const f32 s = std::sqrt((m[i][i] - (m[j][j] + m[k][k])) + 1.0f);
+        const f32 s = sqrtf((m[i][i] - (m[j][j] + m[k][k])) + 1.0f);
         f32 q[4];
         q[i] = s * 0.5f;
         const f32 inv = (s != 0.0f) ? (0.5f / s) : 0.0f;
@@ -429,10 +429,10 @@ void C_QUATSlerp(const Quaternion* p, const Quaternion* q, Quaternion* r, f32 t)
     }
     f32 s0, s1;
     if (1.0f - cosTheta > 0.00001f) {
-        const f32 theta = std::acos(cosTheta);
-        const f32 invSin = 1.0f / std::sin(theta);
-        s0 = std::sin((1.0f - t) * theta) * invSin;
-        s1 = std::sin(t * theta) * invSin * scaleQ;
+        const f32 theta = acosf(cosTheta);
+        const f32 invSin = 1.0f / sinf(theta);
+        s0 = sinf((1.0f - t) * theta) * invSin;
+        s1 = sinf(t * theta) * invSin * scaleQ;
     } else {
         s0 = 1.0f - t;
         s1 = t * scaleQ;
@@ -454,11 +454,11 @@ void C_QUATRotAxisRad(Quaternion* r, const Vec* axis, f32 rad) {
     Vec v;
     C_VECNormalize(axis, &v);
     const f32 half = rad * 0.5f;
-    const f32 s = std::sin(half);
+    const f32 s = sinf(half);
     r->x = v.x * s;
     r->y = v.y * s;
     r->z = v.z * s;
-    r->w = std::cos(half);
+    r->w = cosf(half);
 }
 
 /* --- Matrix Stack --- */

@@ -4,7 +4,7 @@
 //! free + adjacent block coalescing so Twilight Princess's GX texture cache can
 //! dynamically evict and reallocate swizzled textures in eDRAM without fragmentation.
 
-const MAX_BLOCKS: usize = 256;
+const MAX_BLOCKS: usize = 512;
 
 #[derive(Clone, Copy)]
 struct VramBlock {

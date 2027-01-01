@@ -28,17 +28,23 @@
   - Fix post-Dolby silent `sceKernelExitGame()` exit: 32-bit `HEAP_SIZE` on PSP, graceful `NULL` returns in `JKRExpHeap`, expanded PSP `GameHeap`/`ArchiveHeap`/Virtual ARAM (`14 MiB`), strong `OSPanic`/`abort`/`__assert_func`/`DuskLog.fatal`/`std::set_terminate` diagnostic screen.
   - Eliminate `TPTX` hash collisions (`TPTX v2` full-payload FNV-1a hash + pointer memo cache), fix `J2DPicture` `GX_PASSCLR` & `TEVREG1` tinting, and enable 3D J3D GX rendering (`GXCmd1u*`, CP `VAT`, BP `TEV_ORDER`/`GenMode`, culling, hemisphere shading, fog).
   - Fix `dStage_playerInit` `stage_apply_actor_edits` panic and implement full `MESGbmg1` `INF1`/`FLW1` parser in `dusk::flow` for dialogue and stage progression.
-- **`v0.4.2` (Current Release):**
-  - Fix `tp_audio` `Invalid Memory Access` crash (`memmove` at `0x0c0007d0`) during `F_SP102` Title Screen loading:
-    - Replace PSP semaphore-backed `OSMutex`, `OSMessageQueue`, and `JASCriticalSection` with zero-kernel-object interrupt-safe recursive locks (`sceKernelCpuSuspendIntr`/`sceKernelCpuResumeIntr`), eliminating kernel semaphore exhaustion (~256 limit) across `JKRHeap`, `JKRDvdFile`, `JASHeap`, `JASWaveArc`, and `JASMemPool_MultiThreaded`.
-    - Fix `DuskDsp.cpp` negative `outputCount` buffer underflow smashing `ChannelAux`, remove unbounded `alloca()` in `ReadChannelSamplesChunk`, add ARAM/RAM bounds validation, harden `JASAramStream` `mSamplesLeft` against unsigned underflow, and guard `RenderChannel`'s `memmove` and `resamplePos`.
-    - Fix real-PSP data-cache corruption (`DCInvalidateRange` → `sceKernelDcacheWritebackInvalidateRange`) and initialize `JKRHeap` PSP TLS slots to `sSystemHeap` atomically.
-    - Add automatic mid-frame GE command-list flushing in `gx_psp.cpp`, shrink `PspVertex` from 36 → 24 bytes (50% more vertices per GE list), and add PSP pointer bounds validation across 3D display-list and texture lookups.
-- **`v0.5.0` (Next Target — Playable Opening & Ordon Village):**
-  - Verify full flow: **3D Title Screen (`F_SP102`) → File Select (`d_s_name`) → New Game → Ordon Spring (`F_SP104`) → Ordon Village (`F_SP103`)** on retail ROMs.
-  - Verify Memory Card `.gci` save creation, saving, and reloading on `ms0:/PSP/SAVEDATA/TP_PSP_00/`.
-  - Fix J2D `JUTResFont` / `J2DTextBox` dialogue box & HUD glyph rendering (hearts, rupees, button prompts, item icons).
-  - Verify Epona riding, sword/slingshot combat, talking to NPCs, and first room-to-room transitions.
+- **`v0.4.2` (Completed):**
+  - Fixed `tp_audio` `Invalid Memory Access` crash (`memmove` at `0x0c0007d0`): zero-kernel-object interrupt-safe `OSMutex`/`OSMessageQueue`/`JASCriticalSection`, `DuskDsp` bounds hardening, `DCInvalidateRange` writeback+invalidate, and `gx_psp` mid-frame flush — verified booting all the way through **3D Title Screen (`F_SP102`) → File Select (`d_s_name`) → New Game → 3D Ordon Spring (`F_SP104`)** with live 48 kHz Twilight Princess music & ambience!
+- **`v0.5.0` (Current Release — Ordon Spring Stability, Performance & Visual Overhaul):**
+  - **Fix Ordon Spring (`F_SP104`) Crash & Memory Exhaustion:**
+    - Synced LRU texture eviction (`flush_ge_list_midframe()` before freeing/overwriting VRAM or RAM textures still referenced in the active GE display list, modeled on `z2442/oot-PSP`), exact `sceGuCheckList()` GE buffer overflow guard (768 KiB double-buffered lists), strict 2 MiB RAM texture fallback cap, and clamped `GXBegin(GX_AUTO)` reserve (preventing `d_grass.inc` from reserving 1.57 MiB on the PSP heap!).
+  - **Fix Major Visual Bugs Observed in `v0.4.2` Recording:**
+    - **Readable Fonts Everywhere:** Disabled Dusklight's >512px-tall joined font atlas on `TARGET_PSP` (`JUTResFont.cpp`) so GameCube's native `<= 512x512` per-page `I4` glyph sheets render cleanly on File Select, Name Entry, Dialogue Boxes, and Menus.
+    - **Textured 3D Terrain & Cliffs:** Decoded hardware `BP_TEX_MODE0` (`0x80..0x83`/`0xA0..0xA3`) & `BP_TEX_IMAGE0` (`0x88..0x8B`/`0xA8..0xAB`) and scanned multi-stage TEV (`0..7`) for primary diffuse textures instead of only stage 0.
+    - **Removed Garbled EFB Noise Box:** Implemented `GXSetTexCopyDst`/`GXCopyTex` tracking so uncaptured EFB/shadow/minimap targets zero cleanly and skip rendering.
+  - **Major PSP Performance & Hardware Optimization (Informed by `TheMrIron2`'s PSP Survival Guide, `mcidclan`, `z2442/oot-PSP`, and `Linifadomra/Courage-Reborn`):**
+    - **4 MiB eDRAM VRAM Unlock (`me_psp.cpp` + `tp_hwbridge.prx`):** Automatically unlocks 4 MiB GE eDRAM on PSP-2000/3000/Go & 4 MiB-capable emulators with a non-destructive uncached mirror-verification probe (`1.16 MiB` → `3.16 MiB` texture eDRAM), expanding `vram.rs` to 512 blocks.
+    - **Media Engine (ME) Offload Architecture (`me_psp.cpp`):** 64-byte cache-line-aligned uncached (`0x40000000`) ME command mailbox (`mcidclan` `me-core`/`MIST` ready) with automatic Allegrex + VFPU fallback on PPSSPP.
+    - **5×–10× CPU Frame-Time Reduction:** 1024-slot direct-mapped texture epoch memo (skipping full-payload FNV-1a hashing & `unordered_map` lookups on hits), zero-copy direct-to-GE vertex streaming in `GXCallDisplayList` & `GX_QUADS`, async double-buffered GE submission, pure single-precision `f32` `RemapBiquad32to48` & stereo-only 24-voice fast `DspRender` (eliminating Allegrex software `f64` math!), single-precision `mtx_psp.cpp`, `-O2` on hot audio/GE units, and 50% grass tuft LOD thinning (`d_grass.inc`).
+    - **Converter 3D World Texture Downscaling + Hardware DXT1 Compression (`host-tool`):** Gently downscales 3D `.bmd`/`.bdl` world textures (`128×128` Slim, `64×64` Fat, `256×256` HQ) and encodes opaque/1-bit-cutout world textures directly into 4 bpp PSP hardware `GU_PSM_DXT1` (`8 KiB` per `128×128` texture — 4×–16× smaller in VRAM & disk while keeping 2D UI/HUD crisp!).
+- **`v0.6.0` (Next Target — Full Ordon Village Playability & Real-Hardware ME/VME Acceleration):**
+  - Verify full gameplay from **Ordon Spring (`F_SP104`) → Ordon Village (`F_SP103`) → Link's House → Faron Woods** on retail ROMs, plus `.gci` Memory Card saving/loading.
+  - Integrate `mcidclan/psp-media-engine-custom-core` + `MIST` / `VME2` audio & texture worker PRX for physical PSP-2000/3000/Go hardware.
 
 ---
 

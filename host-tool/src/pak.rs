@@ -52,6 +52,16 @@ impl TargetProfile {
         }
     }
 
+    /// Downscaled max dimension for 3D BMD/BDL world & model textures (4x-16x less VRAM/bandwidth
+    /// with hardware DXT1 compression while keeping 2D UI/HUD crisp at `default_max_tex`).
+    pub fn default_world_max_tex(self) -> u16 {
+        match self {
+            Self::Slim64Mb => 128,
+            Self::Fat32Mb => 64,
+            Self::HighQuality => 256,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Slim64Mb => "slim-64mb",
