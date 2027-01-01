@@ -116,6 +116,7 @@ GxTelemetry g_lastFrameStats{};
 struct AppliedGuState {
     bool valid = false;
     int blendOp = -1, blendSrc = -1, blendDst = -1;
+    uint32_t blendSrcFix = 0u, blendDstFix = 0u;
     bool blendEnable = false;
     bool depthTestEnable = true;
     int depthFunc = -1;
@@ -128,6 +129,11 @@ struct AppliedGuState {
     bool texEnable = false;
     int texFuncOp = -1, texFuncComp = -1;
     uint64_t boundTexKey = 0;
+    int texMapMode = -1;
+    float texScaleU = -9999.0f, texScaleV = -9999.0f;
+    float texOffU = -9999.0f, texOffV = -9999.0f;
+    bool hasTexMtxCache = false;
+    float texMtxVals[6]{};
     bool hasTexEnvColor = false;
     uint32_t texEnvColor = 0xFFFFFFFFu;
     bool fogEnable = false;
@@ -443,6 +449,14 @@ struct GxTexSlot {
     GXTexFilter magFilt = GX_LINEAR;
     u32 tlutName = 0;
     bool valid = false;
+    bool fromTexObj = false; // Authoritative GXLoadTexObj/BTP dims; ignore stale static DL BP 0x88/0x80
+};
+
+struct GxTexCoordState {
+    u8 srcAttr = GX_VA_TEX0; // GX_VA_TEX0..7 when isUvSrc==true
+    bool isUvSrc = true;
+    u8 texMtxId = GX_IDENTITY; // 30..57 (GX_TEXMTX0..9) or 60 (GX_IDENTITY)
+    u8 postTexMtxId = 61;      // 0..57 (slot*3) or 61 (disabled/GX_PTIDENTITY)
 };
 
 struct GxTlutSlot {
@@ -490,10 +504,12 @@ struct GxState {
     bool frameActive = false;
     int offscreenDepth = 0; // >0 when GXCreateFrameBuffer is active
 
-    // Matrices (10 pos/nrm slots + 10 tex mtx slots + projection + precomputed PSP proj)
+    // Matrices (10 pos/nrm slots + 10 tex mtx slots + 20 post-tex mtx slots + projection)
     Mtx posMtx[10]{};
     Mtx nrmMtx[10]{};
     Mtx texMtx[10]{};
+    Mtx postTexMtx[20]{};
+    GxTexCoordState texCoord[8]{};
     u32 curPosMtx = 0;
     Mtx44 projMtx{};
     ScePspFMatrix4 pspProjMtx{};
@@ -582,6 +598,9 @@ struct GxState {
     bool colorUpdate = true;
     GXCompare alphaComp0 = GX_ALWAYS;
     u8 alphaRef0 = 0;
+    GXAlphaOp alphaOp = GX_AOP_AND;
+    GXCompare alphaComp1 = GX_ALWAYS;
+    u8 alphaRef1 = 0;
     GXCullMode cullMode = GX_CULL_BACK;
     GXFogType fogType = GX_FOG_NONE;
     float fogNear = 100.0f, fogFar = 10000.0f;
@@ -749,7 +768,7 @@ static inline int resolve_konst_alpha(GXTevKAlphaSel sel) {
     return 255;
 }
 
-static TevRegS10 eval_tev_pass(int texVal, bool& outUsesRas0C, bool& outUsesRas0A) {
+static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C, bool& outUsesRas0A) {
     const int numStages = std::clamp<int>(g_gx.numTevStages, 1, 16);
     TevRegS10 regs[4];
     for (int i = 0; i < 4; ++i) regs[i] = g_gx.tevReg[i];
@@ -757,13 +776,40 @@ static TevRegS10 eval_tev_pass(int texVal, bool& outUsesRas0C, bool& outUsesRas0
     bool hasRasA[4] = {false, false, false, false};
 
     for (int s = 0; s < numStages; ++s) {
-        // Active non-EFB texture sample for this stage
-        int stTex = 255;
+        // Active texture sample for this stage:
+        // Only vary with `texVal` when this stage samples the bound `activeMapIdx`!
+        // For secondary non-bound textures (e.g. eye_kage01 shadow / highlight02 glint),
+        // evaluate at their neutral pass-through value so they never crush the primary
+        // diffuse/eyeball texture to flat shadow, white, or black!
+        int stTexC = 255;
+        int stTexA = 255;
         const GXTexMapID m = g_gx.tevTexMap[s];
         if (m != GX_TEXMAP_NULL && !(m & GX_TEX_DISABLE) && static_cast<int>(m) < 8) {
-            const auto& slot = g_gx.textures[static_cast<int>(m)];
+            const int midx = static_cast<int>(m);
+            const auto& slot = g_gx.textures[midx];
             if (slot.valid && slot.data && !is_efb_copy_tex(slot.data)) {
-                stTex = texVal;
+                if (activeMapIdx < 0 || midx == activeMapIdx) {
+                    stTexC = texVal;
+                    stTexA = texVal;
+                } else {
+                    const GXTevColorArg ca = g_gx.tevColorIn[s][0];
+                    const GXTevColorArg cc = g_gx.tevColorIn[s][2];
+                    const GXTevColorArg cd = g_gx.tevColorIn[s][3];
+                    const bool cIsTex = (cc == GX_CC_TEXC || cc == GX_CC_TEXA);
+                    if (cd == GX_CC_CPREV || (cIsTex && ca == GX_CC_CPREV)) {
+                        stTexC = 0; // Neutral for CPREV + TEX or lerp(CPREV, overlay, TEX)
+                    } else {
+                        stTexC = 255; // Neutral for CPREV * TEX or lerp(shadow, CPREV, TEX)
+                    }
+                    const GXTevAlphaArg aa = g_gx.tevAlphaIn[s][0];
+                    const GXTevAlphaArg ac = g_gx.tevAlphaIn[s][2];
+                    const GXTevAlphaArg ad = g_gx.tevAlphaIn[s][3];
+                    if (ad == GX_CA_APREV || (ac == GX_CA_TEXA && aa == GX_CA_APREV)) {
+                        stTexA = 0;
+                    } else {
+                        stTexA = 255;
+                    }
+                }
             }
         }
 
@@ -800,8 +846,8 @@ static TevRegS10 eval_tev_pass(int texVal, bool& outUsesRas0C, bool& outUsesRas0
             case GX_CC_A1:    r = g = b = regs[2].a; usesR0 = hasRasA[2]; break;
             case GX_CC_C2:    r = regs[3].r; g = regs[3].g; b = regs[3].b; usesR0 = hasRasC[3]; break;
             case GX_CC_A2:    r = g = b = regs[3].a; usesR0 = hasRasA[3]; break;
-            case GX_CC_TEXC:  r = g = b = stTex; break;
-            case GX_CC_TEXA:  r = g = b = stTex; break;
+            case GX_CC_TEXC:  r = g = b = stTexC; break;
+            case GX_CC_TEXA:  r = g = b = stTexA; break;
             case GX_CC_RASC:  r = rasR; g = rasG; b = rasB; usesR0 = isChan0; break;
             case GX_CC_RASA:  r = g = b = rasA; usesR0 = isChan0; break;
             case GX_CC_ONE:   r = g = b = 255; break;
@@ -819,7 +865,7 @@ static TevRegS10 eval_tev_pass(int texVal, bool& outUsesRas0C, bool& outUsesRas0
             case GX_CA_A0:    a = regs[1].a; usesR0 = hasRasA[1]; break;
             case GX_CA_A1:    a = regs[2].a; usesR0 = hasRasA[2]; break;
             case GX_CA_A2:    a = regs[3].a; usesR0 = hasRasA[3]; break;
-            case GX_CA_TEXA:  a = stTex; break;
+            case GX_CA_TEXA:  a = stTexA; break;
             case GX_CA_RASA:  a = rasA; usesR0 = isChan0; break;
             case GX_CA_KONST: a = kA; break;
             case GX_CA_ZERO:
@@ -943,11 +989,11 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx) {
 
     TevEvalResult res{};
     bool usesRas0C = false, usesRas0A = false;
-    const TevRegS10 out1 = eval_tev_pass(255, usesRas0C, usesRas0A);
+    const TevRegS10 out1 = eval_tev_pass(activeMapIdx, 255, usesRas0C, usesRas0A);
     TevRegS10 out0 = out1;
     if (activeMapIdx >= 0) {
         bool dummyC = false, dummyA = false;
-        out0 = eval_tev_pass(0, dummyC, dummyA);
+        out0 = eval_tev_pass(activeMapIdx, 0, dummyC, dummyA);
         usesRas0C = usesRas0C || dummyC;
         usesRas0A = usesRas0A || dummyA;
     }
@@ -1350,17 +1396,52 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     return &ct;
 }
 
-// Select the primary diffuse albedo texture map & UV channel across active TEV stages.
-// Many Twilight Princess J3D terrain/cliff/character materials place lighting/shadow in stage 0
-// and the diffuse rock/grass/albedo texture in stage 1..3!
-static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb) {
+enum class Pass2BlendKind : u8 {
+    None = 0,
+    DecalAlpha,    // lerp(CPREV, TEXC, TEXA) -> SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    InvDecalAlpha, // lerp(TEXC, CPREV, TEXA) -> ONE_MINUS_SRC_ALPHA / SRC_ALPHA
+    Multiply,      // CPREV * TEXC (e.g. eye_kage01 shadow) -> DST_COLOR / ZERO
+    Add,           // CPREV + TEXC (e.g. highlight02 glint) -> ONE / ONE
+};
+
+struct SecondaryTexPass {
+    int mapIdx = -1;
+    int coordIdx = 0;
+    Pass2BlendKind kind = Pass2BlendKind::None;
+};
+
+static inline bool is_color_gx_tex_fmt(GXTexFmt fmt) {
+    // RGB565(4), RGB5A3(5), RGBA8(6), C4(8), C8(9), CMPR(14) are full-color diffuse/eyeball maps;
+    // I4(0), I8(1), IA4(2), IA8(3) are grayscale lighting/shadow/highlight masks (eye_kage01, highlight02).
+    return static_cast<u32>(fmt) >= static_cast<u32>(GX_TF_RGB565);
+}
+
+static inline GXAttr resolve_uv_attr_for_coord(int texCoordIdx) {
+    const auto& tc = g_gx.texCoord[texCoordIdx & 7];
+    if (tc.isUvSrc && tc.srcAttr >= GX_VA_TEX0 && tc.srcAttr <= GX_VA_TEX7) {
+        return static_cast<GXAttr>(tc.srcAttr);
+    }
+    return static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
+}
+
+// Select primary diffuse albedo texture map & UV channel across active TEV stages,
+// prioritizing UV-mapped full-color textures (e.g. al_eyeball) over grayscale shadow/glint
+// overlays (eye_kage01, highlight02) or normal-mapped specular maps!
+// Also identifies an optional 2nd UV-mapped overlay pass for multi-texture character eyes/decals.
+static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
+                                          SecondaryTexPass* outPass2 = nullptr) {
     outCoordIdx = 0;
     outSkippedEfb = false;
+    if (outPass2) *outPass2 = SecondaryTexPass{};
     const bool passClrOnly = (g_gx.numTevStages <= 1 && g_gx.tevOp[0] == GX_PASSCLR &&
                               g_gx.tevTexMap[0] == GX_TEXMAP_NULL);
     if (passClrOnly) return -1;
 
     const int maxStage = std::clamp<int>(g_gx.numTevStages, 1, 8);
+    int bestStage = -1;
+    int bestMap = -1;
+    int bestCoord = 0;
+    int bestScore = -1;
     int fallbackMap = -1;
     int fallbackCoord = 0;
 
@@ -1374,16 +1455,71 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb)
             outSkippedEfb = true;
             continue;
         }
-        // Prefer real diffuse textures (> 4x4, skipping J3DSys::NullTexData 4x4 placeholders)
+        const int coord = g_gx.tevTexCoord[s] & 7;
         if (slot.width > 4 || slot.height > 4) {
-            outCoordIdx = g_gx.tevTexCoord[s] & 7;
-            outSkippedEfb = false;
-            return idx;
-        }
-        if (fallbackMap < 0) {
+            int score = 10;
+            if (g_gx.texCoord[coord].isUvSrc) score += 100;
+            if (is_color_gx_tex_fmt(slot.fmt)) score += 40;
+            if (s == 0) score += 5;
+            if (score > bestScore) {
+                bestScore = score;
+                bestStage = s;
+                bestMap = idx;
+                bestCoord = coord;
+            }
+        } else if (fallbackMap < 0) {
             fallbackMap = idx;
-            fallbackCoord = g_gx.tevTexCoord[s] & 7;
+            fallbackCoord = coord;
         }
+    }
+
+    if (bestMap >= 0) {
+        outCoordIdx = bestCoord;
+        outSkippedEfb = false;
+        // Detect a clean 2nd UV-mapped texture stage (e.g. eyelid/shadow/glint over eyeball!)
+        if (outPass2 && maxStage >= 2 && g_gx.projType == GX_PERSPECTIVE) {
+            for (int s = 0; s < maxStage; ++s) {
+                if (s == bestStage) continue;
+                const GXTexMapID m = g_gx.tevTexMap[s];
+                if (m == GX_TEXMAP_NULL || (m & GX_TEX_DISABLE) || static_cast<int>(m) >= 8) continue;
+                const int idx = static_cast<int>(m);
+                if (idx == bestMap) continue;
+                const auto& slot = g_gx.textures[idx];
+                if (!slot.valid || !slot.data || is_efb_copy_tex(slot.data)) continue;
+                if (slot.width <= 4 && slot.height <= 4) continue;
+                const int coord = g_gx.tevTexCoord[s] & 7;
+                if (!g_gx.texCoord[coord].isUvSrc) continue;
+
+                const GXTevColorArg a = g_gx.tevColorIn[s][0];
+                const GXTevColorArg b = g_gx.tevColorIn[s][1];
+                const GXTevColorArg c = g_gx.tevColorIn[s][2];
+                const GXTevColorArg d = g_gx.tevColorIn[s][3];
+                const u8 op = g_gx.tevColorOp[s];
+                Pass2BlendKind kind = Pass2BlendKind::None;
+                if (op == 0 && d == GX_CC_ZERO && a == GX_CC_CPREV && b == GX_CC_TEXC &&
+                    (c == GX_CC_TEXA || c == GX_CC_APREV)) {
+                    kind = Pass2BlendKind::DecalAlpha;
+                } else if (op == 0 && d == GX_CC_ZERO && a == GX_CC_TEXC && b == GX_CC_CPREV &&
+                           (c == GX_CC_TEXA || c == GX_CC_APREV)) {
+                    kind = Pass2BlendKind::InvDecalAlpha;
+                } else if (op == 0 && a == GX_CC_ZERO && d == GX_CC_ZERO &&
+                           ((b == GX_CC_CPREV && c == GX_CC_TEXC) ||
+                            (b == GX_CC_TEXC && c == GX_CC_CPREV))) {
+                    kind = Pass2BlendKind::Multiply;
+                } else if (op == 0 && a == GX_CC_ZERO && d == GX_CC_CPREV &&
+                           ((b == GX_CC_TEXC && c == GX_CC_ONE) ||
+                            (b == GX_CC_ONE && c == GX_CC_TEXC))) {
+                    kind = Pass2BlendKind::Add;
+                }
+                if (kind != Pass2BlendKind::None) {
+                    outPass2->mapIdx = idx;
+                    outPass2->coordIdx = coord;
+                    outPass2->kind = kind;
+                    break;
+                }
+            }
+        }
+        return bestMap;
     }
 
     if (fallbackMap >= 0) {
@@ -1414,30 +1550,104 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb)
     return -1;
 }
 
+static inline void resolve_effective_alpha_compare(bool& outEnable, int& outFunc, u8& outRef) {
+    const GXCompare c0 = g_gx.alphaComp0;
+    const GXCompare c1 = g_gx.alphaComp1;
+    const u8 r0 = g_gx.alphaRef0;
+    const u8 r1 = g_gx.alphaRef1;
+    auto isAlways = [](GXCompare c, u8 r) -> bool {
+        return c == GX_ALWAYS || (c == GX_LEQUAL && r == 255) || (c == GX_GEQUAL && r == 0);
+    };
+    auto isNever = [](GXCompare c, u8 r) -> bool {
+        return c == GX_NEVER || (c == GX_GREATER && r == 255) || (c == GX_LESS && r == 0);
+    };
+    const bool a0 = isAlways(c0, r0), a1 = isAlways(c1, r1);
+    const bool n0 = isNever(c0, r0), n1 = isNever(c1, r1);
+
+    GXCompare effC = c0;
+    u8 effR = r0;
+    if (g_gx.alphaOp == GX_AOP_AND) {
+        if (n0 || n1) { effC = GX_NEVER; effR = 0; }
+        else if (a0 && a1) { effC = GX_ALWAYS; effR = 0; }
+        else if (a0) { effC = c1; effR = r1; }
+        else if (a1) { effC = c0; effR = r0; }
+        else { effC = c0; effR = r0; }
+    } else if (g_gx.alphaOp == GX_AOP_OR) {
+        if (a0 || a1) { effC = GX_ALWAYS; effR = 0; }
+        else if (n0 && n1) { effC = GX_NEVER; effR = 0; }
+        else if (n0) { effC = c1; effR = r1; }
+        else if (n1) { effC = c0; effR = r0; }
+        else { effC = c0; effR = r0; }
+    }
+    outEnable = (effC != GX_ALWAYS);
+    outFunc = map_gx_compare(effC);
+    outRef = effR;
+}
+
+static inline void compute_effective_uv_transform(int texCoordIdx, float uScale, float vScale,
+                                                  float out6[6]) {
+    float m00 = 1.0f, m01 = 0.0f, m0t = 0.0f;
+    float m10 = 0.0f, m11 = 1.0f, m1t = 0.0f;
+    const auto& tc = g_gx.texCoord[texCoordIdx & 7];
+    if (tc.isUvSrc) {
+        if (tc.texMtxId >= 30u && tc.texMtxId < 60u) {
+            const u32 slot = (tc.texMtxId - 30u) / 3u;
+            const Mtx& m = g_gx.texMtx[slot];
+            m00 = m[0][0]; m01 = m[0][1]; m0t = m[0][2] + m[0][3];
+            m10 = m[1][0]; m11 = m[1][1]; m1t = m[1][2] + m[1][3];
+        }
+        if (tc.postTexMtxId < 60u) {
+            const u32 pslot = tc.postTexMtxId / 3u;
+            const Mtx& pm = g_gx.postTexMtx[pslot];
+            const float p00 = pm[0][0], p01 = pm[0][1], p0t = pm[0][2] + pm[0][3];
+            const float p10 = pm[1][0], p11 = pm[1][1], p1t = pm[1][2] + pm[1][3];
+            const float n00 = p00 * m00 + p01 * m10;
+            const float n01 = p00 * m01 + p01 * m11;
+            const float n0t = p00 * m0t + p01 * m1t + p0t;
+            const float n10 = p10 * m00 + p11 * m10;
+            const float n11 = p10 * m01 + p11 * m11;
+            const float n1t = p10 * m0t + p11 * m1t + p1t;
+            m00 = n00; m01 = n01; m0t = n0t;
+            m10 = n10; m11 = n11; m1t = n1t;
+        }
+        if (!std::isfinite(m00) || !std::isfinite(m01) || !std::isfinite(m0t) ||
+            !std::isfinite(m10) || !std::isfinite(m11) || !std::isfinite(m1t) ||
+            (m00 == 0.0f && m01 == 0.0f && m10 == 0.0f && m11 == 0.0f)) {
+            m00 = 1.0f; m01 = 0.0f; m0t = 0.0f;
+            m10 = 0.0f; m11 = 1.0f; m1t = 0.0f;
+        }
+    }
+    out6[0] = m00 * uScale; out6[1] = m01 * uScale; out6[2] = m0t * uScale;
+    out6[3] = m10 * vScale; out6[4] = m11 * vScale; out6[5] = m1t * vScale;
+}
+
 bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
                              const TevEvalResult& tev, uint32_t texEnvColor,
-                             int overrideModelSlot = -1) {
+                             int overrideModelSlot = -1,
+                             Pass2BlendKind pass2Kind = Pass2BlendKind::None) {
     if (g_gx.cullMode == GX_CULL_ALL || (!g_gx.colorUpdate && !g_gx.zUpdate)) {
         return false;
     }
 
     // 1) Depth & Color Write Mask state
-    const int df = map_gx_compare(g_gx.zFunc);
-    if (!g_guCache.valid || g_guCache.depthTestEnable != g_gx.zTest || g_guCache.depthFunc != df) {
-        if (g_gx.zTest) {
+    const bool isPass2 = (pass2Kind != Pass2BlendKind::None);
+    const bool zTestOn = isPass2 ? true : g_gx.zTest;
+    const int df = isPass2 ? GU_LEQUAL : map_gx_compare(g_gx.zFunc);
+    if (!g_guCache.valid || g_guCache.depthTestEnable != zTestOn || g_guCache.depthFunc != df) {
+        if (zTestOn) {
             sceGuEnable(GU_DEPTH_TEST);
             sceGuDepthFunc(df);
         } else {
             sceGuDisable(GU_DEPTH_TEST);
         }
-        g_guCache.depthTestEnable = g_gx.zTest;
+        g_guCache.depthTestEnable = zTestOn;
         g_guCache.depthFunc = df;
         ++g_stats.stateEmits;
     } else {
         ++g_stats.stateSkips;
     }
 
-    const bool maskOff = !g_gx.zUpdate;
+    const bool maskOff = isPass2 ? true : !g_gx.zUpdate;
     if (!g_guCache.valid || g_guCache.depthWriteDisable != maskOff) {
         sceGuDepthMask(maskOff ? GU_TRUE : GU_FALSE);
         g_guCache.depthWriteDisable = maskOff;
@@ -1446,7 +1656,7 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         ++g_stats.stateSkips;
     }
 
-    const bool colorMaskOff = !g_gx.colorUpdate;
+    const bool colorMaskOff = isPass2 ? false : !g_gx.colorUpdate;
     if (!g_guCache.valid || g_guCache.colorMaskOff != colorMaskOff) {
         sceGuPixelMask(colorMaskOff ? 0xFFFFFFFFu : 0x00000000u);
         g_guCache.colorMaskOff = colorMaskOff;
@@ -1456,16 +1666,41 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
     }
 
     // 2) Blend state
-    const bool blendOn = (g_gx.blendMode == GX_BM_BLEND || g_gx.blendMode == GX_BM_SUBTRACT);
-    const int bop = (g_gx.blendMode == GX_BM_SUBTRACT) ? GU_SUBTRACT : GU_ADD;
-    const int bsrc = map_gx_blend_factor(g_gx.blendSrc, true);
-    const int bdst = map_gx_blend_factor(g_gx.blendDst, false);
+    bool blendOn = (g_gx.blendMode == GX_BM_BLEND || g_gx.blendMode == GX_BM_SUBTRACT);
+    int bop = (g_gx.blendMode == GX_BM_SUBTRACT) ? GU_SUBTRACT : GU_ADD;
+    int bsrc = map_gx_blend_factor(g_gx.blendSrc, true);
+    int bdst = map_gx_blend_factor(g_gx.blendDst, false);
+    u32 srcFix = (g_gx.blendSrc == GX_BL_ONE) ? 0xFFFFFFFFu : 0x00000000u;
+    u32 dstFix = (g_gx.blendDst == GX_BL_ONE) ? 0xFFFFFFFFu : 0x00000000u;
+    if (isPass2) {
+        blendOn = true;
+        bop = GU_ADD;
+        switch (pass2Kind) {
+        case Pass2BlendKind::DecalAlpha:
+            bsrc = GU_SRC_ALPHA; bdst = GU_ONE_MINUS_SRC_ALPHA;
+            srcFix = 0u; dstFix = 0u;
+            break;
+        case Pass2BlendKind::InvDecalAlpha:
+            bsrc = GU_ONE_MINUS_SRC_ALPHA; bdst = GU_SRC_ALPHA;
+            srcFix = 0u; dstFix = 0u;
+            break;
+        case Pass2BlendKind::Multiply:
+            bsrc = GU_DST_COLOR; bdst = GU_FIX;
+            srcFix = 0u; dstFix = 0u;
+            break;
+        case Pass2BlendKind::Add:
+        default:
+            bsrc = GU_FIX; bdst = GU_FIX;
+            srcFix = 0xFFFFFFFFu; dstFix = 0xFFFFFFFFu;
+            break;
+        }
+    }
     if (!g_guCache.valid || g_guCache.blendEnable != blendOn ||
-        (blendOn && (g_guCache.blendOp != bop || g_guCache.blendSrc != bsrc || g_guCache.blendDst != bdst))) {
+        (blendOn && (g_guCache.blendOp != bop || g_guCache.blendSrc != bsrc || g_guCache.blendDst != bdst ||
+                     (bsrc == GU_FIX && g_guCache.blendSrcFix != srcFix) ||
+                     (bdst == GU_FIX && g_guCache.blendDstFix != dstFix)))) {
         if (blendOn) {
             sceGuEnable(GU_BLEND);
-            const u32 srcFix = (g_gx.blendSrc == GX_BL_ONE) ? 0xFFFFFFFFu : 0x00000000u;
-            const u32 dstFix = (g_gx.blendDst == GX_BL_ONE) ? 0xFFFFFFFFu : 0x00000000u;
             sceGuBlendFunc(bop, bsrc, bdst, srcFix, dstFix);
         } else {
             sceGuDisable(GU_BLEND);
@@ -1474,25 +1709,31 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         g_guCache.blendOp = bop;
         g_guCache.blendSrc = bsrc;
         g_guCache.blendDst = bdst;
+        g_guCache.blendSrcFix = srcFix;
+        g_guCache.blendDstFix = dstFix;
         ++g_stats.stateEmits;
     } else {
         ++g_stats.stateSkips;
     }
 
-    // 3) Alpha test
-    const bool alphaOn = (g_gx.alphaComp0 != GX_ALWAYS);
-    const int af = map_gx_compare(g_gx.alphaComp0);
+    // 3) Alpha test (full 2-comparator GC AlphaCompare reduction)
+    bool alphaOn = false;
+    int af = GU_ALWAYS;
+    u8 aRef = 0;
+    if (!isPass2) {
+        resolve_effective_alpha_compare(alphaOn, af, aRef);
+    }
     if (!g_guCache.valid || g_guCache.alphaTestEnable != alphaOn ||
-        (alphaOn && (g_guCache.alphaFunc != af || g_guCache.alphaRef != g_gx.alphaRef0))) {
+        (alphaOn && (g_guCache.alphaFunc != af || g_guCache.alphaRef != static_cast<int>(aRef)))) {
         if (alphaOn) {
             sceGuEnable(GU_ALPHA_TEST);
-            sceGuAlphaFunc(af, g_gx.alphaRef0, 0xFF);
+            sceGuAlphaFunc(af, aRef, 0xFF);
         } else {
             sceGuDisable(GU_ALPHA_TEST);
         }
         g_guCache.alphaTestEnable = alphaOn;
         g_guCache.alphaFunc = af;
-        g_guCache.alphaRef = g_gx.alphaRef0;
+        g_guCache.alphaRef = static_cast<int>(aRef);
         ++g_stats.stateEmits;
     } else {
         ++g_stats.stateSkips;
@@ -1536,8 +1777,8 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         ++g_stats.stateEmits;
     }
 
-    // 5) Texture + Exact Evaluated TEV -> PSP Hardware GU_TFX translation
-    g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
+    // 5) Texture + Hardware J3DTexMtx UV Transform + Evaluated TEV -> PSP GU_TFX translation
+    g_gx.activeUvAttr = resolve_uv_attr_for_coord(texCoordIdx);
     const CachedTexture* tex = (mapIdx >= 0 && mapIdx < 8)
                                    ? resolve_psp_texture(g_gx.textures[mapIdx])
                                    : nullptr;
@@ -1553,7 +1794,6 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
                                   ? reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) + tex->vramOffset)
                                   : tex->ramPtr;
             sceGuTexImage(0, tex->width, tex->height, tex->bufWidth, ptr);
-            sceGuTexScale(tex->uScale, tex->vScale);
             const auto& slot = g_gx.textures[mapIdx];
             sceGuTexWrap(slot.wrapS == GX_CLAMP ? GU_CLAMP : GU_REPEAT,
                          slot.wrapT == GX_CLAMP ? GU_CLAMP : GU_REPEAT);
@@ -1564,8 +1804,60 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         } else {
             ++g_stats.stateSkips;
         }
-        const int tfx = tev.useDecalTfx ? GU_TFX_DECAL : (tev.useBlendTfx ? GU_TFX_BLEND : GU_TFX_MODULATE);
-        const int tcc = tev.opaqueTexAlpha ? GU_TCC_RGB : GU_TCC_RGBA;
+
+        // Apply J3DTexMtx / PostTexMtx UV transform in PSP GE hardware (0% CPU cost,
+        // powers Link & NPC eye gaze tracking, scrolling water/waterfalls, and sword glow!)
+        float uvMtx[6];
+        compute_effective_uv_transform(texCoordIdx, tex->uScale, tex->vScale, uvMtx);
+        const bool axisAligned = (std::fabs(uvMtx[1]) < 1e-5f && std::fabs(uvMtx[3]) < 1e-5f);
+        if (axisAligned) {
+            if (!g_guCache.valid || g_guCache.texMapMode != GU_TEXTURE_COORDS) {
+                sceGuTexMapMode(GU_TEXTURE_COORDS, 0, 0);
+                g_guCache.texMapMode = GU_TEXTURE_COORDS;
+                ++g_stats.stateEmits;
+            }
+            if (!g_guCache.valid || g_guCache.texScaleU != uvMtx[0] || g_guCache.texScaleV != uvMtx[4]) {
+                sceGuTexScale(uvMtx[0], uvMtx[4]);
+                g_guCache.texScaleU = uvMtx[0];
+                g_guCache.texScaleV = uvMtx[4];
+                ++g_stats.stateEmits;
+            }
+            if (!g_guCache.valid || g_guCache.texOffU != uvMtx[2] || g_guCache.texOffV != uvMtx[5]) {
+                sceGuTexOffset(uvMtx[2], uvMtx[5]);
+                g_guCache.texOffU = uvMtx[2];
+                g_guCache.texOffV = uvMtx[5];
+                ++g_stats.stateEmits;
+            }
+        } else {
+            if (!g_guCache.valid || g_guCache.texMapMode != GU_TEXTURE_MATRIX) {
+                sceGuTexMapMode(GU_TEXTURE_MATRIX, 0, 0);
+                sceGuTexProjMapMode(GU_UV);
+                g_guCache.texMapMode = GU_TEXTURE_MATRIX;
+                g_guCache.hasTexMtxCache = false;
+                ++g_stats.stateEmits;
+            }
+            if (!g_guCache.valid || !g_guCache.hasTexMtxCache ||
+                std::memcmp(g_guCache.texMtxVals, uvMtx, sizeof(uvMtx)) != 0) {
+                ScePspFMatrix4 pTex{};
+                pTex.x.x = uvMtx[0]; pTex.x.y = uvMtx[3]; pTex.x.z = 0.0f; pTex.x.w = 0.0f;
+                pTex.y.x = uvMtx[1]; pTex.y.y = uvMtx[4]; pTex.y.z = 0.0f; pTex.y.w = 0.0f;
+                pTex.z.x = 0.0f;     pTex.z.y = 0.0f;     pTex.z.z = 0.0f; pTex.z.w = 0.0f;
+                pTex.w.x = uvMtx[2]; pTex.w.y = uvMtx[5]; pTex.w.z = 1.0f; pTex.w.w = 1.0f;
+                sceGuSetMatrix(GU_TEXTURE, &pTex);
+                std::memcpy(g_guCache.texMtxVals, uvMtx, sizeof(uvMtx));
+                g_guCache.hasTexMtxCache = true;
+                ++g_stats.stateEmits;
+            }
+        }
+
+        int tfx = tev.useDecalTfx ? GU_TFX_DECAL : (tev.useBlendTfx ? GU_TFX_BLEND : GU_TFX_MODULATE);
+        int tcc = tev.opaqueTexAlpha ? GU_TCC_RGB : GU_TCC_RGBA;
+        if (isPass2) {
+            tfx = GU_TFX_REPLACE;
+            tcc = (pass2Kind == Pass2BlendKind::DecalAlpha || pass2Kind == Pass2BlendKind::InvDecalAlpha)
+                      ? GU_TCC_RGBA
+                      : GU_TCC_RGB;
+        }
         if (!g_guCache.valid || g_guCache.texFuncOp != tfx || g_guCache.texFuncComp != tcc) {
             sceGuTexFunc(tfx, tcc);
             g_guCache.texFuncOp = tfx;
@@ -1638,6 +1930,9 @@ void flush_ge_list_midframe() {
     sceGuShadeModel(GU_SMOOTH);
     sceGuEnable(GU_CLIP_PLANES);
     sceGuPixelMask(0x00000000u);
+    sceGuTexMapMode(GU_TEXTURE_COORDS, 0, 0);
+    sceGuTexScale(1.0f, 1.0f);
+    sceGuTexOffset(0.0f, 0.0f);
     ScePspFMatrix4 pId{};
     gumLoadIdentity(&pId);
     sceGuSetMatrix(GU_VIEW, &pId);
@@ -1897,6 +2192,15 @@ size_t direct_attr_byte_size(const GxAttrFmt& fmt, GXAttr attr) {
 void decode_cp_reg(u8 reg, u32 val) {
     if (reg == 0x30) {
         g_gx.curPosMtx = ((val & 0x3Fu) / 3u) % 10u;
+        g_gx.texCoord[0].texMtxId = static_cast<u8>((val >> 6) & 0x3Fu);
+        g_gx.texCoord[1].texMtxId = static_cast<u8>((val >> 12) & 0x3Fu);
+        g_gx.texCoord[2].texMtxId = static_cast<u8>((val >> 18) & 0x3Fu);
+        g_gx.texCoord[3].texMtxId = static_cast<u8>((val >> 24) & 0x3Fu);
+    } else if (reg == 0x40) {
+        g_gx.texCoord[4].texMtxId = static_cast<u8>(val & 0x3Fu);
+        g_gx.texCoord[5].texMtxId = static_cast<u8>((val >> 6) & 0x3Fu);
+        g_gx.texCoord[6].texMtxId = static_cast<u8>((val >> 12) & 0x3Fu);
+        g_gx.texCoord[7].texMtxId = static_cast<u8>((val >> 18) & 0x3Fu);
     } else if (reg == 0x50) {
         g_gx.vtxDesc[GX_VA_PNMTXIDX] = (val & 1u) ? GX_DIRECT : GX_NONE;
         for (int t = 0; t < 8; ++t) {
@@ -1977,6 +2281,16 @@ void decode_xf_reg(u16 addr, const u8* payload, u16 count) {
                 g_gx.posMtx[slot][rem / 4u][rem % 4u] = f;
                 ++g_gx.posMtxEpoch[slot];
             }
+        } else if (a >= 0x0078u && a < 0x00F0u) {
+            // Texture matrices (10 x 3x4 floats at XF 0x0078..0x00EF via J3DGDLoadTexMtxImm)
+            const u32 rel = a - 0x0078u;
+            const u32 slot = rel / 12u;
+            const u32 rem = rel % 12u;
+            if (slot < 10u) {
+                float f;
+                std::memcpy(&f, &w, sizeof(f));
+                g_gx.texMtx[slot][rem / 4u][rem % 4u] = f;
+            }
         } else if (a >= 0x0400u && a < 0x045Au) {
             // Normal matrices (10 x 3x3 floats at XF 0x0400..0x0459)
             const u32 rel = a - 0x0400u;
@@ -1986,6 +2300,16 @@ void decode_xf_reg(u16 addr, const u8* payload, u16 count) {
                 float f;
                 std::memcpy(&f, &w, sizeof(f));
                 g_gx.nrmMtx[slot][rem / 3u][rem % 3u] = f;
+            }
+        } else if (a >= 0x0500u && a < 0x05F0u) {
+            // Post-transform dual texture matrices (20 x 3x4 floats at XF 0x0500..0x05EF)
+            const u32 rel = a - 0x0500u;
+            const u32 slot = rel / 12u;
+            const u32 rem = rel % 12u;
+            if (slot < 20u) {
+                float f;
+                std::memcpy(&f, &w, sizeof(f));
+                g_gx.postTexMtx[slot][rem / 4u][rem % 4u] = f;
             }
         } else if (a == 0x1009u) {
             g_gx.numChans = static_cast<u8>(w & 3u);
@@ -2012,6 +2336,32 @@ void decode_xf_reg(u16 addr, const u8* payload, u16 count) {
             g_gx.tevDirty = true;
         } else if (a == 0x1018u) {
             g_gx.curPosMtx = ((w & 0x3Fu) / 3u) % 10u;
+            g_gx.texCoord[0].texMtxId = static_cast<u8>((w >> 6) & 0x3Fu);
+            g_gx.texCoord[1].texMtxId = static_cast<u8>((w >> 12) & 0x3Fu);
+            g_gx.texCoord[2].texMtxId = static_cast<u8>((w >> 18) & 0x3Fu);
+            g_gx.texCoord[3].texMtxId = static_cast<u8>((w >> 24) & 0x3Fu);
+        } else if (a == 0x1019u) {
+            g_gx.texCoord[4].texMtxId = static_cast<u8>(w & 0x3Fu);
+            g_gx.texCoord[5].texMtxId = static_cast<u8>((w >> 6) & 0x3Fu);
+            g_gx.texCoord[6].texMtxId = static_cast<u8>((w >> 12) & 0x3Fu);
+            g_gx.texCoord[7].texMtxId = static_cast<u8>((w >> 18) & 0x3Fu);
+        } else if (a >= 0x1040u && a <= 0x1047u) {
+            // XF_REG_TEX0..7 (loadTexCoordGens): row in bits 7..11 (5..12 = TEX0..TEX7)
+            const u32 tcIdx = a - 0x1040u;
+            const u32 tgType = (w >> 4) & 7u;
+            const u32 row = (w >> 7) & 0x1Fu;
+            if (tgType == 0u && row >= 5u && row <= 12u) {
+                g_gx.texCoord[tcIdx].isUvSrc = true;
+                g_gx.texCoord[tcIdx].srcAttr = static_cast<u8>(GX_VA_TEX0 + (row - 5u));
+            } else {
+                g_gx.texCoord[tcIdx].isUvSrc = false;
+                g_gx.texCoord[tcIdx].srcAttr = 0xFFu;
+            }
+            g_gx.tevDirty = true;
+        } else if (a >= 0x1050u && a <= 0x1057u) {
+            // XF_REG_DUALTEX0..7: bits 0..5 = post-tex matrix index (61 = identity/disabled)
+            const u32 tcIdx = a - 0x1050u;
+            g_gx.texCoord[tcIdx].postTexMtxId = static_cast<u8>(w & 0x3Fu);
         }
     }
 }
@@ -2068,25 +2418,29 @@ void decode_bp_reg(u32 bp) {
     }
     case 0x80: case 0x81: case 0x82: case 0x83:
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
-        // Hardware BP_TEX_MODE0 (J3DGDSetTexLookupMode: wrapS, wrapT, filters)
+        // Hardware BP_TEX_MODE0 (skip when authoritative GXLoadTexObj/BTP already configured this slot)
         const int tid = (reg >= 0xA0) ? (4 + (reg - 0xA0)) : (reg - 0x80);
         auto& slot = g_gx.textures[tid];
-        slot.wrapS = static_cast<GXTexWrapMode>(val & 3u);
-        slot.wrapT = static_cast<GXTexWrapMode>((val >> 2) & 3u);
-        slot.magFilt = ((val >> 4) & 1u) ? GX_LINEAR : GX_NEAR;
-        slot.minFilt = ((val >> 5) & 7u) ? GX_LINEAR : GX_NEAR;
+        if (!slot.fromTexObj) {
+            slot.wrapS = static_cast<GXTexWrapMode>(val & 3u);
+            slot.wrapT = static_cast<GXTexWrapMode>((val >> 2) & 3u);
+            slot.magFilt = ((val >> 4) & 1u) ? GX_LINEAR : GX_NEAR;
+            slot.minFilt = ((val >> 5) & 7u) ? GX_LINEAR : GX_NEAR;
+        }
         break;
     }
     case 0x88: case 0x89: case 0x8A: case 0x8B:
     case 0xA8: case 0xA9: case 0xAA: case 0xAB: {
-        // Hardware BP_TEX_IMAGE0 (J3DGDSetTexImgAttr: width-1, height-1, format)
+        // Hardware BP_TEX_IMAGE0 (never overwrite BTP-updated GXLoadTexObj width/height/fmt!)
         const int tid = (reg >= 0xA8) ? (4 + (reg - 0xA8)) : (reg - 0x88);
         auto& slot = g_gx.textures[tid];
-        slot.width = static_cast<u16>((val & 0x3FFu) + 1u);
-        slot.height = static_cast<u16>(((val >> 10) & 0x3FFu) + 1u);
-        slot.fmt = static_cast<GXTexFmt>((val >> 20) & 0x0Fu);
-        slot.valid = (slot.data != nullptr && slot.width > 0 && slot.height > 0);
-        g_gx.tevDirty = true;
+        if (!slot.fromTexObj) {
+            slot.width = static_cast<u16>((val & 0x3FFu) + 1u);
+            slot.height = static_cast<u16>(((val >> 10) & 0x3FFu) + 1u);
+            slot.fmt = static_cast<GXTexFmt>((val >> 20) & 0x0Fu);
+            slot.valid = (slot.data != nullptr && slot.width > 0 && slot.height > 0);
+            g_gx.tevDirty = true;
+        }
         break;
     }
     case 0x40: { // ZMode
@@ -2177,9 +2531,12 @@ void decode_bp_reg(u32 bp) {
         g_gx.tevDirty = true;
         break;
     }
-    case 0xF3: { // AlphaCompare
+    case 0xF3: { // AlphaCompare (store both comp0/ref0, op, and comp1/ref1!)
         g_gx.alphaRef0 = static_cast<u8>(val & 0xFFu);
+        g_gx.alphaRef1 = static_cast<u8>((val >> 8) & 0xFFu);
         g_gx.alphaComp0 = static_cast<GXCompare>((val >> 16) & 7u);
+        g_gx.alphaComp1 = static_cast<GXCompare>((val >> 19) & 7u);
+        g_gx.alphaOp = static_cast<GXAlphaOp>((val >> 22) & 3u);
         break;
     }
     case 0xF6: case 0xF7: case 0xF8: case 0xF9:
@@ -3440,6 +3797,13 @@ GXFifoObj* GXInit(void* base, u32 size) {
             C_MTXIdentity(g_gx.nrmMtx[i]);
             C_MTXIdentity(g_gx.texMtx[i]);
         }
+        for (int i = 0; i < 20; ++i) {
+            C_MTXIdentity(g_gx.postTexMtx[i]);
+        }
+        for (int i = 0; i < 8; ++i) {
+            g_gx.texCoord[i] = GxTexCoordState{
+                static_cast<u8>(GX_VA_TEX0 + i), true, GX_IDENTITY, 61u};
+        }
         std::memset(g_gx.projMtx, 0, sizeof(Mtx44));
         g_gx.projMtx[0][0] = g_gx.projMtx[1][1] = g_gx.projMtx[2][2] = g_gx.projMtx[3][3] = 1.0f;
         gx_mtx44_to_psp(g_gx.projMtx, &g_gx.pspProjMtx);
@@ -3828,10 +4192,22 @@ void GXSetCurrentMtx(u32 id) {
     g_gx.curPosMtx = (id / 3u) % 10u;
 }
 
-void GXLoadTexMtxImm(const void* mtx, u32 id, GXTexMtxType /*type*/) {
+void GXLoadTexMtxImm(const void* mtx, u32 id, GXTexMtxType type) {
     if (!mtx) return;
-    const u32 slot = (id / 3u) % 10u;
-    std::memcpy(g_gx.texMtx[slot], mtx, sizeof(Mtx));
+    const size_t copyBytes = (type == GX_MTX2x4) ? (8u * sizeof(f32)) : sizeof(Mtx);
+    if (id >= 64u && id < 124u) {
+        const u32 slot = (id - 64u) / 3u;
+        C_MTXIdentity(g_gx.postTexMtx[slot]);
+        std::memcpy(g_gx.postTexMtx[slot], mtx, copyBytes);
+    } else if (id >= 30u && id < 60u) {
+        const u32 slot = (id - 30u) / 3u;
+        C_MTXIdentity(g_gx.texMtx[slot]);
+        std::memcpy(g_gx.texMtx[slot], mtx, copyBytes);
+    } else {
+        const u32 slot = (id / 3u) % 10u;
+        C_MTXIdentity(g_gx.texMtx[slot]);
+        std::memcpy(g_gx.texMtx[slot], mtx, copyBytes);
+    }
 }
 
 /* --- Vertex Format / Descriptors / Arrays --- */
@@ -4090,6 +4466,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                     slot.minFilt = ((flags >> 4) & 1) ? GX_NEAR : GX_LINEAR;
                     slot.magFilt = ((flags >> 5) & 1) ? GX_NEAR : GX_LINEAR;
                     slot.valid = (slot.data != nullptr && slot.width > 0 && slot.height > 0);
+                    slot.fromTexObj = true;
                     if (id == GX_TEXMAP0) g_gx.activeTexMap = 0;
                     g_gx.tevDirty = true;
                 }
@@ -4118,6 +4495,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                 p += 9;
                 if (id < 8) {
                     g_gx.textures[id].data = reinterpret_cast<const void*>(ptr);
+                    g_gx.textures[id].fromTexObj = false;
                     g_gx.textures[id].valid = (ptr != 0 && g_gx.textures[id].width > 0 && g_gx.textures[id].height > 0);
                     g_gx.tevDirty = true;
                 }
@@ -4155,7 +4533,9 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
 
             int texCoordIdx = 0;
             bool skippedEfb = false;
-            const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb);
+            SecondaryTexPass pass2{};
+            const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb,
+                                                       (vcount <= 512u) ? &pass2 : nullptr);
             if (skippedEfb && mapIdx < 0) {
                 p = (p + payloadBytes <= end) ? (p + payloadBytes) : end;
                 continue;
@@ -4182,8 +4562,42 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                     p = (p + payloadBytes <= end) ? (p + payloadBytes) : end;
                     continue;
                 }
-                g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
+                const u8* const dlPayloadStart = p;
+                const GXAttr uvAttr0 = resolve_uv_attr_for_coord(texCoordIdx);
+                g_gx.activeUvAttr = uvAttr0;
                 const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, perVertMtx);
+
+                auto emit_optional_pass2 = [&](const PspVertex* verts1, u16 count1, u8 prim1,
+                                               bool identityMtx1, int overrideSlot1) {
+                    if (pass2.kind == Pass2BlendKind::None || pass2.mapIdx < 0) return;
+                    const GXAttr uvAttr2 = resolve_uv_attr_for_coord(pass2.coordIdx);
+                    const PspVertex* verts2 = verts1;
+                    u16 count2 = count1;
+                    u8 prim2 = prim1;
+                    if (uvAttr2 != uvAttr0 && g_gx.vtxDesc[uvAttr2] != GX_NONE) {
+                        // Stage 2 uses a distinct vertex UV attribute (e.g. TEX1 vs TEX0): re-decode tiny <=512v batch
+                        g_gx.activeUvAttr = uvAttr2;
+                        const DlVtxCache vc2 = build_dl_vtx_cache(fmt, tev, 0xFFFFFFFFu, identityMtx1);
+                        const size_t bytes2 = static_cast<size_t>(vcount) * sizeof(PspVertex);
+                        ensure_ge_list_space(bytes2 + 2048u);
+                        auto* dst2 = static_cast<PspVertex*>(sceGuGetMemory(static_cast<int>(bytes2)));
+                        if (!dst2) return;
+                        const u8* p2 = dlPayloadStart;
+                        count2 = decode_dl_vertices_batch(p2, end, vcount, vc2, dst2);
+                        if (count2 == 0) return;
+                        verts2 = dst2;
+                        prim2 = static_cast<u8>(guPrim);
+                    }
+                    ensure_ge_list_space(2048u);
+                    if (apply_gu_pipeline_state(identityMtx1, pass2.mapIdx, pass2.coordIdx,
+                                                tev, 0x00FFFFFFu, overrideSlot1, pass2.kind)) {
+                        sceGuDrawArray(prim2,
+                                       GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
+                                       static_cast<int>(count2), nullptr, verts2);
+                        ++g_stats.drawCalls;
+                        g_stats.vertices += count2;
+                    }
+                };
 
                 // Fast path #1: 4-way Compiled Static J3D Vertex Buffer Cache (zero CPU decode + zero GE copy!)
                 // Now covers BOTH static DLs AND uniform-PNMTXIDX rigid shapes (terrain, trees, rocks, houses)!
@@ -4202,6 +4616,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                                            static_cast<int>(compiledCount), nullptr, cachedVerts);
                             ++g_stats.drawCalls;
                             g_stats.vertices += compiledCount;
+                            emit_optional_pass2(cachedVerts, compiledCount, compiledPrim, false, overrideSlot);
                         }
                         continue;
                     }
@@ -4226,9 +4641,10 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                                    static_cast<int>(parsed), nullptr, dst);
                     ++g_stats.drawCalls;
                     g_stats.vertices += parsed;
+                    emit_optional_pass2(dst, parsed, static_cast<u8>(guPrim), perVertMtx, -1);
                 }
             } else {
-                g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
+                g_gx.activeUvAttr = resolve_uv_attr_for_coord(texCoordIdx);
                 const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, perVertMtx);
                 const u16 maxChunk = (prim == GX_TRIANGLES) ? 4095u
                                    : ((prim == GX_QUADS) ? 4096u : 4096u);
@@ -4319,6 +4735,7 @@ void GXLoadTexObj(GXTexObj* obj, GXTexMapID id) {
     slot.magFilt = static_cast<GXTexFilter>(t->magFilt);
     slot.tlutName = t->tlutName;
     slot.valid = (t->data != nullptr && t->width > 0 && t->height > 0);
+    slot.fromTexObj = true;
     if (id == GX_TEXMAP0) g_gx.activeTexMap = 0;
     g_gx.tevDirty = true;
 }
@@ -4469,7 +4886,22 @@ void GXSetIndTexOrder(GXIndTexStageID, GXTexCoordID, GXTexMapID) {}
 void GXSetIndTexCoordScale(GXIndTexStageID, GXIndTexScale, GXIndTexScale) {}
 void GXSetTevIndirect(GXTevStageID, GXIndTexStageID, GXIndTexFormat, GXIndTexBiasSel,
                       GXIndTexMtxID, GXIndTexWrap, GXIndTexWrap, GXBool, GXBool, GXIndTexAlphaSel) {}
-void GXSetTexCoordGen2(GXTexCoordID, GXTexGenType, GXTexGenSrc, u32, GXBool, u32) {}
+void GXSetTexCoordGen2(GXTexCoordID dst_coord, GXTexGenType func, GXTexGenSrc src_param,
+                       u32 mtx, GXBool /*normalize*/, u32 postmtx) {
+    if (dst_coord >= 8) return;
+    auto& tc = g_gx.texCoord[dst_coord];
+    if ((func == GX_TG_MTX2x4 || func == GX_TG_MTX3x4) &&
+        src_param >= GX_TG_TEX0 && src_param <= GX_TG_TEX7) {
+        tc.isUvSrc = true;
+        tc.srcAttr = static_cast<u8>(GX_VA_TEX0 + (src_param - GX_TG_TEX0));
+    } else {
+        tc.isUvSrc = false;
+        tc.srcAttr = 0xFFu;
+    }
+    tc.texMtxId = static_cast<u8>(mtx & 0x3Fu);
+    tc.postTexMtxId = (postmtx >= 64u && postmtx < 124u) ? static_cast<u8>(postmtx - 64u) : 61u;
+    g_gx.tevDirty = true;
+}
 void GXSetTexCoordScaleManually(GXTexCoordID, GXBool, u16, u16) {}
 void GXSetBlendMode(GXBlendMode type, GXBlendFactor src, GXBlendFactor dst, GXLogicOp /*op*/) {
     g_gx.blendMode = type;
@@ -4487,9 +4919,12 @@ void GXSetZMode(GXBool compare_enable, GXCompare func, GXBool update_enable) {
     g_gx.zUpdate = (update_enable != GX_FALSE);
 }
 void GXSetZCompLoc(GXBool /*before_tex*/) {}
-void GXSetAlphaCompare(GXCompare comp0, u8 ref0, GXAlphaOp /*op*/, GXCompare /*comp1*/, u8 /*ref1*/) {
+void GXSetAlphaCompare(GXCompare comp0, u8 ref0, GXAlphaOp op, GXCompare comp1, u8 ref1) {
     g_gx.alphaComp0 = comp0;
     g_gx.alphaRef0 = ref0;
+    g_gx.alphaOp = op;
+    g_gx.alphaComp1 = comp1;
+    g_gx.alphaRef1 = ref1;
 }
 void GXSetCullMode(GXCullMode mode) { g_gx.cullMode = mode; }
 void GXSetClipMode(GXClipMode /*mode*/) {}

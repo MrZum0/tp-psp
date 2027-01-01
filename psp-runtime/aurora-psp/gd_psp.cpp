@@ -236,7 +236,30 @@ void GDSetGenMode2(u8 nTexGens, u8 nChans, u8 nTevs, u8 nInds, GXCullMode cm) {
 }
 void GDSetLPSize(u8, u8, GXTexOffset, GXTexOffset, u8) {}
 void GDSetCoPlanar(u8 /*enable*/) {}
-void GDSetTexCoordGen(GXTexCoordID, GXTexGenType, GXTexGenSrc, u8, u32) {}
+void GDSetTexCoordGen(GXTexCoordID dst_coord, GXTexGenType func, GXTexGenSrc src_param,
+                      u8 normalize, u32 postmtx) {
+    if (dst_coord >= 8) return;
+    u32 row = 5, form = 0, proj = (func == GX_TG_MTX3x4) ? 1u : 0u, tgType = 0;
+    if (src_param >= GX_TG_TEX0 && src_param <= GX_TG_TEX7) {
+        row = 5u + static_cast<u32>(src_param - GX_TG_TEX0);
+    } else if (src_param == GX_TG_POS) {
+        row = 0; form = 1;
+    } else if (src_param == GX_TG_NRM) {
+        row = 1; form = 1;
+    } else if (src_param == GX_TG_BINRM) {
+        row = 3; form = 1;
+    } else if (src_param == GX_TG_TANGENT) {
+        row = 4; form = 1;
+    } else if (src_param == GX_TG_COLOR0 || src_param == GX_TG_COLOR1) {
+        row = 2;
+    }
+    if (func >= GX_TG_BUMP0 && func <= GX_TG_BUMP7) tgType = 1;
+    else if (func == GX_TG_SRTG) tgType = (src_param == GX_TG_COLOR0) ? 2u : 3u;
+    const u32 texReg = (proj << 1) | (form << 2) | (tgType << 4) | (row << 7);
+    GDWriteXFCmd(static_cast<u16>(0x1040u + dst_coord), texReg);
+    const u32 pm = (postmtx >= 64u && postmtx < 124u) ? (postmtx - 64u) : 61u;
+    GDWriteXFCmd(static_cast<u16>(0x1050u + dst_coord), (pm & 0x3Fu) | ((normalize ? 1u : 0u) << 8));
+}
 
 void GDSetBlendMode(GXBlendMode type, GXBlendFactor src_factor, GXBlendFactor dst_factor, GXLogicOp logic_op) {
     u32 val = 0;
@@ -467,7 +490,16 @@ void GDLoadPosMtxIndx(u16, u32) {}
 void GDLoadNrmMtxImm(const Mtx, u32) {}
 void GDLoadNrmMtxImm3x3(const f32[3][3], u32) {}
 void GDLoadNrmMtxIndx3x3(u16, u32) {}
-void GDLoadTexMtxImm(const Mtx, u32, GXTexMtxType) {}
+void GDLoadTexMtxImm(const Mtx mtx, u32 id, GXTexMtxType type) {
+    if (!mtx) return;
+    const u8 len = (type == GX_MTX2x4) ? 8u : 12u;
+    const u16 addr = (id >= 64u) ? static_cast<u16>((id - 64u) * 4u + 0x0500u)
+                                 : static_cast<u16>(id << 2);
+    GDWriteXFCmdHdr(addr, len);
+    for (u8 i = 0; i < len; ++i) {
+        GDWrite_f32(mtx[i / 4u][i % 4u]);
+    }
+}
 void GDLoadTexMtxIndx(u16, u32, GXTexMtxType) {}
 void GDSetProjection(const Mtx44, GXProjectionType) {}
 

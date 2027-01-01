@@ -210,7 +210,7 @@ index 07ed23e..10f4d09 100644
  #else
  static void J3DLoadArrayBasePtr(GXAttr attr, void* data) {
 diff --git a/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp b/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp
-index ae9021f..c886508 100644
+index ae9021f..52f1a7c 100644
 --- a/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp
 +++ b/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp
 @@ -13,7 +13,7 @@
@@ -237,18 +237,39 @@ index ae9021f..c886508 100644
  }
  
  void J3DShapeMtx::loadMtxIndx_PCPU(int slot, u16 indx) const {
-@@ -95,6 +100,10 @@ DUSK_GAME_DATA J3DTexGenBlock* J3DDifferedTexMtx::sTexGenBlock;
+@@ -95,6 +100,31 @@ DUSK_GAME_DATA J3DTexGenBlock* J3DDifferedTexMtx::sTexGenBlock;
  DUSK_GAME_DATA J3DTexMtxObj* J3DDifferedTexMtx::sTexMtxObj;
  
  void J3DDifferedTexMtx::loadExecute(f32 const (*param_0)[4]) {
 +#if defined(TARGET_PSP) || defined(__PSP__)
++    // Load basic UV/SRT deferred texture matrices (modes 0/4: eyes, scrolling UVs) with zero matrix
++    // inversions while skipping expensive camera-inverse environment/projection map modes!
 +    (void)param_0;
++    {
++        J3DTexGenBlock* psp_tgb = sTexGenBlock;
++        J3DTexMtxObj* psp_tmo = sTexMtxObj;
++        if (psp_tgb == NULL || psp_tmo == NULL) return;
++        const u16 psp_num = psp_tmo->getNumTexMtx();
++        const bool psp_post = j3dSys.checkFlag(J3DSysFlag_PostTexMtx);
++        for (u16 i = 0; i < psp_num; ++i) {
++            const int tgt = psp_tgb->getTexCoord(i)->getTexGenType();
++            if (tgt != 0 && tgt != 1) continue;
++            J3DTexMtx* tm = psp_tgb->getTexMtx(i);
++            if (tm == NULL) continue;
++            const u32 mode = tm->getTexMtxInfo().mInfo & 0x3Fu;
++            if (mode == 0u || mode == 4u) {
++                GXLoadTexMtxImm(psp_tmo->getMtx(i),
++                                psp_post ? (i * 3u + GX_PTTEXMTX0) : (i * 3u + GX_TEXMTX0),
++                                GX_MTX3x4);
++            }
++        }
++    }
 +    return;
 +#endif
      static Mtx qMtx = {
          {0.5f, 0.0f, 0.5f, 0.0f},
          {0.0f, -0.5f, 0.5f, 0.0f},
-@@ -376,6 +385,12 @@ void J3DShapeMtxConcatView::load() const {
+@@ -376,6 +406,12 @@ void J3DShapeMtxConcatView::load() const {
  }
  
  void J3DShapeMtxConcatView::loadNrmMtx(int param_0, u16 param_1, MtxP param_2) const {
@@ -261,7 +282,7 @@ index ae9021f..c886508 100644
      if (sCurrentScaleFlag[param_1] == 1) {
          if (sTexMtxLoadType == 0x2000) {
              J3DFifoLoadNrmMtxToTexMtx(param_2, GX_TEXMTX0);
-@@ -471,6 +486,12 @@ void J3DShapeMtxMultiConcatView::load() const {
+@@ -471,6 +507,12 @@ void J3DShapeMtxMultiConcatView::load() const {
  }
  
  void J3DShapeMtxMultiConcatView::loadNrmMtx(int param_0, u16 param_1, MtxP param_2) const {
@@ -274,7 +295,7 @@ index ae9021f..c886508 100644
      Mtx33 mtx1, mtx2;
      if (sCurrentScaleFlag[param_1] == 1) {
          if (sTexMtxLoadType == 0x2000) {
-@@ -513,6 +534,9 @@ void J3DShapeMtxBBoardConcatView::load() const {
+@@ -513,6 +555,9 @@ void J3DShapeMtxBBoardConcatView::load() const {
  
      J3DCalcBBoardMtx(mtx);
      J3DFifoLoadPosMtxImm(mtx, GX_PNMTX0);
@@ -284,7 +305,7 @@ index ae9021f..c886508 100644
  
      mtx[0][0] = 1.0f / mtx[0][0];
      mtx[1][1] = 1.0f / mtx[1][1];
-@@ -546,6 +570,9 @@ void J3DShapeMtxYBBoardConcatView::load() const {
+@@ -546,6 +591,9 @@ void J3DShapeMtxYBBoardConcatView::load() const {
  
      J3DCalcYBBoardMtx(mtx1);
      J3DFifoLoadPosMtxImm(mtx1, GX_PNMTX0);
