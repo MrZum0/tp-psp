@@ -208,7 +208,7 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
         "${DUSKLIGHT_ROOT}/src/dusk/audio/DuskDsp.cpp"
     )
     foreach(_f ${DUSKLIGHT_JSYSTEM_SOURCES} ${DUSKLIGHT_SSYSTEM_SOURCES})
-        if(_f MATCHES "/J3DGraphBase/|/J3DGraphAnimator/|/J2DGraph/|/JMath/|/SComponent/c_m3d")
+        if(_f MATCHES "/J3DGraphBase/|/J3DGraphAnimator/|/J2DGraph/|/JParticle/|/JMath/|/SComponent/c_m3d")
             list(APPEND TP_PSP_HOT_JSYSTEM_FILES "${_f}")
         endif()
     endforeach()
@@ -304,7 +304,7 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.60"
+        VERSION "00.61"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX

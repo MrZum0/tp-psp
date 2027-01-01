@@ -83,12 +83,14 @@ void unregister_thread(SceUID thid) {
     sceKernelCpuResumeIntr(intr);
 }
 
-void log_write_raw(const char* text) {
-    if (!text) return;
+constexpr size_t kLogBufSize = 8192;
+char g_logBuf[kLogBufSize];
+size_t g_logBufPos = 0;
+
+void log_flush_now() {
+    if (g_logBufPos == 0) return;
     if (g_logFd < 0 && !g_logOpenTried) {
         g_logOpenTried = true;
-        // Try local folder first (ms0:/PSP/GAME/TP_PSP/), then fall back to Memory Stick
-        // when booted from a read-only UMD .iso/.cso/.zso on disc0:/.
         const char* kLogPaths[] = {
             "tp_psp.log",
             "ms0:/PSP/GAME/TP_PSP/tp_psp.log",
@@ -100,8 +102,26 @@ void log_write_raw(const char* text) {
         }
     }
     if (g_logFd >= 0) {
-        sceIoWrite(g_logFd, text, static_cast<SceSize>(std::strlen(text)));
+        sceIoWrite(g_logFd, g_logBuf, static_cast<SceSize>(g_logBufPos));
     }
+    g_logBufPos = 0;
+}
+
+void log_write_raw(const char* text) {
+    if (!text) return;
+    const size_t len = std::strlen(text);
+    if (len == 0) return;
+    // Buffer log writes in RAM to eliminate mid-frame 2-10ms Memory Stick FAT32 write stalls!
+    if (len >= kLogBufSize) {
+        log_flush_now();
+        if (g_logFd >= 0) sceIoWrite(g_logFd, text, static_cast<SceSize>(len));
+        return;
+    }
+    if (g_logBufPos + len > kLogBufSize) {
+        log_flush_now();
+    }
+    std::memcpy(g_logBuf + g_logBufPos, text, len);
+    g_logBufPos += len;
 }
 
 struct PspThreadTrampoline {
@@ -127,6 +147,8 @@ int psp_thread_entry(SceSize /*args*/, void* argp) {
 } // namespace
 
 extern "C" {
+
+void tp_psp_log_flush(void) { log_flush_now(); }
 
 size_t tp_psp_os_get_arena_size(void) { return g_arenaBytes; }
 
@@ -388,6 +410,7 @@ void OSInitMessageQueue(OSMessageQueue* mq, OSMessage* msgArray, s32 msgCount) {
 
 BOOL OSSendMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
+    SceUInt delayUs = 150;
     for (;;) {
         const unsigned int intr = sceKernelCpuSuspendIntr();
         if (mq->usedCount < mq->msgCount) {
@@ -399,12 +422,16 @@ BOOL OSSendMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
         }
         sceKernelCpuResumeIntr(intr);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
-        sceKernelDelayThread(500);
+        sceKernelDelayThread(delayUs);
+        if (delayUs < 4000) delayUs = (delayUs < 1000) ? 1000 : 4000;
     }
 }
 
 BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
+    // Adaptive idle backoff: 150us when busy (instant loading), relaxing to 4ms when idle
+    // so 5 background worker threads don't burn 10,000 context switches/sec during gameplay!
+    SceUInt delayUs = 150;
     for (;;) {
         const unsigned int intr = sceKernelCpuSuspendIntr();
         if (mq->usedCount > 0) {
@@ -416,12 +443,14 @@ BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
         }
         sceKernelCpuResumeIntr(intr);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
-        sceKernelDelayThread(500);
+        sceKernelDelayThread(delayUs);
+        if (delayUs < 4000) delayUs = (delayUs < 1000) ? 1000 : 4000;
     }
 }
 
 BOOL OSJamMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
     if (!mq || !mq->msgArray || mq->msgCount <= 0) return FALSE;
+    SceUInt delayUs = 150;
     for (;;) {
         const unsigned int intr = sceKernelCpuSuspendIntr();
         if (mq->usedCount < mq->msgCount) {
@@ -433,7 +462,8 @@ BOOL OSJamMessage(OSMessageQueue* mq, OSMessage msg, s32 flags) {
         }
         sceKernelCpuResumeIntr(intr);
         if (!(flags & OS_MESSAGE_BLOCK)) return FALSE;
-        sceKernelDelayThread(500);
+        sceKernelDelayThread(delayUs);
+        if (delayUs < 4000) delayUs = (delayUs < 1000) ? 1000 : 4000;
     }
 }
 
@@ -455,6 +485,7 @@ void OSPanic(const char* file, int line, const char* fmt, ...) {
     va_end(ap);
     std::snprintf(full, sizeof(full), "[PANIC] %s:%d: %s\n", file ? file : "?", line, buf);
     log_write_raw(full);
+    log_flush_now();
     if (g_logFd >= 0) {
         sceIoClose(g_logFd);
         g_logFd = -1;
@@ -509,7 +540,7 @@ void OSInitThreadQueue(OSThreadQueue* queue) { if (queue) std::memset(queue, 0, 
 BOOL OSIsThreadTerminated(OSThread* /*thread*/) { return FALSE; }
 void OSSetSaveRegion(void* /*start*/, void* /*end*/) {}
 OSSwitchThreadCallback OSSetSwitchThreadCallback(OSSwitchThreadCallback /*cb*/) { return nullptr; }
-void OSSleepThread(OSThreadQueue* /*queue*/) { sceKernelDelayThread(1000); }
+void OSSleepThread(OSThreadQueue* /*queue*/) { sceKernelDelayThread(4000); }
 void OSWakeupThread(OSThreadQueue* /*queue*/) {}
 void LCEnable(void) {}
 void LCDisable(void) {}

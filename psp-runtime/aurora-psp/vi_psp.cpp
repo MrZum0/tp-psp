@@ -29,14 +29,15 @@ void VIFlush(void) {
 }
 
 void VIWaitForRetrace(void) {
+    // Non-blocking on PSP: hardware VBlank pacing is centralized in tp_psp_gx_present_frame()
+    // (exact 2-VBlank = 30.0 FPS lock) so we never burn a wasted 16.67ms VBlank before game logic!
+    g_retraceCount = static_cast<u32>(sceDisplayGetVcount());
     if (g_preCb) g_preCb(g_retraceCount);
-    sceDisplayWaitVblankStart();
-    ++g_retraceCount;
     if (g_postCb) g_postCb(g_retraceCount);
 }
 
 u32 VIGetTvFormat(void) { return VI_NTSC; }
-u32 VIGetRetraceCount(void) { return g_retraceCount; }
+u32 VIGetRetraceCount(void) { return static_cast<u32>(sceDisplayGetVcount()); }
 u32 VIGetNextField(void) { return g_retraceCount & 1u; }
 u32 VIGetDTVStatus(void) { return 0; }
 void* VIGetCurrentFrameBuffer(void) { return g_curFb; }

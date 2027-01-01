@@ -62,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 6, 0);
+PSP_MODULE_INFO("TP_PSP", 0, 6, 1);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -71,6 +71,7 @@ void tp_psp_hud_show_boot_banner(const char* statusLine);
 void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stickY,
                                   int8_t cstickX, int8_t cstickY);
 bool tp_psp_dvd_is_ready(void);
+void tp_psp_log_flush(void);
 void tp_psp_gx_begin_frame(void);
 void tp_psp_gx_finish_draw(void);
 void tp_psp_gx_present_frame(void);
@@ -305,6 +306,7 @@ int main(int argc, char* argv[]) {
             OSReport("[LOOP] frame=%u stage=%s audioInit=%d\n",
                      loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0);
             log_psp_heap_stats(lastStage);
+            tp_psp_log_flush();
         }
 
         // Finish PSP GE 3D rasterization, optionally draw Start+Select RGB565 telemetry HUD, then swap
@@ -319,6 +321,7 @@ int main(int argc, char* argv[]) {
         tp_psp_gx_present_frame();
     }
 
+    tp_psp_log_flush();
     aurora_shutdown();
     sceKernelExitGame();
     return 0;

@@ -26,12 +26,13 @@ uint32_t tp_psp_gx_get_tptx_count(void);
 uint32_t tp_psp_gx_get_draw_buffer_offset(void);
 void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
                              uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
+uint32_t tp_psp_gx_get_last_work_us(void);
 void tp_dusklight_core_stats(uint32_t* outHeapFreeBytes, uint32_t* outTicks);
 const char* tp_dusklight_stage_name(void);
 
 static uint64_t s_lastFpsTimeUs = 0;
 static uint32_t s_framesInWindow = 0;
-static float s_measuredFps = 60.0f;
+static float s_measuredFps = 30.0f;
 
 static void format_gc_buttons(uint16_t btns, char* out, size_t cap) {
     out[0] = '\0';
@@ -149,13 +150,14 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
     char btnStr[48];
     format_gc_buttons(gcButtons, btnStr, sizeof(btnStr));
 
+    const float workMs = static_cast<float>(tp_psp_gx_get_last_work_us()) * 0.001f;
+
     pspDebugScreenSetTextColor(0x0060D8FFu);
     pspDebugScreenSetXY(1, 0);
-    pspDebugScreenPrintf("TP-PSP v0.6.0 [%s | %s | %uM VRAM | ME:%s] %.1f FPS",
+    pspDebugScreenPrintf("TP-PSP v0.6.1 [%s | %s | %uM] %.1f/30 FPS (%.1fms)",
                          gameId, stageName ? stageName : "BOOT",
                          tp_psp_hw_get_edram_size() / (1024u * 1024u),
-                         tp_psp_me_is_active() ? "ON" : "CPU",
-                         s_measuredFps);
+                         s_measuredFps, workMs);
 
     pspDebugScreenSetTextColor(0x0090FF90u);
     pspDebugScreenSetXY(1, 1);

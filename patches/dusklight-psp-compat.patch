@@ -42,6 +42,219 @@ index b4c0ad6..fef3bd4 100644
  template<>
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DGD.cpp b/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
+index 74e5c2c..d2542e5 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
+@@ -616,6 +616,9 @@ void J3DGDSetFogRangeAdj(GXBool enable, u16 center, GXFogAdjTable* table) {
+ }
+ 
+ void J3DFifoLoadPosMtxImm(MtxP mtx, u32 id) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    GXLoadPosMtxImm(mtx, id);
++#else
+     J3DFifoWriteXFCmdHdr(4 * id, 12);
+     J3DGXCmd1f32ptr(&mtx[0][0]);
+     J3DGXCmd1f32ptr(&mtx[0][1]);
+@@ -629,9 +632,14 @@ void J3DFifoLoadPosMtxImm(MtxP mtx, u32 id) {
+     J3DGXCmd1f32ptr(&mtx[2][1]);
+     J3DGXCmd1f32ptr(&mtx[2][2]);
+     J3DGXCmd1f32ptr(&mtx[2][3]);
++#endif
+ }
+ 
+ void J3DFifoLoadNrmMtxImm(MtxP mtx, u32 id) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)mtx;
++    (void)id;
++#else
+     J3DFifoWriteXFCmdHdr(id * 3 + 0x400, 9);
+     J3DGXCmd1f32ptr(&mtx[0][0]);
+     J3DGXCmd1f32ptr(&mtx[0][1]);
+@@ -642,9 +650,14 @@ void J3DFifoLoadNrmMtxImm(MtxP mtx, u32 id) {
+     J3DGXCmd1f32ptr(&mtx[2][0]);
+     J3DGXCmd1f32ptr(&mtx[2][1]);
+     J3DGXCmd1f32ptr(&mtx[2][2]);
++#endif
+ }
+ 
+ void J3DFifoLoadNrmMtxImm3x3(Mtx3P mtx, u32 id) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)mtx;
++    (void)id;
++#else
+     J3DFifoWriteXFCmdHdr(id * 3 + 0x400, 9);
+     J3DGXCmd1f32ptr(&mtx[0][0]);
+     J3DGXCmd1f32ptr(&mtx[0][1]);
+@@ -655,9 +668,14 @@ void J3DFifoLoadNrmMtxImm3x3(Mtx3P mtx, u32 id) {
+     J3DGXCmd1f32ptr(&mtx[2][0]);
+     J3DGXCmd1f32ptr(&mtx[2][1]);
+     J3DGXCmd1f32ptr(&mtx[2][2]);
++#endif
+ }
+ 
+ void J3DFifoLoadNrmMtxToTexMtx(MtxP mtx, u32 id) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)mtx;
++    (void)id;
++#else
+     J3DFifoWriteXFCmdHdr(4 * id, 12);
+     J3DGXCmd1f32ptr(&mtx[0][0]);
+     J3DGXCmd1f32ptr(&mtx[0][1]);
+@@ -671,9 +689,14 @@ void J3DFifoLoadNrmMtxToTexMtx(MtxP mtx, u32 id) {
+     J3DGXCmd1f32ptr(&mtx[2][1]);
+     J3DGXCmd1f32ptr(&mtx[2][2]);
+     J3DGXCmd1f32(0.0f);
++#endif
+ }
+ 
+ void J3DFifoLoadNrmMtxToTexMtx3x3(Mtx3P mtx, u32 id) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)mtx;
++    (void)id;
++#else
+     J3DFifoWriteXFCmdHdr(4 * id, 0xc);
+     J3DGXCmd1f32ptr(&mtx[0][0]);
+     J3DGXCmd1f32ptr(&mtx[0][1]);
+@@ -687,6 +710,7 @@ void J3DFifoLoadNrmMtxToTexMtx3x3(Mtx3P mtx, u32 id) {
+     J3DGXCmd1f32ptr(&mtx[2][1]);
+     J3DGXCmd1f32ptr(&mtx[2][2]);
+     J3DGXCmd1f32(0.0f);
++#endif
+ }
+ 
+ static u8 J3DTexImage1Ids[8] = {
+@@ -699,9 +723,17 @@ static u8 J3DTexImage2Ids[8] = {
+ 
+ void J3DFifoLoadTexCached(GXTexMapID id, u32 tmem_even, GXTexCacheSize size_even,
+                           u32 tmem_odd, GXTexCacheSize size_odd) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)id;
++    (void)tmem_even;
++    (void)size_even;
++    (void)tmem_odd;
++    (void)size_odd;
++#else
+     J3DFifoLoadBPCmd(BP_TEX_CACHE_EVEN(tmem_even >> 5, size_even + 3, size_even + 3, 0, J3DTexImage1Ids[id]));
+ 
+     if (size_odd != 3 && tmem_odd < 0x100000) {
+         J3DFifoLoadBPCmd(BP_TEX_CACHE_ODD(tmem_odd >> 5, size_odd + 3, size_odd + 3, J3DTexImage2Ids[id]));
+     }
++#endif
+ }
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DShape.cpp b/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
+index 07ed23e..10f4d09 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
+@@ -135,14 +135,23 @@ void J3DLoadCPCmd(u8 addr, u32 val) {
+     GXCmd1u32(val);
+ }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" void tp_psp_gx_set_array_base(GXAttr attr, const void* base_ptr, bool le);
++#endif
++
+ #if TARGET_PC
+ static void J3DLoadArrayBasePtr(GXAttr attr, void* data, u32 size, bool le) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)size;
++    tp_psp_gx_set_array_base((attr == GX_VA_NBT) ? GX_VA_NRM : attr, data, le);
++#else
+     u32 idx = (attr == GX_VA_NBT) ? 1 : (attr - GX_VA_POS);
+     GXCmd1u8(GX_AURORA);
+     GXCmd1u16(GX_AURORA_LOAD_ARRAYBASE | idx);
+     GXCmd1u64((u64)data);
+     GXCmd1u32(size);
+     GXCmd1u8(le ? 1 : 0);
++#endif
+ }
+ #else
+ static void J3DLoadArrayBasePtr(GXAttr attr, void* data) {
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp b/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp
+index ae9021f..c886508 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DShapeMtx.cpp
+@@ -13,7 +13,7 @@
+ 
+ DUSK_GAME_DATA u16 J3DShapeMtx::sMtxLoadCache[10];
+ 
+-#if TARGET_PC
++#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+ static void J3DFrameInterpConcat(MtxP lhs, MtxP rhs, Mtx out) {
+     if (!dusk::interp::lookup_concat_replacement(lhs, rhs, out)) {
+         MTXConcat(lhs, rhs, out);
+@@ -37,9 +37,14 @@ void J3DShapeMtx::resetMtxLoadCache() {
+ }
+ 
+ void J3DShapeMtx::loadMtxIndx_PNGP(int slot, u16 indx) const {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)slot;
++    (void)indx;
++#else
+     // J3DFifoLoadPosMtxIndx(indx, slot * 3);  // matches debug, but not retail 
+     J3DFifoLoadIndx(GX_LOAD_INDX_A, indx, 0xB000 | ((u16)(slot * 0x0C)));
+     J3DFifoLoadNrmMtxIndx3x3(indx, slot * 3);
++#endif
+ }
+ 
+ void J3DShapeMtx::loadMtxIndx_PCPU(int slot, u16 indx) const {
+@@ -95,6 +100,10 @@ DUSK_GAME_DATA J3DTexGenBlock* J3DDifferedTexMtx::sTexGenBlock;
+ DUSK_GAME_DATA J3DTexMtxObj* J3DDifferedTexMtx::sTexMtxObj;
+ 
+ void J3DDifferedTexMtx::loadExecute(f32 const (*param_0)[4]) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)param_0;
++    return;
++#endif
+     static Mtx qMtx = {
+         {0.5f, 0.0f, 0.5f, 0.0f},
+         {0.0f, -0.5f, 0.5f, 0.0f},
+@@ -376,6 +385,12 @@ void J3DShapeMtxConcatView::load() const {
+ }
+ 
+ void J3DShapeMtxConcatView::loadNrmMtx(int param_0, u16 param_1, MtxP param_2) const {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)param_0;
++    (void)param_1;
++    (void)param_2;
++    return;
++#endif
+     if (sCurrentScaleFlag[param_1] == 1) {
+         if (sTexMtxLoadType == 0x2000) {
+             J3DFifoLoadNrmMtxToTexMtx(param_2, GX_TEXMTX0);
+@@ -471,6 +486,12 @@ void J3DShapeMtxMultiConcatView::load() const {
+ }
+ 
+ void J3DShapeMtxMultiConcatView::loadNrmMtx(int param_0, u16 param_1, MtxP param_2) const {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)param_0;
++    (void)param_1;
++    (void)param_2;
++    return;
++#endif
+     Mtx33 mtx1, mtx2;
+     if (sCurrentScaleFlag[param_1] == 1) {
+         if (sTexMtxLoadType == 0x2000) {
+@@ -513,6 +534,9 @@ void J3DShapeMtxBBoardConcatView::load() const {
+ 
+     J3DCalcBBoardMtx(mtx);
+     J3DFifoLoadPosMtxImm(mtx, GX_PNMTX0);
++#if defined(TARGET_PSP) || defined(__PSP__)
++    return;
++#endif
+ 
+     mtx[0][0] = 1.0f / mtx[0][0];
+     mtx[1][1] = 1.0f / mtx[1][1];
+@@ -546,6 +570,9 @@ void J3DShapeMtxYBBoardConcatView::load() const {
+ 
+     J3DCalcYBBoardMtx(mtx1);
+     J3DFifoLoadPosMtxImm(mtx1, GX_PNMTX0);
++#if defined(TARGET_PSP) || defined(__PSP__)
++    return;
++#endif
+ 
+     if (sCurrentScaleFlag[mUseMtxIndex] == 1) {
+         if (!sNBTFlag) {
 diff --git a/libs/JSystem/src/JAudio2/JASAramStream.cpp b/libs/JSystem/src/JAudio2/JASAramStream.cpp
 index 74026d9..2465dec 100644
 --- a/libs/JSystem/src/JAudio2/JASAramStream.cpp
@@ -178,6 +391,22 @@ index 3c329e0..6f08441 100644
  #else
  JKRHeap* JKRHeap::sCurrentHeap;
  #endif
+diff --git a/libs/JSystem/src/JParticle/JPAEmitterManager.cpp b/libs/JSystem/src/JParticle/JPAEmitterManager.cpp
+index 0dcaa3b..881215f 100644
+--- a/libs/JSystem/src/JParticle/JPAEmitterManager.cpp
++++ b/libs/JSystem/src/JParticle/JPAEmitterManager.cpp
+@@ -91,6 +91,11 @@ void JPAEmitterManager::calc(u8 group_id) {
+ void JPAEmitterManager::draw(JPADrawInfo const* drawInfo, u8 group_id) {
+     ZoneScoped;
+     JUT_ASSERT(192, group_id < gidMax);
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (pEmtrUseList[group_id].getNumLinks() == 0) {
++        return;
++    }
++#endif
+     drawInfo->getCamMtx(pWd->mPosCamMtx);
+     drawInfo->getPrjMtx(pWd->mPrjMtx);
+     calcYBBCam();
 diff --git a/libs/JSystem/src/JUtility/JUTResFont.cpp b/libs/JSystem/src/JUtility/JUTResFont.cpp
 index 3f31961..e7ea9ef 100644
 --- a/libs/JSystem/src/JUtility/JUTResFont.cpp
@@ -287,6 +516,55 @@ index 3015130..33a52d6 100644
  
  typedef struct ModMeta {
      uint32_t struct_size;
+diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
+index 752389d..0b46c94 100644
+--- a/src/d/actor/d_flower.inc
++++ b/src/d/actor/d_flower.inc
+@@ -950,6 +950,9 @@ void dFlower_packet_c::draw() {
+ 
+             bool open = false;
+             u32 emitted = 0;
++#if defined(TARGET_PSP) || defined(__PSP__)
++            u32 pspFlowerIndex = 0;
++#endif
+             for (dFlower_data_c* flower = first; flower != nullptr; flower = flower->mp_next) {
+                 if ((!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(flower->m_state, 4)) ||
+                     cLib_checkBit<u8>(flower->m_state, 0x40))
+@@ -959,6 +962,12 @@ void dFlower_packet_c::draw() {
+                 if ((cLib_checkBit<u8>(flower->m_state, 8) != 0) != cut) {
+                     continue;
+                 }
++#if defined(TARGET_PSP) || defined(__PSP__)
++                // Thin dense outdoor flower tufts by 50% on Sony PSP to sustain locked 30 FPS
++                if ((pspFlowerIndex++ & 1u) != 0u) {
++                    continue;
++                }
++#endif
+ 
+                 if (!open) {
+                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
+@@ -1033,6 +1042,9 @@ void dFlower_packet_c::draw() {
+             bool open = false;
+             u32 emitted = 0;
+             int idx = 0;
++#if defined(TARGET_PSP) || defined(__PSP__)
++            u32 pspFlowerIndex = 0;
++#endif
+             for (dFlower_data_c* flower = first; flower != NULL; flower = flower->mp_next, idx++) {
+                 if ((!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(flower->m_state, 4)) ||
+                     !cLib_checkBit<u8>(flower->m_state, 0x40))
+@@ -1045,6 +1057,11 @@ void dFlower_packet_c::draw() {
+                 if (flowerBucket != bucket) {
+                     continue;
+                 }
++#if defined(TARGET_PSP) || defined(__PSP__)
++                if ((pspFlowerIndex++ & 1u) != 0u) {
++                    continue;
++                }
++#endif
+ 
+                 if (!open) {
+                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
 diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
 index c47cd17..5002a2c 100644
 --- a/src/d/actor/d_grass.inc
@@ -959,6 +1237,44 @@ index 2d24e5b..147c8f6 100644
  #define HEAP_SIZE(original, dusk) (dusk)
  #else
  #define HEAP_SIZE(original, dusk) (original)
+diff --git a/src/f_ap/f_ap_game.cpp b/src/f_ap/f_ap_game.cpp
+index 6d8c621..a3662a9 100644
+--- a/src/f_ap/f_ap_game.cpp
++++ b/src/f_ap/f_ap_game.cpp
+@@ -820,12 +820,16 @@ void fapGm_Execute() {
+     JUTDbPrint::getManager()->setCharColor(g_HIO.mColor);
+     #endif
+ 
+-#if TARGET_PC
++#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+     duskExecute();
+ #endif
+ 
+ #ifdef TARGET_PC
++#if defined(TARGET_PSP) || defined(__PSP__)
++    fpcM_Management(NULL, fapGm_After);
++#else
+     fpcM_Management(fapGm_Before, fapGm_AfterRecord);
++#endif
+ #else
+     fpcM_ManagementFunc(NULL, fapGm_After);
+ #endif
+@@ -833,6 +837,7 @@ void fapGm_Execute() {
+     cCt_Counter(0);
+ #if TARGET_PC
+     dComIfGp_particle_calcMenu();
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+     const dusk::gamemode::GameMode* gameMode =
+         dusk::gamemode::getGameModeManager().getCurrentGameMode();
+     if (gameMode) {
+@@ -841,6 +846,7 @@ void fapGm_Execute() {
+     dusk::AchievementSystem::get().tick();
+     dusk::menu_pointer::end_game_frame();
+ #endif
++#endif
+ }
+ 
+ DUSK_GAME_DATA fapGm_HIO_c g_HIO;
 diff --git a/src/f_pc/f_pc_profile.cpp b/src/f_pc/f_pc_profile.cpp
 index 34eafc1..cbe3f73 100644
 --- a/src/f_pc/f_pc_profile.cpp

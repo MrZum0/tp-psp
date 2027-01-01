@@ -126,12 +126,19 @@ struct AppliedGuState {
     bool hasTexEnvColor = false;
     uint32_t texEnvColor = 0xFFFFFFFFu;
     bool fogEnable = false;
+    float fogNear = -1.0f;
+    float fogFar = -1.0f;
+    uint32_t fogColor = 0u;
     uint32_t projEpoch = 0;
     uint32_t modelEpoch = 0;
     bool modelWasIdentity = false;
     int lastModelSlot = -1;
 };
 AppliedGuState g_guCache{};
+
+uint64_t g_frameWorkStartUs = 0;
+uint32_t g_lastFrameWorkUs = 0;
+uint32_t g_lastSwapVcount = 0;
 
 // --- TPTX Pre-Converted Sidecar Texture Index (with 64 KiB read-ahead cache) ---
 struct TptxIndex {
@@ -492,8 +499,9 @@ struct GxState {
     int cachedTevMapIdx = -2;
     TevEvalResult cachedTev{};
 
-    // Direct FIFO byte assembler for GXCmd1u8 / GXCmd1u16 / GXCmd1u32 / GXCmd1u64 (J3DFifo / GF)
-    std::vector<u8> fifoCmdBuf;
+    // Direct inline FIFO byte assembler for GXCmd1u* (zero heap allocations!)
+    u8 fifoCmdBuf[256]{};
+    u32 fifoCmdLen = 0;
 
     GXBlendMode blendMode = GX_BM_NONE;
     GXBlendFactor blendSrc = GX_BL_SRCALPHA;
@@ -878,6 +886,11 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx) {
     return g_gx.cachedTev;
 }
 
+static inline uint32_t div255_u32(uint32_t x) {
+    // Exact for all x in [0, 65025] (255*255): 3 ALU ops vs 35-cycle MIPS32 divu stall!
+    return ((x + 1u) + ((x + 1u) >> 8)) >> 8;
+}
+
 static inline uint32_t transform_vertex_color(const TevEvalResult& tev, uint32_t rawVtxAbgr, bool hasVtxClr) {
     if (tev.isIdentityMod && hasVtxClr) {
         return rawVtxAbgr;
@@ -900,10 +913,10 @@ static inline uint32_t transform_vertex_color(const TevEvalResult& tev, uint32_t
         }
     }
     const GXColor& cfBase = tev.useBlendTfx ? tev.lowRgb : tev.highRgb;
-    r = (r * cfBase.r) / 255u;
-    g = (g * cfBase.g) / 255u;
-    b = (b * cfBase.b) / 255u;
-    a = (a * tev.mulAlpha) / 255u;
+    r = div255_u32(r * cfBase.r);
+    g = div255_u32(g * cfBase.g);
+    b = div255_u32(b * cfBase.b);
+    a = div255_u32(a * tev.mulAlpha);
     return pack_abgr(static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), static_cast<u8>(a));
 }
 
@@ -921,9 +934,9 @@ static inline uint32_t compute_blend_env_color(const TevEvalResult& tev, uint32_
             b = (batchRasAbgr >> 16) & 0xFFu;
         }
     }
-    r = (r * tev.highRgb.r) / 255u;
-    g = (g * tev.highRgb.g) / 255u;
-    b = (b * tev.highRgb.b) / 255u;
+    r = div255_u32(r * tev.highRgb.r);
+    g = div255_u32(g * tev.highRgb.g);
+    b = div255_u32(b * tev.highRgb.b);
     return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16);
 }
 
@@ -1322,7 +1335,7 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         ++g_stats.stateSkips;
     }
 
-    // 4b) Distance Fog (PSP hardware fog for 3D perspective scenes)
+    // 4b) Distance Fog (PSP hardware fog for 3D perspective scenes, dirty-cached!)
     const bool fogOn = (g_gx.fogType != GX_FOG_NONE) && (g_gx.projType == GX_PERSPECTIVE) &&
                        (g_gx.fogFar > g_gx.fogNear + 0.01f);
     if (!g_guCache.valid || g_guCache.fogEnable != fogOn) {
@@ -1334,8 +1347,13 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         g_guCache.fogEnable = fogOn;
         ++g_stats.stateEmits;
     }
-    if (fogOn) {
+    if (fogOn && (!g_guCache.valid || g_guCache.fogNear != g_gx.fogNear ||
+                  g_guCache.fogFar != g_gx.fogFar || g_guCache.fogColor != g_gx.fogColorAbgr)) {
         sceGuFog(g_gx.fogNear, g_gx.fogFar, g_gx.fogColorAbgr);
+        g_guCache.fogNear = g_gx.fogNear;
+        g_guCache.fogFar = g_gx.fogFar;
+        g_guCache.fogColor = g_gx.fogColorAbgr;
+        ++g_stats.stateEmits;
     }
 
     // 5) Texture + Exact Evaluated TEV -> PSP Hardware GU_TFX translation
@@ -2035,6 +2053,8 @@ struct DlVtxCache {
     GXCompType clr0Type = GX_RGBA8;
 
     int targetTc = GX_VA_TEX0;
+    u8 texActiveMask = 0;
+    bool onlySingleTex0 = false;
     bool perVertMtx = false;
     bool doHemisphere = false;
     uint32_t defaultClr = 0xFFFFFFFFu;
@@ -2110,6 +2130,9 @@ static inline DlVtxCache build_dl_vtx_cache(GXVtxFmt fmt, const TevEvalResult& t
     for (int i = 0; i < 8; ++i) {
         const GXAttr a = static_cast<GXAttr>(GX_VA_TEX0 + i);
         c.texDesc[i] = g_gx.vtxDesc[a];
+        if (c.texDesc[i] != GX_NONE) {
+            c.texActiveMask |= static_cast<u8>(1u << i);
+        }
         const auto& af = g_gx.vtxFmt[f][a];
         if (c.texDesc[i] == GX_DIRECT) {
             c.texDirectSz[i] = direct_attr_byte_size(af, a);
@@ -2128,6 +2151,7 @@ static inline DlVtxCache build_dl_vtx_cache(GXVtxFmt fmt, const TevEvalResult& t
             }
         }
     }
+    c.onlySingleTex0 = (c.texActiveMask == 1u) && (c.targetTc == GX_VA_TEX0);
     c.perVertMtx = perVertMtx;
     c.doHemisphere = (c.nrmBase != nullptr) &&
                      (c.clr0Desc == GX_NONE) &&
@@ -2321,41 +2345,68 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
         else if (c.clr1Desc == GX_DIRECT && p + c.clr1DirectSz <= end) p += c.clr1DirectSz;
     }
 
-    // TexCoords
-    for (int i = 0; i < 8; ++i) {
-        const GXAttrType d = c.texDesc[i];
-        if (d == GX_NONE) continue;
-        const int tc = GX_VA_TEX0 + i;
+    // TexCoords (fast-path the 95% single-TEX0 case without looping 8 slots per vertex!)
+    if (c.onlySingleTex0) {
+        const GXAttrType d = c.texDesc[0];
         if (d == GX_INDEX16 && p + 2 <= end) {
-            const u16 idx = read_be16(p); p += 2;
-            if (tc == c.targetTc) decode_uv_cached(c, idx, pv.u, pv.v);
+            decode_uv_cached(c, read_be16(p), pv.u, pv.v);
+            p += 2;
         } else if (d == GX_INDEX8 && p < end) {
-            const u8 idx = *p++;
-            if (tc == c.targetTc) decode_uv_cached(c, idx, pv.u, pv.v);
-        } else if (d == GX_DIRECT && p + c.texDirectSz[i] <= end) {
-            if (tc == c.targetTc) {
-                const auto& af = g_gx.vtxFmt[c.fmt][tc];
-                const int comps = (af.cnt == GX_TEX_S) ? 1 : 2;
-                float out[2] = {0.0f, 0.0f};
-                const u8* q = p;
-                for (int k = 0; k < comps; ++k) {
-                    switch (af.type) {
-                    case GX_F32: out[k] = read_be_f32(q); q += 4; break;
-                    case GX_S16: out[k] = static_cast<int16_t>(read_be16(q)) * c.uvScale; q += 2; break;
-                    case GX_U16: out[k] = static_cast<uint16_t>(read_be16(q)) * c.uvScale; q += 2; break;
-                    case GX_S8:  out[k] = static_cast<int8_t>(*q++) * c.uvScale; break;
-                    case GX_U8:  out[k] = static_cast<uint8_t>(*q++) * c.uvScale; break;
-                    default: break;
-                    }
+            decode_uv_cached(c, *p++, pv.u, pv.v);
+        } else if (d == GX_DIRECT && p + c.texDirectSz[0] <= end) {
+            const auto& af = g_gx.vtxFmt[c.fmt][GX_VA_TEX0];
+            const int comps = (af.cnt == GX_TEX_S) ? 1 : 2;
+            float out[2] = {0.0f, 0.0f};
+            const u8* q = p;
+            for (int k = 0; k < comps; ++k) {
+                switch (af.type) {
+                case GX_F32: out[k] = read_be_f32(q); q += 4; break;
+                case GX_S16: out[k] = static_cast<int16_t>(read_be16(q)) * c.uvScale; q += 2; break;
+                case GX_U16: out[k] = static_cast<uint16_t>(read_be16(q)) * c.uvScale; q += 2; break;
+                case GX_S8:  out[k] = static_cast<int8_t>(*q++) * c.uvScale; break;
+                case GX_U8:  out[k] = static_cast<uint8_t>(*q++) * c.uvScale; break;
+                default: break;
                 }
-                pv.u = out[0]; pv.v = out[1];
             }
-            p += c.texDirectSz[i];
+            pv.u = out[0]; pv.v = out[1];
+            p += c.texDirectSz[0];
+        }
+    } else if (c.texActiveMask != 0) {
+        for (int i = 0; i < 8; ++i) {
+            const GXAttrType d = c.texDesc[i];
+            if (d == GX_NONE) continue;
+            const int tc = GX_VA_TEX0 + i;
+            if (d == GX_INDEX16 && p + 2 <= end) {
+                const u16 idx = read_be16(p); p += 2;
+                if (tc == c.targetTc) decode_uv_cached(c, idx, pv.u, pv.v);
+            } else if (d == GX_INDEX8 && p < end) {
+                const u8 idx = *p++;
+                if (tc == c.targetTc) decode_uv_cached(c, idx, pv.u, pv.v);
+            } else if (d == GX_DIRECT && p + c.texDirectSz[i] <= end) {
+                if (tc == c.targetTc) {
+                    const auto& af = g_gx.vtxFmt[c.fmt][tc];
+                    const int comps = (af.cnt == GX_TEX_S) ? 1 : 2;
+                    float out[2] = {0.0f, 0.0f};
+                    const u8* q = p;
+                    for (int k = 0; k < comps; ++k) {
+                        switch (af.type) {
+                        case GX_F32: out[k] = read_be_f32(q); q += 4; break;
+                        case GX_S16: out[k] = static_cast<int16_t>(read_be16(q)) * c.uvScale; q += 2; break;
+                        case GX_U16: out[k] = static_cast<uint16_t>(read_be16(q)) * c.uvScale; q += 2; break;
+                        case GX_S8:  out[k] = static_cast<int8_t>(*q++) * c.uvScale; break;
+                        case GX_U8:  out[k] = static_cast<uint8_t>(*q++) * c.uvScale; break;
+                        default: break;
+                        }
+                    }
+                    pv.u = out[0]; pv.v = out[1];
+                }
+                p += c.texDirectSz[i];
+            }
         }
     }
 }
 
-// --- Compiled Static J3D Display-List Vertex Cache (zero-parse GE DMA on hit!) ---
+// --- Flat O(1) 2-Way Set-Associative Static J3D Vertex Buffer Cache (zero pointer chasing, zero modulo!) ---
 struct CompiledDlEntry {
     const u8* dlPtr = nullptr;
     const void* posBase = nullptr;
@@ -2374,10 +2425,12 @@ struct CompiledDlEntry {
     PspVertex* verts = nullptr;
 };
 
-constexpr size_t kMaxCompiledDlEntries = 640;
+constexpr size_t kCompiledDlSets = 512; // 512 x 2 = 1,024 flat cache slots (& 511 = 1 cycle!)
 constexpr uint32_t kMaxCompiledDlBytes = 2u * 1024u * 1024u; // Strict 2 MiB aligned cache cap
+CompiledDlEntry g_compiledDlTable[kCompiledDlSets][2]{};
+uint8_t g_compiledDlLru[kCompiledDlSets]{};
 uint32_t g_compiledDlBytesUsed = 0;
-std::unordered_map<uint64_t, CompiledDlEntry> g_compiledDlCache;
+size_t g_compiledDlSweep = 0;
 
 static inline uint32_t compute_dl_state_hash(const DlVtxCache& c, const TevEvalResult& tev) {
     uint32_t h = 2166136261u;
@@ -2398,29 +2451,45 @@ static inline uint32_t compute_dl_state_hash(const DlVtxCache& c, const TevEvalR
     return h;
 }
 
-static bool evict_lru_compiled_dl() {
-    uint64_t oldestKey = 0;
-    uint32_t oldestFrame = 0xFFFFFFFFu;
-    for (const auto& kv : g_compiledDlCache) {
-        if (kv.second.lastUsedFrame < oldestFrame) {
-            oldestFrame = kv.second.lastUsedFrame;
-            oldestKey = kv.first;
-        }
-    }
-    if (oldestKey == 0) return false;
-    auto it = g_compiledDlCache.find(oldestKey);
-    if (it == g_compiledDlCache.end()) return false;
-    if (it->second.lastUsedFrame == g_stats.frameIndex) {
+static inline void free_compiled_dl_slot(CompiledDlEntry& e) {
+    if (!e.verts) return;
+    if (e.lastUsedFrame == g_stats.frameIndex) {
         flush_ge_list_midframe();
     }
-    if (it->second.verts) {
-        g_compiledDlBytesUsed = (g_compiledDlBytesUsed >= it->second.byteSize)
-                                    ? (g_compiledDlBytesUsed - it->second.byteSize)
-                                    : 0u;
-        std::free(it->second.verts);
+    g_compiledDlBytesUsed = (g_compiledDlBytesUsed >= e.byteSize)
+                                ? (g_compiledDlBytesUsed - e.byteSize)
+                                : 0u;
+    std::free(e.verts);
+    e = CompiledDlEntry{};
+}
+
+static bool evict_some_compiled_dl() {
+    // O(1) bounded CLOCK sweep across at most 64 sets for an idle entry from a prior frame
+    size_t bestSet = 0;
+    int bestWay = -1;
+    uint32_t oldestFrame = 0xFFFFFFFFu;
+    for (size_t step = 0; step < 64; ++step) {
+        const size_t s = (g_compiledDlSweep + step) & (kCompiledDlSets - 1u);
+        for (int w = 0; w < 2; ++w) {
+            const auto& e = g_compiledDlTable[s][w];
+            if (e.verts && e.lastUsedFrame < oldestFrame) {
+                oldestFrame = e.lastUsedFrame;
+                bestSet = s;
+                bestWay = w;
+                if (oldestFrame + 4u < g_stats.frameIndex) {
+                    g_compiledDlSweep = (s + 1u) & (kCompiledDlSets - 1u);
+                    free_compiled_dl_slot(g_compiledDlTable[bestSet][bestWay]);
+                    return true;
+                }
+            }
+        }
     }
-    g_compiledDlCache.erase(it);
-    return true;
+    g_compiledDlSweep = (g_compiledDlSweep + 64u) & (kCompiledDlSets - 1u);
+    if (bestWay >= 0) {
+        free_compiled_dl_slot(g_compiledDlTable[bestSet][bestWay]);
+        return true;
+    }
+    return false;
 }
 
 static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_t payloadBytes,
@@ -2436,47 +2505,38 @@ static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_
         if (c.posStride >= 8) std::memcpy(&sentPos1, c.posBase + 4, 4);
     }
     const uint32_t stateHash = compute_dl_state_hash(c, tev);
-    const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) << 32) ^
-                         (static_cast<uint64_t>(stateHash) * 0x9E3779B185EBCA87ULL) ^
-                         (static_cast<uint64_t>(c.defaultClr) << 16) ^
-                         (static_cast<uint64_t>(vcount) << 4) ^
-                         static_cast<uint64_t>(guPrim);
+    const uintptr_t pAddr = reinterpret_cast<uintptr_t>(p);
+    const size_t set = ((pAddr >> 5) ^ (pAddr >> 14) ^ (stateHash >> 7) ^ (c.defaultClr >> 11)) &
+                       (kCompiledDlSets - 1u);
 
-    auto it = g_compiledDlCache.find(key);
-    if (it != g_compiledDlCache.end()) {
-        auto& e = it->second;
-        if (e.dlPtr == p && e.posBase == c.posBase && e.uvBase == c.uvBase &&
+    for (int way = 0; way < 2; ++way) {
+        auto& e = g_compiledDlTable[set][way];
+        if (e.verts && e.dlPtr == p && e.posBase == c.posBase && e.uvBase == c.uvBase &&
             e.sentDl0 == sentDl0 && e.sentDlEnd == sentDlEnd &&
             e.sentPos0 == sentPos0 && e.sentPos1 == sentPos1 &&
             e.defaultClr == c.defaultClr && e.stateHash == stateHash &&
             e.vertCount == vcount && e.guPrim == guPrim && e.vtxFmt == static_cast<u8>(fmt)) {
             e.lastUsedFrame = g_stats.frameIndex;
+            g_compiledDlLru[set] = static_cast<uint8_t>(way ^ 1);
             p += payloadBytes;
             outVerts = e.vertCount;
             return e.verts;
         }
-        // Hash collision or mutated JKRHeap buffer: replace cleanly
-        if (e.lastUsedFrame == g_stats.frameIndex) {
-            flush_ge_list_midframe();
-        }
-        if (e.verts) {
-            g_compiledDlBytesUsed = (g_compiledDlBytesUsed >= e.byteSize)
-                                        ? (g_compiledDlBytesUsed - e.byteSize)
-                                        : 0u;
-            std::free(e.verts);
-        }
-        g_compiledDlCache.erase(it);
     }
 
     const uint32_t byteSize = static_cast<uint32_t>(vcount) * static_cast<uint32_t>(sizeof(PspVertex));
     if (byteSize > (kMaxCompiledDlBytes / 4u)) {
         return nullptr;
     }
+
+    const int victim = g_compiledDlLru[set] & 1;
+    auto& slot = g_compiledDlTable[set][victim];
+    if (slot.verts) {
+        free_compiled_dl_slot(slot);
+    }
     int tries = 0;
-    while ((g_compiledDlCache.size() >= kMaxCompiledDlEntries ||
-            g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes) &&
-           tries++ < 32) {
-        if (!evict_lru_compiled_dl()) break;
+    while (g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes && tries++ < 16) {
+        if (!evict_some_compiled_dl()) break;
     }
     if (g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes) {
         return nullptr;
@@ -2497,24 +2557,23 @@ static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_
     }
     DCFlushRange(verts, static_cast<int>(parsed * sizeof(PspVertex)));
     g_compiledDlBytesUsed += byteSize;
+    g_compiledDlLru[set] = static_cast<uint8_t>(victim ^ 1);
 
-    CompiledDlEntry entry{};
-    entry.dlPtr = dlStart;
-    entry.posBase = c.posBase;
-    entry.uvBase = c.uvBase;
-    entry.sentDl0 = sentDl0;
-    entry.sentDlEnd = sentDlEnd;
-    entry.sentPos0 = sentPos0;
-    entry.sentPos1 = sentPos1;
-    entry.defaultClr = c.defaultClr;
-    entry.stateHash = stateHash;
-    entry.vertCount = parsed;
-    entry.guPrim = guPrim;
-    entry.vtxFmt = static_cast<u8>(fmt);
-    entry.lastUsedFrame = g_stats.frameIndex;
-    entry.byteSize = byteSize;
-    entry.verts = verts;
-    g_compiledDlCache.emplace(key, entry);
+    slot.dlPtr = dlStart;
+    slot.posBase = c.posBase;
+    slot.uvBase = c.uvBase;
+    slot.sentDl0 = sentDl0;
+    slot.sentDlEnd = sentDlEnd;
+    slot.sentPos0 = sentPos0;
+    slot.sentPos1 = sentPos1;
+    slot.defaultClr = c.defaultClr;
+    slot.stateHash = stateHash;
+    slot.vertCount = parsed;
+    slot.guPrim = guPrim;
+    slot.vtxFmt = static_cast<u8>(fmt);
+    slot.lastUsedFrame = g_stats.frameIndex;
+    slot.byteSize = byteSize;
+    slot.verts = verts;
     outVerts = parsed;
     return verts;
 }
@@ -2563,14 +2622,26 @@ uint32_t tp_psp_gx_get_draw_buffer_offset(void) {
     return g_drawBufOffset;
 }
 
+uint32_t tp_psp_gx_get_last_work_us(void) {
+    return g_lastFrameWorkUs;
+}
+
+void tp_psp_gx_set_array_base(GXAttr attr, const void* base_ptr, bool le) {
+    if (attr < GX_VA_MAX_ATTR) {
+        g_gx.arrays[attr].base = base_ptr;
+        g_gx.arrays[attr].littleEndian = le;
+    }
+}
+
 void tp_psp_gx_begin_frame(void) {
     if (!g_gx.initialized || g_gx.frameActive) return;
+    g_frameWorkStartUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     g_geListIdx ^= 1;
     g_geListSubmitted = false;
     sceGuStart(GU_DIRECT, g_geList[g_geListIdx]);
     sceGuClearColor(g_gx.clearColorAbgr);
     sceGuClearDepth(65535);
-    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT | GU_FAST_CLEAR_BIT);
     ScePspFMatrix4 pId{};
     gumLoadIdentity(&pId);
     sceGuSetMatrix(GU_VIEW, &pId);
@@ -2587,6 +2658,10 @@ void tp_psp_gx_finish_draw(void) {
     // Always sync GE completion cleanly on the main thread before HUD/swap so no
     // deferred GE finish callback races with worker threads calling sceKernelCpuResumeIntr.
     sceGuSync(0, 0);
+    if (g_frameWorkStartUs != 0) {
+        const uint64_t now = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+        g_lastFrameWorkUs = static_cast<uint32_t>(now - g_frameWorkStartUs);
+    }
 }
 
 void tp_psp_gx_present_frame(void) {
@@ -2596,8 +2671,26 @@ void tp_psp_gx_present_frame(void) {
         g_geListSubmitted = true;
     }
     sceGuSync(0, 0);
-    sceDisplayWaitVblankStart();
+
+    // Unified Sony PSP Hardware 2-VBlank Pacer:
+    // Targets exactly 2 VBlanks per frame (59.94 Hz / 2 = locked 29.97 / 30.0 FPS),
+    // giving every frame the full continuous 33.37 ms CPU + GE budget without double-VBlank
+    // stalls or asynchronous sceKernelDelayThread drift. If a spike finishes past targetVcount,
+    // swaps immediately on hardware NEXTFRAME latch so framerate recovers to 30 FPS instantly.
+    const uint32_t nowVcount = static_cast<uint32_t>(sceDisplayGetVcount());
+    if (g_lastSwapVcount == 0) {
+        sceDisplayWaitVblankStartCB();
+    } else {
+        const uint32_t targetVcount = g_lastSwapVcount + 2u;
+        if (static_cast<int32_t>(nowVcount - targetVcount) < 0) {
+            while (static_cast<int32_t>(static_cast<uint32_t>(sceDisplayGetVcount()) - targetVcount) < 0) {
+                sceDisplayWaitVblankStartCB();
+            }
+        }
+    }
+
     void* prevDraw = sceGuSwapBuffers();
+    g_lastSwapVcount = static_cast<uint32_t>(sceDisplayGetVcount());
     g_dispBufOffset = g_drawBufOffset;
     g_drawBufOffset = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(prevDraw));
     g_gx.frameActive = false;
@@ -2804,7 +2897,7 @@ void GXCopyDisp(void* /*dest*/, GXBool clear) {
     if (clear != GX_FALSE && g_gx.frameActive && g_gx.offscreenDepth == 0) {
         sceGuClearColor(g_gx.clearColorAbgr);
         sceGuClearDepth(65535);
-        sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+        sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT | GU_FAST_CLEAR_BIT);
     }
 }
 
@@ -2894,28 +2987,51 @@ void GXReadXfRasMetric(u32* xf_in, u32* xf_out, u32* ras_busy, u32* clocks) {
     if (clocks) *clocks = 0;
 }
 
-/* --- Direct FIFO Command Writers (used by J3DFifo / J3DShape / J3DGD / GF*) --- */
-static void try_dispatch_fifo_cmd() {
-    auto& buf = g_gx.fifoCmdBuf;
-    while (!buf.empty()) {
+/* --- Direct Inline Zero-Allocation FIFO Command Writers (used by J3DFifo / J3DShape / J3DGD / GF*) --- */
+static inline void try_dispatch_fifo_cmd() {
+    u8* buf = g_gx.fifoCmdBuf;
+    while (g_gx.fifoCmdLen > 0) {
         const u8 cmd = buf[0];
-        size_t need = 0;
+        u32 need = 0;
         if (cmd == 0x00) {
             need = 1;
-        } else if (cmd == GX_LOAD_CP_REG) {
-            need = 6;
         } else if (cmd == GX_LOAD_BP_REG) {
+            if (g_gx.fifoCmdLen < 5) return;
+            decode_bp_reg(read_be32(buf + 1));
             need = 5;
+            if (g_gx.fifoCmdLen == 5) { g_gx.fifoCmdLen = 0; return; }
+            std::memmove(buf, buf + 5, g_gx.fifoCmdLen - 5);
+            g_gx.fifoCmdLen -= 5;
+            continue;
+        } else if (cmd == GX_LOAD_CP_REG) {
+            if (g_gx.fifoCmdLen < 6) return;
+            decode_cp_reg(buf[1], read_be32(buf + 2));
+            need = 6;
+            if (g_gx.fifoCmdLen == 6) { g_gx.fifoCmdLen = 0; return; }
+            std::memmove(buf, buf + 6, g_gx.fifoCmdLen - 6);
+            g_gx.fifoCmdLen -= 6;
+            continue;
         } else if (cmd == GX_LOAD_INDX_A || cmd == GX_LOAD_INDX_B ||
                    cmd == GX_LOAD_INDX_C || cmd == GX_LOAD_INDX_D) {
-            need = 5;
+            if (g_gx.fifoCmdLen < 5) return;
+            if (g_gx.fifoCmdLen == 5) { g_gx.fifoCmdLen = 0; return; }
+            std::memmove(buf, buf + 5, g_gx.fifoCmdLen - 5);
+            g_gx.fifoCmdLen -= 5;
+            continue;
         } else if (cmd == GX_LOAD_XF_REG) {
-            if (buf.size() < 5) return;
-            const u16 count = static_cast<u16>(read_be16(&buf[1]) + 1u);
-            need = 5u + static_cast<size_t>(count) * 4u;
+            if (g_gx.fifoCmdLen < 5) return;
+            const u16 count = static_cast<u16>(read_be16(buf + 1) + 1u);
+            need = 5u + static_cast<u32>(count) * 4u;
+            if (need > sizeof(g_gx.fifoCmdBuf)) { g_gx.fifoCmdLen = 0; return; }
+            if (g_gx.fifoCmdLen < need) return;
+            decode_xf_reg(read_be16(buf + 3), buf + 5, count);
+            if (g_gx.fifoCmdLen == need) { g_gx.fifoCmdLen = 0; return; }
+            std::memmove(buf, buf + need, g_gx.fifoCmdLen - need);
+            g_gx.fifoCmdLen -= need;
+            continue;
         } else if (cmd == GX_AURORA) {
-            if (buf.size() < 3) return;
-            const u16 sub = read_be16(&buf[1]);
+            if (g_gx.fifoCmdLen < 3) return;
+            const u16 sub = read_be16(buf + 1);
             if (sub >= GX_AURORA_LOAD_ARRAYBASE && sub < GX_AURORA_LOAD_ARRAYBASE + 16) need = 3 + 13;
             else if (sub == GX_AURORA_LOAD_TEXOBJ) need = 3 + 34;
             else if (sub == GX_AURORA_LOAD_TLUT) need = 3 + 23;
@@ -2926,47 +3042,53 @@ static void try_dispatch_fifo_cmd() {
             else if (sub == GX_AURORA_BEGIN_OFFSCREEN || sub == GX_AURORA_END_OFFSCREEN ||
                      sub == GX_AURORA_DEBUG_GROUP_POP) need = 3;
             else if (sub == GX_AURORA_DEBUG_GROUP_PUSH || sub == GX_AURORA_DEBUG_MARKER_INSERT) {
-                if (buf.size() < 5) return;
-                need = 5u + read_be16(&buf[3]);
+                if (g_gx.fifoCmdLen < 5) return;
+                need = 5u + read_be16(buf + 3);
             } else {
-                buf.clear();
+                g_gx.fifoCmdLen = 0;
                 return;
             }
+            if (need > sizeof(g_gx.fifoCmdBuf)) { g_gx.fifoCmdLen = 0; return; }
+            if (g_gx.fifoCmdLen < need) return;
+            GXCallDisplayList(buf, need);
         } else {
-            // Unrecognized opcode in direct FIFO stream: discard
-            buf.clear();
+            g_gx.fifoCmdLen = 0;
             return;
         }
 
-        if (buf.size() < need) return;
-        GXCallDisplayList(buf.data(), static_cast<u32>(need));
-        if (buf.size() == need) {
-            buf.clear();
+        if (g_gx.fifoCmdLen < need) return;
+        if (g_gx.fifoCmdLen == need) {
+            g_gx.fifoCmdLen = 0;
         } else {
-            buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(need));
+            std::memmove(buf, buf + need, g_gx.fifoCmdLen - need);
+            g_gx.fifoCmdLen -= need;
         }
     }
 }
 
 void GXCmd1u8(const u8 x) {
-    g_gx.fifoCmdBuf.push_back(x);
+    if (g_gx.fifoCmdLen >= sizeof(g_gx.fifoCmdBuf)) g_gx.fifoCmdLen = 0;
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = x;
     try_dispatch_fifo_cmd();
 }
 void GXCmd1u16(const u16 x) {
-    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x >> 8));
-    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x & 0xFF));
+    if (g_gx.fifoCmdLen + 2 > sizeof(g_gx.fifoCmdBuf)) g_gx.fifoCmdLen = 0;
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>(x >> 8);
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>(x & 0xFF);
     try_dispatch_fifo_cmd();
 }
 void GXCmd1u32(const u32 x) {
-    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x >> 24));
-    g_gx.fifoCmdBuf.push_back(static_cast<u8>((x >> 16) & 0xFF));
-    g_gx.fifoCmdBuf.push_back(static_cast<u8>((x >> 8) & 0xFF));
-    g_gx.fifoCmdBuf.push_back(static_cast<u8>(x & 0xFF));
+    if (g_gx.fifoCmdLen + 4 > sizeof(g_gx.fifoCmdBuf)) g_gx.fifoCmdLen = 0;
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>(x >> 24);
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>((x >> 16) & 0xFF);
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>((x >> 8) & 0xFF);
+    g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>(x & 0xFF);
     try_dispatch_fifo_cmd();
 }
 void GXCmd1u64(const u64 x) {
+    if (g_gx.fifoCmdLen + 8 > sizeof(g_gx.fifoCmdBuf)) g_gx.fifoCmdLen = 0;
     for (int shift = 56; shift >= 0; shift -= 8) {
-        g_gx.fifoCmdBuf.push_back(static_cast<u8>((x >> shift) & 0xFFu));
+        g_gx.fifoCmdBuf[g_gx.fifoCmdLen++] = static_cast<u8>((x >> shift) & 0xFFu);
     }
     try_dispatch_fifo_cmd();
 }
@@ -3398,7 +3520,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                 // Fast path #1: Compiled Static J3D Vertex Buffer Cache (zero CPU decode + zero GE copy!)
                 // Compile/lookup BEFORE apply_gu_pipeline_state so any LRU flush_ge_list_midframe()
                 // never clobbers the bound texture/blend/matrix state for this draw!
-                if (!perVertMtx && vcount >= 6u && vcount <= 4096u) {
+                if (!perVertMtx && vcount >= 3u && vcount <= 4096u) {
                     g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
                     const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, false);
                     u16 compiledCount = 0;
