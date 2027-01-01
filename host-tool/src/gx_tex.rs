@@ -18,7 +18,8 @@ pub const GX_TF_CMPR: u8 = 0x0E;
 pub const GU_PSM_5650: u8 = 0;
 pub const GU_PSM_5551: u8 = 1;
 pub const GU_PSM_4444: u8 = 2;
-pub const GU_PSM_DXT1: u8 = 6;
+pub const GU_PSM_DXT1: u8 = 8; // Matches pspgu.h GU_PSM_DXT1 (6 was GU_PSM_T16!)
+pub const GU_PSM_DXT3: u8 = 9; // Matches pspgu.h GU_PSM_DXT3 (8 bpp explicit 4-bit alpha + 565 RGB)
 
 #[derive(Debug, Clone)]
 pub struct ConvertedPspTexture {
@@ -374,6 +375,71 @@ pub fn decode_gx_to_rgba(src: &[u8], w: u16, h: u16, fmt: u8, tlut: &[u8], tlut_
     rgba
 }
 
+/// High-quality area-averaging downscaler (box filter with premultiplied alpha so
+/// foliage/fence edges never pick up dark fringes) with bilinear fallback when upscaling.
+fn resample_rgba_hq(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    if dw >= sw && dh >= sh {
+        return resample_rgba_bilinear(src, sw, sh, dw, dh);
+    }
+    let mut dst = vec![0u8; dw * dh * 4];
+    let sx_ratio = sw as f32 / dw as f32;
+    let sy_ratio = sh as f32 / dh as f32;
+
+    for y in 0..dh {
+        let y_start = y as f32 * sy_ratio;
+        let y_end = (y + 1) as f32 * sy_ratio;
+        let iy0 = (y_start.floor() as usize).min(sh - 1);
+        let iy1 = ((y_end.ceil() as usize).saturating_sub(1)).min(sh - 1);
+        for x in 0..dw {
+            let x_start = x as f32 * sx_ratio;
+            let x_end = (x + 1) as f32 * sx_ratio;
+            let ix0 = (x_start.floor() as usize).min(sw - 1);
+            let ix1 = ((x_end.ceil() as usize).saturating_sub(1)).min(sw - 1);
+
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
+            let mut acc_rgb_w = 0.0f32;
+            let mut acc_area = 0.0f32;
+
+            for sy in iy0..=iy1 {
+                let wy = ((sy + 1) as f32).min(y_end) - (sy as f32).max(y_start);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for sx in ix0..=ix1 {
+                    let wx = ((sx + 1) as f32).min(x_end) - (sx as f32).max(x_start);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let area = wx * wy;
+                    let o = (sy * sw + sx) * 4;
+                    let a = src[o + 3] as f32 / 255.0;
+                    let w_rgb = area * (a + 1e-4);
+                    acc_r += src[o] as f32 * w_rgb;
+                    acc_g += src[o + 1] as f32 * w_rgb;
+                    acc_b += src[o + 2] as f32 * w_rgb;
+                    acc_rgb_w += w_rgb;
+                    acc_a += src[o + 3] as f32 * area;
+                    acc_area += area;
+                }
+            }
+            let out = (y * dw + x) * 4;
+            if acc_area > 0.0 && acc_rgb_w > 0.0 {
+                dst[out] = (acc_r / acc_rgb_w).round().clamp(0.0, 255.0) as u8;
+                dst[out + 1] = (acc_g / acc_rgb_w).round().clamp(0.0, 255.0) as u8;
+                dst[out + 2] = (acc_b / acc_rgb_w).round().clamp(0.0, 255.0) as u8;
+                dst[out + 3] = (acc_a / acc_area).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
+}
+
 fn resample_rgba_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     if sw == dw && sh == dh {
         return src.to_vec();
@@ -425,144 +491,198 @@ pub fn swizzle_psp_16x8(src: &[u8], row_bytes: usize, height: usize) -> Vec<u8> 
     dst
 }
 
-/// Fast pure-Rust Sony PSP hardware `GU_PSM_DXT1` block compressor (4 bits/pixel).
-/// Encodes 4x4 RGBA8888 blocks into PSP's exact DXT1 layout:
+#[inline]
+fn rgb888_to_565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+/// Encode a single 4x4 RGBA block into Sony PSP hardware 8-byte `DXT1Block`:
 ///   bytes 0..4: 4 rows of LSB-first 2-bit color indices
 ///   bytes 4..6: c0 (little-endian RGB565)
 ///   bytes 6..8: c1 (little-endian RGB565)
-/// Uses bounding-box endpoint selection (opaque mode when all pixels are opaque,
-/// 1-bit alpha transparency mode when any pixel has alpha < 128), cutting downscaled
-/// 3D world textures by 4x vs 16-bit 5650/5551 (e.g. 128x128 = only 8 KiB in VRAM!).
+/// When `allow_punchthrough` is false (used by DXT3 color sub-blocks), always emits
+/// 4-color opaque RGB mode (`c0 > c1`, or `c0 == c1` with all indices 0).
+fn encode_psp_dxt1_block(blk: &[[u8; 4]; 16], allow_punchthrough: bool, dst: &mut [u8]) {
+    let mut has_alpha = false;
+    let mut opaque_idx = [0usize; 16];
+    let mut opaque_cnt = 0usize;
+    for i in 0..16 {
+        if allow_punchthrough && blk[i][3] < 128 {
+            has_alpha = true;
+        } else if !allow_punchthrough && blk[i][3] < 8 {
+            // Ignore fully transparent pixels when picking RGB endpoints for DXT3
+        } else {
+            opaque_idx[opaque_cnt] = i;
+            opaque_cnt += 1;
+        }
+    }
+    if opaque_cnt == 0 {
+        for i in 0..16 {
+            opaque_idx[i] = i;
+        }
+        opaque_cnt = 16;
+    }
+
+    let mut c0_rgb = [blk[opaque_idx[0]][0], blk[opaque_idx[0]][1], blk[opaque_idx[0]][2]];
+    let mut c1_rgb = c0_rgb;
+    let mut best_dist = 0u32;
+    for i in 0..opaque_cnt {
+        let a = blk[opaque_idx[i]];
+        for j in (i + 1)..opaque_cnt {
+            let b = blk[opaque_idx[j]];
+            let dr = a[0] as i32 - b[0] as i32;
+            let dg = a[1] as i32 - b[1] as i32;
+            let db = a[2] as i32 - b[2] as i32;
+            let dist = (dr * dr * 2 + dg * dg * 4 + db * db) as u32;
+            if dist > best_dist {
+                best_dist = dist;
+                c0_rgb = [a[0], a[1], a[2]];
+                c1_rgb = [b[0], b[1], b[2]];
+            }
+        }
+    }
+
+    let mut c0 = rgb888_to_565(c0_rgb[0], c0_rgb[1], c0_rgb[2]);
+    let mut c1 = rgb888_to_565(c1_rgb[0], c1_rgb[1], c1_rgb[2]);
+
+    if has_alpha {
+        if c0 > c1 {
+            core::mem::swap(&mut c0, &mut c1);
+        }
+    } else {
+        if c0 < c1 {
+            core::mem::swap(&mut c0, &mut c1);
+        }
+        if c0 == c1 {
+            // Solid block: keep c0 > c1 so 4-color mode is unambiguous on all PSP/PPSSPP paths
+            if c0 < 0xFFFF {
+                c0 += 1;
+            } else {
+                c1 -= 1;
+            }
+            let solid = if c0_rgb[0] == decode_rgb565_be(c1)[0]
+                && c0_rgb[1] == decode_rgb565_be(c1)[1]
+                && c0_rgb[2] == decode_rgb565_be(c1)[2]
+            {
+                0x55u8 // index 1 for all 4 pixels in a row
+            } else {
+                0x00u8 // index 0
+            };
+            dst[0..4].fill(solid);
+            dst[4] = (c0 & 0xFF) as u8;
+            dst[5] = (c0 >> 8) as u8;
+            dst[6] = (c1 & 0xFF) as u8;
+            dst[7] = (c1 >> 8) as u8;
+            return;
+        }
+    }
+
+    let p0 = decode_rgb565_be(c0);
+    let p1 = decode_rgb565_be(c1);
+    let mut pal = [[0u8; 3]; 4];
+    pal[0] = [p0[0], p0[1], p0[2]];
+    pal[1] = [p1[0], p1[1], p1[2]];
+    let active_colors = if has_alpha {
+        for ch in 0..3 {
+            pal[2][ch] = ((p0[ch] as u16 + p1[ch] as u16) / 2) as u8;
+        }
+        3
+    } else {
+        for ch in 0..3 {
+            pal[2][ch] = ((2 * p0[ch] as u16 + p1[ch] as u16) / 3) as u8;
+            pal[3][ch] = ((p0[ch] as u16 + 2 * p1[ch] as u16) / 3) as u8;
+        }
+        4
+    };
+
+    for row in 0..4 {
+        let mut bits = 0u8;
+        for col in 0..4 {
+            let px = blk[row * 4 + col];
+            let best_idx = if has_alpha && px[3] < 128 {
+                3u8
+            } else {
+                let mut best = 0u8;
+                let mut best_err = u32::MAX;
+                for ci in 0..active_colors {
+                    let dr = px[0] as i32 - pal[ci][0] as i32;
+                    let dg = px[1] as i32 - pal[ci][1] as i32;
+                    let db = px[2] as i32 - pal[ci][2] as i32;
+                    let err = (dr * dr * 2 + dg * dg * 4 + db * db) as u32;
+                    if err < best_err {
+                        best_err = err;
+                        best = ci as u8;
+                    }
+                }
+                best
+            };
+            bits |= best_idx << (col * 2);
+        }
+        dst[row] = bits;
+    }
+    dst[4] = (c0 & 0xFF) as u8;
+    dst[5] = (c0 >> 8) as u8;
+    dst[6] = (c1 & 0xFF) as u8;
+    dst[7] = (c1 >> 8) as u8;
+}
+
+/// Fast pure-Rust Sony PSP hardware `GU_PSM_DXT1` block compressor (4 bits/pixel).
 pub fn encode_rgba_to_psp_dxt1(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     let bw = (w + 3) / 4;
     let bh = (h + 3) / 4;
     let mut dst = vec![0u8; bw * bh * 8];
 
-    #[inline]
-    fn rgb888_to_565(r: u8, g: u8, b: u8) -> u16 {
-        (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
-    }
-
     for by in 0..bh {
         for bx in 0..bw {
             let mut blk = [[0u8; 4]; 16];
-            let mut has_alpha = false;
-
             for y in 0..4 {
                 let py = (by * 4 + y).min(h - 1);
                 for x in 0..4 {
                     let px = (bx * 4 + x).min(w - 1);
                     let o = (py * w + px) * 4;
-                    let c = [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]];
-                    blk[y * 4 + x] = c;
-                    if c[3] < 128 {
-                        has_alpha = true;
-                    }
+                    blk[y * 4 + x] = [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]];
                 }
             }
-
-            // Pick the two actual opaque pixels in the 4x4 block with maximum perceptual RGB
-            // distance (prevents bounding-box min/max from inventing fake purple/green hues!).
-            let mut c0_rgb = [0u8; 3];
-            let mut c1_rgb = [0u8; 3];
-            let mut opaque_idx = [0usize; 16];
-            let mut opaque_cnt = 0usize;
-            for i in 0..16 {
-                if blk[i][3] >= 128 {
-                    opaque_idx[opaque_cnt] = i;
-                    opaque_cnt += 1;
-                }
-            }
-            if opaque_cnt > 0 {
-                c0_rgb = [blk[opaque_idx[0]][0], blk[opaque_idx[0]][1], blk[opaque_idx[0]][2]];
-                c1_rgb = c0_rgb;
-                let mut best_dist = 0u32;
-                for i in 0..opaque_cnt {
-                    let a = blk[opaque_idx[i]];
-                    for j in (i + 1)..opaque_cnt {
-                        let b = blk[opaque_idx[j]];
-                        let dr = a[0] as i32 - b[0] as i32;
-                        let dg = a[1] as i32 - b[1] as i32;
-                        let db = a[2] as i32 - b[2] as i32;
-                        let dist = (dr * dr * 2 + dg * dg * 4 + db * db) as u32;
-                        if dist > best_dist {
-                            best_dist = dist;
-                            c0_rgb = [a[0], a[1], a[2]];
-                            c1_rgb = [b[0], b[1], b[2]];
-                        }
-                    }
-                }
-            }
-
-            let mut c0 = rgb888_to_565(c0_rgb[0], c0_rgb[1], c0_rgb[2]);
-            let mut c1 = rgb888_to_565(c1_rgb[0], c1_rgb[1], c1_rgb[2]);
-
-            if has_alpha {
-                if c0 > c1 {
-                    core::mem::swap(&mut c0, &mut c1);
-                }
-            } else {
-                if c0 < c1 {
-                    core::mem::swap(&mut c0, &mut c1);
-                }
-                if c0 == c1 {
-                    if c0 < 0xFFFF {
-                        c0 += 1;
-                    } else {
-                        c1 -= 1;
-                    }
-                }
-            }
-
-            let p0 = decode_rgb565_be(c0);
-            let p1 = decode_rgb565_be(c1);
-            let mut pal = [[0u8; 3]; 4];
-            pal[0] = [p0[0], p0[1], p0[2]];
-            pal[1] = [p1[0], p1[1], p1[2]];
-            let active_colors = if has_alpha {
-                for ch in 0..3 {
-                    pal[2][ch] = ((p0[ch] as u16 + p1[ch] as u16) / 2) as u8;
-                }
-                3
-            } else {
-                for ch in 0..3 {
-                    pal[2][ch] = ((2 * p0[ch] as u16 + p1[ch] as u16) / 3) as u8;
-                    pal[3][ch] = ((p0[ch] as u16 + 2 * p1[ch] as u16) / 3) as u8;
-                }
-                4
-            };
-
             let d_off = (by * bw + bx) * 8;
-            for row in 0..4 {
-                let mut bits = 0u8;
-                for col in 0..4 {
-                    let px = blk[row * 4 + col];
-                    let best_idx = if has_alpha && px[3] < 128 {
-                        3u8
-                    } else {
-                        let mut best = 0u8;
-                        let mut best_err = u32::MAX;
-                        for ci in 0..active_colors {
-                            let dr = px[0] as i32 - pal[ci][0] as i32;
-                            let dg = px[1] as i32 - pal[ci][1] as i32;
-                            let db = px[2] as i32 - pal[ci][2] as i32;
-                            let err = (dr * dr * 2 + dg * dg * 4 + db * db) as u32;
-                            if err < best_err {
-                                best_err = err;
-                                best = ci as u8;
-                            }
-                        }
-                        best
-                    };
-                    // PSP DXT1 uses LSB-first 2-bit indices per row
-                    bits |= best_idx << (col * 2);
+            encode_psp_dxt1_block(&blk, true, &mut dst[d_off..d_off + 8]);
+        }
+    }
+    dst
+}
+
+/// Fast pure-Rust Sony PSP hardware `GU_PSM_DXT3` block compressor (8 bits/pixel:
+/// 4-color RGB565 `DXT1Block` first + 4 rows of 4-bit explicit alpha `u16_le` second).
+/// Cuts translucent 3D world textures (clouds, water, leaves, effects) by 2x vs
+/// `GU_PSM_4444` while upgrading RGB color fidelity from 4-bit to 5-6-5!
+pub fn encode_rgba_to_psp_dxt3(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    let mut dst = vec![0u8; bw * bh * 16];
+
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut blk = [[0u8; 4]; 16];
+            for y in 0..4 {
+                let py = (by * 4 + y).min(h - 1);
+                for x in 0..4 {
+                    let px = (bx * 4 + x).min(w - 1);
+                    let o = (py * w + px) * 4;
+                    blk[y * 4 + x] = [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]];
                 }
-                dst[d_off + row] = bits;
             }
-            dst[d_off + 4] = (c0 & 0xFF) as u8;
-            dst[d_off + 5] = (c0 >> 8) as u8;
-            dst[d_off + 6] = (c1 & 0xFF) as u8;
-            dst[d_off + 7] = (c1 >> 8) as u8;
+            let d_off = (by * bw + bx) * 16;
+            // Bytes 0..8: PSP DXT1Block color sub-block (4-color opaque RGB mode)
+            encode_psp_dxt1_block(&blk, false, &mut dst[d_off..d_off + 8]);
+            // Bytes 8..16: 4 rows of explicit 4-bit alpha (LSB-first per row, little-endian u16)
+            for row in 0..4 {
+                let a0 = ((blk[row * 4 + 0][3] as u16 + 8).min(255) >> 4) & 0xF;
+                let a1 = ((blk[row * 4 + 1][3] as u16 + 8).min(255) >> 4) & 0xF;
+                let a2 = ((blk[row * 4 + 2][3] as u16 + 8).min(255) >> 4) & 0xF;
+                let a3 = ((blk[row * 4 + 3][3] as u16 + 8).min(255) >> 4) & 0xF;
+                let row_u16 = a0 | (a1 << 4) | (a2 << 8) | (a3 << 12);
+                dst[d_off + 8 + row * 2] = (row_u16 & 0xFF) as u8;
+                dst[d_off + 8 + row * 2 + 1] = (row_u16 >> 8) as u8;
+            }
         }
     }
     dst
@@ -621,13 +741,12 @@ pub fn convert_gx_texture_ex(
     }
 
     let rgba_orig = decode_gx_to_rgba(tex_data, w, h, fmt, tlut, tlut_fmt);
-    let rgba = resample_rgba_bilinear(&rgba_orig, w as usize, h as usize, pw as usize, ph as usize);
+    let rgba = resample_rgba_hq(&rgba_orig, w as usize, h as usize, pw as usize, ph as usize);
 
-    // Pick compact PSP format:
-    // - GU_PSM_DXT1 (4 bpp!) for fully opaque 3D world textures (or downscaled CMPR) >= 16x16
-    // - GU_PSM_5650 for opaque 2D/UI textures (best RGB precision)
-    // - GU_PSM_5551 for 1-bit cutout textures (crisp edges without DXT1 haloing)
-    // - GU_PSM_4444 for smooth translucent alpha (logos, fonts, effects)
+    // Pick compact PSP hardware format:
+    // - GU_PSM_DXT1 (4 bpp, PSM 8) for opaque & 1-bit-cutout 3D world textures >= 16x16
+    // - GU_PSM_DXT3 (8 bpp, PSM 9) for smooth-alpha 3D world textures >= 16x16 (2x smaller than 4444!)
+    // - GU_PSM_5650 / 5551 / 4444 swizzled for crisp 2D UI, fonts, logos, and PSP button prompts
     let mut has_transparent = false;
     let mut has_semi_alpha = false;
     for px in rgba.chunks_exact(4) {
@@ -640,14 +759,8 @@ pub fn convert_gx_texture_ex(
         }
     }
 
-    let allow_dxt1_reencode = is_world_3d
-        && pw >= 16
-        && ph >= 16
-        && (pw & 3) == 0
-        && (ph & 3) == 0
-        && (!has_transparent || (fmt == GX_TF_CMPR && !has_semi_alpha));
-
-    if allow_dxt1_reencode {
+    let can_dxt_block = is_world_3d && pw >= 16 && ph >= 16 && (pw & 3) == 0 && (ph & 3) == 0;
+    if can_dxt_block && !has_semi_alpha {
         let dxt1 = encode_rgba_to_psp_dxt1(&rgba, pw as usize, ph as usize);
         return Some(ConvertedPspTexture {
             gx_hash,
@@ -659,6 +772,20 @@ pub fn convert_gx_texture_ex(
             psp_psm: GU_PSM_DXT1,
             swizzled: false,
             bytes: dxt1,
+        });
+    }
+    if can_dxt_block && has_semi_alpha {
+        let dxt3 = encode_rgba_to_psp_dxt3(&rgba, pw as usize, ph as usize);
+        return Some(ConvertedPspTexture {
+            gx_hash,
+            orig_width: w,
+            orig_height: h,
+            width: pw,
+            height: ph,
+            orig_gx_fmt: fmt,
+            psp_psm: GU_PSM_DXT3,
+            swizzled: false,
+            bytes: dxt3,
         });
     }
 
@@ -815,6 +942,23 @@ mod tests {
         assert_eq!(conv.width, 128);
         assert_eq!(conv.height, 128);
         assert_eq!(conv.psp_psm, GU_PSM_DXT1);
+        assert_eq!(conv.psp_psm, 8, "GU_PSM_DXT1 must match PSP SDK pspgu.h (8)");
         assert_eq!(conv.bytes.len(), (128 / 4) * (128 / 4) * 8);
+    }
+
+    #[test]
+    fn test_world_3d_translucent_dxt3_compression() {
+        // 64x64 semi-transparent IA8 cloud/effect texture -> 64x64 DXT3 (8 bpp = 4 KiB vs 8 KiB 4444!)
+        let mut src = vec![0u8; gx_tex_byte_size(GX_TF_IA8, 64, 64)];
+        for px in src.chunks_exact_mut(2) {
+            px[0] = 0x80; // 50% alpha
+            px[1] = 0xE0; // bright cloud intensity
+        }
+        let conv = convert_gx_texture_ex(&src, 64, 64, GX_TF_IA8, &[], 0, 128, true).unwrap();
+        assert_eq!(conv.width, 64);
+        assert_eq!(conv.height, 64);
+        assert_eq!(conv.psp_psm, GU_PSM_DXT3);
+        assert_eq!(conv.psp_psm, 9, "GU_PSM_DXT3 must match PSP SDK pspgu.h (9)");
+        assert_eq!(conv.bytes.len(), (64 / 4) * (64 / 4) * 16);
     }
 }

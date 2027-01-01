@@ -2,6 +2,7 @@
 //! installers on macOS (Apple Silicon), Linux, and Windows.
 
 pub mod audio_thp;
+pub mod bmd_opt;
 pub mod builder;
 pub mod gcm;
 pub mod gx_tex;
@@ -59,6 +60,11 @@ pub struct ConvertStats {
     pub yaz0_arcs: usize,
     pub textures_converted: usize,
     pub dxt1_fastpath: usize,
+    pub dxt3_textures: usize,
+    pub models_optimized: usize,
+    pub tris_before: usize,
+    pub tris_after: usize,
+    pub model_bytes_saved: u64,
     pub pak_bytes: u64,
     pub dol_bytes: u64,
     pub tptx_bytes: u64,
@@ -166,15 +172,17 @@ where
     let world_max_tex = max_tex_override
         .map(|m| (m / 2).max(64))
         .unwrap_or_else(|| profile.default_world_max_tex());
+    let model_opt = profile.model_opt_profile();
     log(&format!(
-        "Reading {} [{} | {} | rev {}] (profile={}, ui_tex={}px, world_3d_tex={}px+DXT1)",
+        "Reading {} [{} | {} | rev {}] (profile={}, ui_tex={}px, world_3d_tex={}px DXT1/DXT3, mesh_lod={}%)",
         rom_path.display(),
         disc.header.game_id,
         disc.header.region.name(),
         disc.header.revision,
         profile.name(),
         max_tex,
-        world_max_tex
+        world_max_tex,
+        (model_opt.target_static_ratio * 100.0).round() as u32
     ));
 
     let fst = disc.parse_fst()?;
@@ -201,6 +209,10 @@ where
         payload: PakPayload,
         was_yaz0: bool,
         textures: Vec<(ConvertedPspTexture, bool)>,
+        models_optimized: usize,
+        tris_before: usize,
+        tris_after: usize,
+        model_bytes_saved: u64,
         ast: Option<audio_thp::AstTrackInfo>,
         thp: Option<audio_thp::ThpMovieInfo>,
         is_baa: bool,
@@ -219,6 +231,10 @@ where
                     },
                     was_yaz0: false,
                     textures: Vec::new(),
+                    models_optimized: 0,
+                    tris_before: 0,
+                    tris_after: 0,
+                    model_bytes_saved: 0,
                     ast: None,
                     thp: None,
                     is_baa: false,
@@ -232,13 +248,19 @@ where
             let mut ast = None;
             let mut thp = None;
             let is_baa = lower.ends_with(".baa");
+            let mut models_optimized = 0usize;
+            let mut tris_before = 0usize;
+            let mut tris_after = 0usize;
+            let mut model_bytes_saved = 0u64;
 
             let unpacked_opt = if was_yaz0 {
                 yaz0::decode(&bytes).ok()
             } else {
                 None
             };
+            let can_rewrite_payload = !was_yaz0 || (decompress_yaz0 && unpacked_opt.is_some());
             let inspect_slice: &[u8] = unpacked_opt.as_deref().unwrap_or(&bytes);
+            let mut rewritten_payload: Option<Vec<u8>> = None;
 
             if rarc::is_rarc(inspect_slice) {
                 if let Ok(rarc_files) = rarc::parse_rarc(inspect_slice) {
@@ -257,6 +279,23 @@ where
                         }
                     }
                 }
+                if can_rewrite_payload {
+                    if let Some((repacked, _cnt)) = rarc::rewrite_rarc_files(inspect_slice, |name, data| {
+                        let rn = name.to_ascii_lowercase();
+                        if rn.ends_with(".bmd") || rn.ends_with(".bdl") {
+                            if let Some((opt, st)) = bmd_opt::optimize_bmd_bdl(data, model_opt) {
+                                models_optimized += 1;
+                                tris_before += st.orig_tris;
+                                tris_after += st.new_tris;
+                                model_bytes_saved += st.orig_bytes.saturating_sub(st.new_bytes) as u64;
+                                return Some(opt);
+                            }
+                        }
+                        None
+                    }) {
+                        rewritten_payload = Some(repacked);
+                    }
+                }
             } else if lower.ends_with(".bti") {
                 if let Some(conv) = maybe_replace_button_bti(&entry.path, inspect_slice, max_tex) {
                     textures.push((conv, true));
@@ -267,13 +306,25 @@ where
                 for conv in extract_and_convert_bmd_textures(inspect_slice, world_max_tex) {
                     textures.push((conv, false));
                 }
+                if can_rewrite_payload {
+                    if let Some((opt, st)) = bmd_opt::optimize_bmd_bdl(inspect_slice, model_opt) {
+                        models_optimized += 1;
+                        tris_before += st.orig_tris;
+                        tris_after += st.new_tris;
+                        model_bytes_saved += st.orig_bytes.saturating_sub(st.new_bytes) as u64;
+                        rewritten_payload = Some(opt);
+                    }
+                }
             } else if lower.ends_with(".ast") {
                 ast = parse_ast_header(&entry.path, inspect_slice);
             } else if lower.ends_with(".thp") {
                 thp = parse_thp_header(&entry.path, inspect_slice);
             }
 
-            let (stored_bytes, stored_orig_size, compression) = if was_yaz0 && decompress_yaz0 {
+            let (stored_bytes, stored_orig_size, compression) = if let Some(opt_buf) = rewritten_payload {
+                let sz = opt_buf.len() as u32;
+                (opt_buf, sz, TPPK_COMP_RAW)
+            } else if was_yaz0 && decompress_yaz0 {
                 if let Some(dec) = unpacked_opt {
                     let sz = dec.len() as u32;
                     (dec, sz, TPPK_COMP_RAW)
@@ -293,6 +344,10 @@ where
                 },
                 was_yaz0,
                 textures,
+                models_optimized,
+                tris_before,
+                tris_after,
+                model_bytes_saved,
                 ast,
                 thp,
                 is_baa,
@@ -304,11 +359,19 @@ where
     let mut dedup_textures: HashMap<u64, (ConvertedPspTexture, bool)> = HashMap::new();
     let mut media_index = MediaIndex::default();
     let mut yaz0_arcs = 0usize;
+    let mut models_optimized = 0usize;
+    let mut tris_before = 0usize;
+    let mut tris_after = 0usize;
+    let mut model_bytes_saved = 0u64;
 
     for item in processed {
         if item.was_yaz0 {
             yaz0_arcs += 1;
         }
+        models_optimized += item.models_optimized;
+        tris_before += item.tris_before;
+        tris_after += item.tris_after;
+        model_bytes_saved += item.model_bytes_saved;
         if let Some(a) = item.ast {
             media_index.ast_tracks.push(a);
         }
@@ -335,6 +398,10 @@ where
     let dxt1_fastpath = tex_list
         .iter()
         .filter(|t| t.psp_psm == gx_tex::GU_PSM_DXT1)
+        .count();
+    let dxt3_textures = tex_list
+        .iter()
+        .filter(|t| t.psp_psm == gx_tex::GU_PSM_DXT3)
         .count();
 
     let data_dir = target_dir.join("data");
@@ -375,13 +442,18 @@ where
 
     let elapsed_secs = t0.elapsed().as_secs_f32();
     log(&format!(
-        "Converted in {:.2}s: {} FST entries ({} Yaz0), {} PSP GU textures ({} DXT1, {} PSP button prompts), {} AST, {} THP",
+        "Converted in {:.2}s: {} FST entries ({} Yaz0), {} PSP GU textures ({} DXT1, {} DXT3, {} PSP prompts), {} 3D models optimized ({} -> {} tris, -{:.1} MiB), {} AST, {} THP",
         elapsed_secs,
         payloads.len(),
         yaz0_arcs,
         tex_list.len(),
         dxt1_fastpath,
+        dxt3_textures,
         psp_prompts_replaced,
+        models_optimized,
+        tris_before,
+        tris_after,
+        model_bytes_saved as f64 / (1024.0 * 1024.0),
         media_index.ast_tracks.len(),
         media_index.thp_movies.len()
     ));
@@ -393,6 +465,11 @@ where
         yaz0_arcs,
         textures_converted: tex_list.len(),
         dxt1_fastpath,
+        dxt3_textures,
+        models_optimized,
+        tris_before,
+        tris_after,
+        model_bytes_saved,
         pak_bytes,
         dol_bytes,
         tptx_bytes,
@@ -419,7 +496,8 @@ Hardware Requirements:
 Package Summary:
   - Disc             : {} ({})
   - FST Entries      : {} ({} Yaz0 archives)
-  - Pre-Swizzled Tex : {} textures ({} hardware GU_PSM_DXT1)
+  - Pre-Swizzled Tex : {} textures ({} GU_PSM_DXT1, {} GU_PSM_DXT3)
+  - 3D Models Opt    : {} models ({} -> {} tris, {:.2} MiB saved)
   - Audio / Video    : {} AST streams, {} THP movies
   - Pack Sizes       : tp_data.pak ({:.2} MiB), tex_cache.ptx ({:.2} MiB), dol_sections.bin ({:.1} KiB)
 
@@ -433,6 +511,11 @@ Controls:
         stats.yaz0_arcs,
         stats.textures_converted,
         stats.dxt1_fastpath,
+        stats.dxt3_textures,
+        stats.models_optimized,
+        stats.tris_before,
+        stats.tris_after,
+        stats.model_bytes_saved as f64 / (1024.0 * 1024.0),
         stats.ast_count,
         stats.thp_count,
         stats.pak_bytes as f64 / (1024.0 * 1024.0),

@@ -70,9 +70,9 @@ enum HardwareProfile: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .slim: return "64 MB RAM (MEMSIZE=1) • Max 256×256 textures • Recommended"
-        case .fat:  return "32 MB RAM budget • Aggressive 128×128 textures"
-        case .hq:   return "Emulator / Extended RAM • Max 512×512 textures"
+        case .slim: return "64 MB (MEMSIZE=1) • 128px DXT1/DXT3 world + 256px UI + 3D mesh LOD • Recommended"
+        case .fat:  return "32 MB RAM budget • 64px DXT1/DXT3 world + 128px UI + aggressive mesh LOD"
+        case .hq:   return "Emulator / Extended RAM • 256px DXT1/DXT3 world + 512px UI + lossless meshes"
         }
     }
 
@@ -654,7 +654,7 @@ struct RootContentView: View {
                         Text("TP-PSP Porter")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text("Apple Silicon • v0.5.2")
+                        Text("Apple Silicon • v0.6.0")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1036,7 +1036,7 @@ struct InstallerConverterView: View {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                Text("Bundled v0.5.2 PSP Runtime Ready (792-profile full engine)")
+                Text("Bundled v0.6.0 PSP Runtime Ready (792-profile hyper-optimized engine)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -741,21 +741,21 @@ impl PorterApp {
                     &mut self.profile,
                     TargetProfile::Slim64Mb,
                     "PSP Slim / 3000 / Go / PPSSPP",
-                    "64 MiB (MEMSIZE=1) • 256px max tex • Recommended",
+                    "64 MiB • 128px DXT1/DXT3 world + 256px UI + mesh LOD • Recommended",
                 );
                 profile_card(
                     &mut cols[1],
                     &mut self.profile,
                     TargetProfile::Fat32Mb,
                     "PSP-1000 (Fat 32 MiB)",
-                    "32 MiB budget • 128px max tex • Reduced VRAM",
+                    "32 MiB • 64px DXT1/DXT3 world + 128px UI + aggressive mesh LOD",
                 );
                 profile_card(
                     &mut cols[2],
                     &mut self.profile,
                     TargetProfile::HighQuality,
                     "PPSSPP High Quality",
-                    "64 MiB+ • 512px max tex • Sharpest emulator visuals",
+                    "64 MiB+ • 256px DXT1/DXT3 world + 512px UI + lossless meshes",
                 );
             });
         });
@@ -845,7 +845,7 @@ impl PorterApp {
                 } else {
                     self.rebuild_from_source = false;
                     ui.label(
-                        RichText::new("✓ Bundled v0.5.2 PSP Runtime Ready (792-profile full engine)")
+                        RichText::new("✓ Bundled v0.6.0 PSP Runtime Ready (792-profile hyper-optimized engine)")
                             .small()
                             .color(GREEN_OK),
                     );
@@ -1610,7 +1610,7 @@ impl PorterApp {
                 .color(Color32::WHITE),
         );
         ui.label(
-            RichText::new("v0.5.2 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
+            RichText::new("v0.6.0 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
                 .color(GOLD),
         );
         ui.add_space(14.0);

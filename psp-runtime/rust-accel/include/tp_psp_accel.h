@@ -74,7 +74,7 @@ typedef struct TpGxTexDecodeParams {
     uint16_t width;
     uint16_t height;
     uint8_t gx_fmt;
-    uint8_t dst_psm;          /* 0=5650, 1=5551, 2=4444, 3=8888, 6=DXT1 */
+    uint8_t dst_psm;          /* 0=5650, 1=5551, 2=4444, 3=8888, 8=DXT1, 9=DXT3 */
     uint8_t swizzle;          /* 1 = apply PSP 16x8 GU swizzle */
     uint8_t _pad;
 } TpGxTexDecodeParams;

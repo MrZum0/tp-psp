@@ -52,13 +52,23 @@ impl TargetProfile {
         }
     }
 
-    /// Max dimension for 3D BMD/BDL world & model textures: keeps <=256px GameCube CMPR
-    /// lossless at 4 bpp GU_PSM_DXT1 on Slim/PPSSPP while downscaling oversized 512px maps.
+    /// Max dimension for 3D BMD/BDL world & model textures:
+    /// - Slim 64MB: 128px DXT1/DXT3 (8 KiB / 16 KiB in eDRAM — razor-clean on PSP's 480x272 screen!)
+    /// - Fat 32MB:   64px DXT1/DXT3 (2 KiB /  4 KiB in eDRAM)
+    /// - HQ:        256px DXT1/DXT3 (lossless <=256px CMPR fast-path)
     pub fn default_world_max_tex(self) -> u16 {
         match self {
-            Self::Slim64Mb => 256,
-            Self::Fat32Mb => 128,
-            Self::HighQuality => 512,
+            Self::Slim64Mb => 128,
+            Self::Fat32Mb => 64,
+            Self::HighQuality => 256,
+        }
+    }
+
+    pub fn model_opt_profile(self) -> crate::bmd_opt::ModelOptProfile {
+        match self {
+            Self::Slim64Mb => crate::bmd_opt::ModelOptProfile::SLIM_64MB,
+            Self::Fat32Mb => crate::bmd_opt::ModelOptProfile::FAT_32MB,
+            Self::HighQuality => crate::bmd_opt::ModelOptProfile::HIGH_QUALITY,
         }
     }
 

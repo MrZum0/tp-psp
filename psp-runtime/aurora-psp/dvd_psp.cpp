@@ -48,17 +48,49 @@ bool g_dvdReady = false;
 bool g_dolReady = false;
 int32_t g_currentDir = 0;
 
+// 128 KiB sequential read-ahead buffer for `tp_data.pak`: cuts small Memory Stick
+// seek+read syscalls dramatically during room transitions, RARC headers, and AST streaming!
+constexpr uint32_t kPakReadBufSize = 128u * 1024u;
+alignas(64) uint8_t g_pakReadBuf[kPakReadBufSize];
+uint32_t g_pakBufStart = 0;
+uint32_t g_pakBufLen = 0;
+
 bool read_exact(SceUID fd, uint32_t offset, void* dst, uint32_t size) {
     if (fd < 0) return false;
     if (g_dvdSema >= 0) sceKernelWaitSema(g_dvdSema, 1, nullptr);
     bool ok = true;
+
+    if (fd == g_pakFd && size <= kPakReadBufSize) {
+        // Serve directly from 128 KiB read-ahead cache when covered
+        if (offset >= g_pakBufStart && offset + size <= g_pakBufStart + g_pakBufLen) {
+            std::memcpy(dst, g_pakReadBuf + (offset - g_pakBufStart), size);
+            if (g_dvdSema >= 0) sceKernelSignalSema(g_dvdSema, 1);
+            return true;
+        }
+        // Refill read-ahead window aligned down to 4 KiB cluster boundary for fast FAT32 reads
+        const uint32_t alignedOff = offset & ~4095u;
+        const uint32_t delta = offset - alignedOff;
+        if (delta + size <= kPakReadBufSize &&
+            sceIoLseek32(fd, static_cast<SceOff>(alignedOff), PSP_SEEK_SET) >= 0) {
+            const int n = sceIoRead(fd, g_pakReadBuf, kPakReadBufSize);
+            if (n > 0 && static_cast<uint32_t>(n) >= delta + size) {
+                g_pakBufStart = alignedOff;
+                g_pakBufLen = static_cast<uint32_t>(n);
+                std::memcpy(dst, g_pakReadBuf + delta, size);
+                if (g_dvdSema >= 0) sceKernelSignalSema(g_dvdSema, 1);
+                return true;
+            }
+            g_pakBufLen = 0;
+        }
+    }
+
     if (sceIoLseek32(fd, static_cast<SceOff>(offset), PSP_SEEK_SET) < 0) {
         ok = false;
     } else {
         uint8_t* out = static_cast<uint8_t*>(dst);
         uint32_t rem = size;
         while (rem > 0) {
-            const uint32_t chunk = rem > 0x10000u ? 0x10000u : rem;
+            const uint32_t chunk = rem > 0x40000u ? 0x40000u : rem;
             const int n = sceIoRead(fd, out, chunk);
             if (n <= 0) { ok = false; break; }
             out += n;

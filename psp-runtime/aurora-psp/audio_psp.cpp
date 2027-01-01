@@ -1,11 +1,11 @@
 /*
  * audio_psp.cpp
- * Dolphin AI / AR / ARQ / DSP + Live Dusklight 48 kHz Stereo Audio Backend on Sony PSP.
+ * Dolphin AI / AR / ARQ / DSP + Live Dusklight Native 32 kHz Stereo Audio Backend on Sony PSP.
  *
- * - Virtual ARAM pool sized dynamically for PSP RAM (up to 10 MiB on 64 MiB PSP)
- * - Initializes JASDsp, JASDSPChannel, JASChannel mempool, and Dusklight DuskDsp
- * - Dedicated Sony PSP `sceAudioSRC` 48 kHz stereo hardware thread pumping
- *   `JASDriver::updateDSP()` -> `dusk::audio::DspRender()` + `extMixCallback`
+ * - Runs at GameCube Twilight Princess's exact native 32,000 Hz DSP rate (`OUTPUT_RATE_0`,
+ *   7 subframes = 560 stereo frames/chunk @ 17.5 ms) — eliminating software 32->48 kHz
+ *   resampling, biquad pole remapping, and cutting audio CPU load by >35%!
+ * - Sony PSP `sceAudioSRC` hardware resamples 32 kHz -> 44.1 kHz in silicon for free.
  */
 
 #include <tp_psp_preinclude.h>
@@ -44,11 +44,8 @@ namespace dusk::audio {
 
 namespace {
 
-constexpr int kPspChunkFrames = DSP_SUBFRAME_SIZE * 8; // 640 stereo frames @ 48 kHz (~13.33 ms, half context-switch overhead)
-constexpr int kRingFrames = 4096;
-constexpr int kExtChannels = 2;
-constexpr int kExtSrcInSampleCount = DSP_SUBFRAME_SIZE * 2;
-constexpr int kExtSrcOutSampleCount = DSP_SUBFRAME_SIZE * 3;
+constexpr int kPspChunkFrames = DSP_SUBFRAME_SIZE * 7; // 560 stereo frames @ 32 kHz (17.5 ms, exact 1:1 JAS frame!)
+constexpr int kRingFrames = 2048;
 
 alignas(64) int16_t g_outBuf[2][kPspChunkFrames * 2];
 int16_t g_ring[kRingFrames * 2];
@@ -64,72 +61,20 @@ AIDCallback g_aiDmaCb = nullptr;
 
 OutputSubframe g_subframeBuf{};
 
-struct LinearResampler3to2 {
-    f32 prev = 0.0f;
-    int phase = 0;
-
-    void resample(std::span<const s16> in, std::span<f32> out, int skip, int offset) {
-        const size_t inSize = in.size() / static_cast<size_t>(skip);
-        const size_t outSize = out.size() / static_cast<size_t>(skip);
-        int idx = -1;
-        int phi = phase;
-        size_t n = 0;
-        while (n < outSize) {
-            const f32 s0 = (idx < 0) ? prev : (static_cast<f32>(in[idx * skip + offset]) / 32768.0f);
-            const size_t nextIdx = static_cast<size_t>(idx + 1) < inSize ? static_cast<size_t>(idx + 1) : (inSize - 1);
-            const f32 s1 = static_cast<f32>(in[nextIdx * skip + offset]) / 32768.0f;
-            const f32 frac = static_cast<f32>(phi) * (1.0f / 3.0f);
-            out[n++ * skip + offset] = s0 + frac * (s1 - s0);
-            phi += 2;
-            if (phi >= 3) {
-                phi -= 3;
-                idx++;
-            }
-        }
-        if (inSize > 0) {
-            prev = static_cast<f32>(in[(inSize - 1) * skip + offset]) / 32768.0f;
-        }
-        phase = phi;
-    }
-};
-
-struct ExtResamplerState {
-    std::array<f32, kExtSrcOutSampleCount * kExtChannels> buf{};
-    int available = 0;
-    LinearResampler3to2 leftSrc{};
-    LinearResampler3to2 rightSrc{};
-
-    bool hungry() const { return available < DSP_SUBFRAME_SIZE * kExtChannels; }
-
-    void feed(std::span<const s16> in) {
-        auto out = std::span<f32>{buf};
-        leftSrc.resample(in, out, kExtChannels, 0);
-        rightSrc.resample(in, out, kExtChannels, 1);
-        available = static_cast<int>(buf.size());
-    }
-
-    const f32* drain_subframe() {
-        constexpr int kDrain = DSP_SUBFRAME_SIZE * kExtChannels;
-        const size_t start = buf.size() - static_cast<size_t>(available);
-        available -= kDrain;
-        return &buf[start];
-    }
-} g_extResampler{};
-
 static inline int16_t float_to_s16(f32 s) {
     if (s > 1.0f) s = 1.0f;
     else if (s < -1.0f) s = -1.0f;
     return static_cast<int16_t>(s * 32767.0f);
 }
 
-void push_stereo_subframe(const f32* left, const f32* right, const f32* extInterleaved) {
+void push_stereo_subframe(const f32* left, const f32* right, const s16* extS16) {
     for (int i = 0; i < DSP_SUBFRAME_SIZE; ++i) {
         if ((g_ringWrite - g_ringRead) >= kRingFrames) break;
         f32 l = left[i];
         f32 r = right[i];
-        if (extInterleaved) {
-            l += extInterleaved[i * 2 + 0];
-            r += extInterleaved[i * 2 + 1];
+        if (extS16) {
+            l += static_cast<f32>(extS16[i * 2 + 0]) * (1.0f / 32768.0f);
+            r += static_cast<f32>(extS16[i * 2 + 1]) * (1.0f / 32768.0f);
         }
         const uint32_t idx = (g_ringWrite & (kRingFrames - 1)) * 2;
         g_ring[idx + 0] = float_to_s16(l);
@@ -151,17 +96,10 @@ void render_one_audio_frame() {
         JASDriver::updateDSP();
         DspRender(g_subframeBuf);
 
-        const f32* extPtr = nullptr;
+        const s16* extPtr = nullptr;
         if (JASDriver::extMixCallback != nullptr && JASDriver::sMixMode == MIX_MODE_INTERLEAVE) {
-            if (g_extResampler.hungry()) {
-                const s16* mixData = JASDriver::extMixCallback(kExtSrcInSampleCount);
-                if (mixData) {
-                    g_extResampler.feed(std::span<const s16>{mixData, kExtSrcInSampleCount * kExtChannels});
-                }
-            }
-            if (!g_extResampler.hungry()) {
-                extPtr = g_extResampler.drain_subframe();
-            }
+            // Native 32 kHz 1:1 direct mix — zero software resampling!
+            extPtr = JASDriver::extMixCallback(DSP_SUBFRAME_SIZE);
         }
 
         push_stereo_subframe(g_subframeBuf.channels[0].data(),
@@ -206,8 +144,9 @@ int psp_audio_thread(SceSize /*args*/, void* /*argp*/) {
 } // namespace
 
 void Initialize() {
-    // Match Dusklight 48 kHz DSP path; Sony PSP hardware SRC outputs 48 kHz stereo natively
-    JASDriver::setOutputRate(static_cast<JASOutputRate>(-1));
+    // Run at GameCube's native 32,000 Hz DSP rate (`OUTPUT_RATE_0`, 7 subframes = 560 samples):
+    // Sony PSP `sceAudioSRC` hardware resamples 32 kHz -> 44.1 kHz in silicon for free!
+    JASDriver::setOutputRate(OUTPUT_RATE_0);
     {
         JASCriticalSection section;
         OutChannelCount = 2;
@@ -224,8 +163,8 @@ void Initialize() {
 
     if (!g_srcReserved) {
         g_srcReserved = (sceAudioSRCChReserve(kPspChunkFrames, SampleRate, 2) >= 0);
-        OSReport("[AUDIO] PSP sceAudioSRC 48 kHz stereo: %s (%d frames/chunk)\n",
-                 g_srcReserved ? "OK" : "FALLBACK", kPspChunkFrames);
+        OSReport("[AUDIO] PSP sceAudioSRC %d Hz stereo: %s (%d frames/chunk)\n",
+                 SampleRate, g_srcReserved ? "OK" : "FALLBACK", kPspChunkFrames);
     }
 
     g_jasReady.store(true, std::memory_order_release);

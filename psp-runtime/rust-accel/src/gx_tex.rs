@@ -12,7 +12,7 @@
 //! - `0x09` C8 (8x4 paletted)
 //! - `0x0E` CMPR (8x8 blocks of four 4x4 big-endian S3TC/DXT1 sub-blocks!)
 //!
-//! Fast-path: When `gx_fmt == 0x0E (CMPR)` and `dst_psm == 6 (GU_PSM_DXT1)`,
+//! Fast-path: When `gx_fmt == 0x0E (CMPR)` and `dst_psm == 8 (GU_PSM_DXT1)`,
 //! performs direct lossless block-order + endianness + bit-order conversion into
 //! Sony PSP hardware `GU_PSM_DXT1` (1/8th RAM & VRAM of RGBA8888!).
 
@@ -47,7 +47,8 @@ pub const GU_PSM_5650: u8 = 0;
 pub const GU_PSM_5551: u8 = 1;
 pub const GU_PSM_4444: u8 = 2;
 pub const GU_PSM_8888: u8 = 3;
-pub const GU_PSM_DXT1: u8 = 6;
+pub const GU_PSM_DXT1: u8 = 8; // Matches PSP SDK pspgu.h (6 was GU_PSM_T16!)
+pub const GU_PSM_DXT3: u8 = 9; // Matches PSP SDK pspgu.h
 
 #[inline(always)]
 fn expand3(v: u8) -> u8 {
@@ -578,6 +579,7 @@ mod tests {
             _pad: 0,
         };
         let written = unsafe { tp_rust_gx_decode_tex(&params) };
+        assert_eq!(GU_PSM_DXT1, 8, "GU_PSM_DXT1 must match pspgu.h (8)");
         assert_eq!(written, 32);
         // Indices first, LSB-first: p0=0, p1=1, p2=2, p3=3 -> 0 | (1<<2) | (2<<4) | (3<<6) = 0xE4
         assert_eq!(dst[0], 0xE4);
@@ -610,6 +612,7 @@ mod tests {
             _pad: 0,
         };
         let written = unsafe { tp_rust_gx_decode_tex(&params) };
+        assert_eq!(GU_PSM_DXT1, 8, "GU_PSM_DXT1 must match pspgu.h (8)");
         assert_eq!(written, 32);
         assert_eq!(u16::from_le_bytes([dst[0], dst[1]]), 0xFFFF);
     }

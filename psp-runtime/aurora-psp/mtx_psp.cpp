@@ -38,17 +38,53 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
 }
 
 void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
-    tp_rust_mtx_concat(&a[0][0], &b[0][0], &ab[0][0]);
+    // Direct Allegrex hardware FPU (aliasing-safe via local temp): eliminates
+    // EABI32->O32 trampoline and 4x stack AlignedMat4 copies on every bone/scene call!
+    Mtx tmp;
+    MtxPtr dst = (ab == a || ab == b) ? tmp : ab;
+    for (int r = 0; r < 3; ++r) {
+        const f32 a0 = a[r][0], a1 = a[r][1], a2 = a[r][2], a3 = a[r][3];
+        dst[r][0] = a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0];
+        dst[r][1] = a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1];
+        dst[r][2] = a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2];
+        dst[r][3] = a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3] + a3;
+    }
+    if (dst == tmp) {
+        std::memcpy(ab, tmp, sizeof(Mtx));
+    }
 }
 
 void C_MTXConcatArray(const Mtx a, const Mtx* srcBase, Mtx* dstBase, u32 count) {
+    const f32 a00 = a[0][0], a01 = a[0][1], a02 = a[0][2], a03 = a[0][3];
+    const f32 a10 = a[1][0], a11 = a[1][1], a12 = a[1][2], a13 = a[1][3];
+    const f32 a20 = a[2][0], a21 = a[2][1], a22 = a[2][2], a23 = a[2][3];
     for (u32 i = 0; i < count; ++i) {
-        tp_rust_mtx_concat(&a[0][0], &srcBase[i][0][0], &dstBase[i][0][0]);
+        const Mtx& b = srcBase[i];
+        Mtx tmp;
+        MtxPtr dst = (&dstBase[i][0][0] == &b[0][0]) ? tmp : dstBase[i];
+        dst[0][0] = a00 * b[0][0] + a01 * b[1][0] + a02 * b[2][0];
+        dst[0][1] = a00 * b[0][1] + a01 * b[1][1] + a02 * b[2][1];
+        dst[0][2] = a00 * b[0][2] + a01 * b[1][2] + a02 * b[2][2];
+        dst[0][3] = a00 * b[0][3] + a01 * b[1][3] + a02 * b[2][3] + a03;
+        dst[1][0] = a10 * b[0][0] + a11 * b[1][0] + a12 * b[2][0];
+        dst[1][1] = a10 * b[0][1] + a11 * b[1][1] + a12 * b[2][1];
+        dst[1][2] = a10 * b[0][2] + a11 * b[1][2] + a12 * b[2][2];
+        dst[1][3] = a10 * b[0][3] + a11 * b[1][3] + a12 * b[2][3] + a13;
+        dst[2][0] = a20 * b[0][0] + a21 * b[1][0] + a22 * b[2][0];
+        dst[2][1] = a20 * b[0][1] + a21 * b[1][1] + a22 * b[2][1];
+        dst[2][2] = a20 * b[0][2] + a21 * b[1][2] + a22 * b[2][2];
+        dst[2][3] = a20 * b[0][3] + a21 * b[1][3] + a22 * b[2][3] + a23;
+        if (dst == tmp) std::memcpy(dstBase[i], tmp, sizeof(Mtx));
     }
 }
 
 void C_MTXTranspose(const Mtx src, Mtx xPose) {
-    tp_rust_mtx_transpose(&src[0][0], &xPose[0][0]);
+    Mtx tmp;
+    MtxPtr dst = (src == xPose) ? tmp : xPose;
+    dst[0][0] = src[0][0]; dst[0][1] = src[1][0]; dst[0][2] = src[2][0]; dst[0][3] = 0.0f;
+    dst[1][0] = src[0][1]; dst[1][1] = src[1][1]; dst[1][2] = src[2][1]; dst[1][3] = 0.0f;
+    dst[2][0] = src[0][2]; dst[2][1] = src[1][2]; dst[2][2] = src[2][2]; dst[2][3] = 0.0f;
+    if (dst == tmp) std::memcpy(xPose, tmp, sizeof(Mtx));
 }
 
 u32 C_MTXInverse(const Mtx src, Mtx inv) {
@@ -60,25 +96,43 @@ u32 C_MTXInvXpose(const Mtx src, Mtx invX) {
     if (!tp_rust_mtx_inverse(&src[0][0], &tmp[0][0])) {
         return 0;
     }
-    tp_rust_mtx_transpose(&tmp[0][0], &invX[0][0]);
+    C_MTXTranspose(tmp, invX);
     return 1;
 }
 
 void C_MTXMultVec(const Mtx m, const Vec* src, Vec* dst) {
-    tp_rust_mtx_mult_vec(&m[0][0], &src->x, &dst->x);
+    const f32 x = src->x, y = src->y, z = src->z;
+    dst->x = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3];
+    dst->y = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3];
+    dst->z = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
 }
 
 void C_MTXMultVecArray(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
-    tp_rust_mtx_mult_vec_array(&m[0][0], &srcBase[0].x, &dstBase[0].x, count);
+    if (count >= 8) {
+        tp_rust_mtx_mult_vec_array(&m[0][0], &srcBase[0].x, &dstBase[0].x, count);
+        return;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const f32 x = srcBase[i].x, y = srcBase[i].y, z = srcBase[i].z;
+        dstBase[i].x = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3];
+        dstBase[i].y = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3];
+        dstBase[i].z = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
+    }
 }
 
 void C_MTXMultVecSR(const Mtx m, const Vec* src, Vec* dst) {
-    tp_rust_mtx_mult_vec_sr(&m[0][0], &src->x, &dst->x);
+    const f32 x = src->x, y = src->y, z = src->z;
+    dst->x = m[0][0] * x + m[0][1] * y + m[0][2] * z;
+    dst->y = m[1][0] * x + m[1][1] * y + m[1][2] * z;
+    dst->z = m[2][0] * x + m[2][1] * y + m[2][2] * z;
 }
 
 void C_MTXMultVecArraySR(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
     for (u32 i = 0; i < count; ++i) {
-        tp_rust_mtx_mult_vec_sr(&m[0][0], &srcBase[i].x, &dstBase[i].x);
+        const f32 x = srcBase[i].x, y = srcBase[i].y, z = srcBase[i].z;
+        dstBase[i].x = m[0][0] * x + m[0][1] * y + m[0][2] * z;
+        dstBase[i].y = m[1][0] * x + m[1][1] * y + m[1][2] * z;
+        dstBase[i].z = m[2][0] * x + m[2][1] * y + m[2][2] * z;
     }
 }
 
@@ -148,7 +202,7 @@ void C_MTXScaleApply(const Mtx src, Mtx dst, f32 xS, f32 yS, f32 zS) {
 }
 
 void C_MTXRotRad(Mtx m, char axis, f32 rad) {
-    tp_rust_mtx_rot_rad(&m[0][0], static_cast<uint32_t>(static_cast<unsigned char>(axis)), f32_to_bits(rad));
+    C_MTXRotTrig(m, axis, sinf(rad), cosf(rad));
 }
 
 void C_MTXRotTrig(Mtx m, char axis, f32 sinA, f32 cosA) {
@@ -294,7 +348,17 @@ void C_VECScale(const Vec* src, Vec* dst, f32 scale) {
 }
 
 void C_VECNormalize(const Vec* src, Vec* unit) {
-    tp_rust_vec_normalize(&src->x, &unit->x);
+    const f32 m2 = src->x * src->x + src->y * src->y + src->z * src->z;
+    if (m2 > 1e-12f) {
+        const f32 inv = 1.0f / sqrtf(m2);
+        unit->x = src->x * inv;
+        unit->y = src->y * inv;
+        unit->z = src->z * inv;
+    } else {
+        unit->x = 0.0f;
+        unit->y = 0.0f;
+        unit->z = 0.0f;
+    }
 }
 
 f32 C_VECSquareMag(const Vec* v) {
@@ -302,15 +366,19 @@ f32 C_VECSquareMag(const Vec* v) {
 }
 
 f32 C_VECMag(const Vec* v) {
-    return f32_from_bits(tp_rust_vec_mag_bits(&v->x));
+    return sqrtf(v->x * v->x + v->y * v->y + v->z * v->z);
 }
 
 f32 C_VECDotProduct(const Vec* a, const Vec* b) {
-    return f32_from_bits(tp_rust_vec_dot_bits(&a->x, &b->x));
+    return a->x * b->x + a->y * b->y + a->z * b->z;
 }
 
 void C_VECCrossProduct(const Vec* a, const Vec* b, Vec* axb) {
-    tp_rust_vec_cross(&a->x, &b->x, &axb->x);
+    const f32 ax = a->x, ay = a->y, az = a->z;
+    const f32 bx = b->x, by = b->y, bz = b->z;
+    axb->x = ay * bz - az * by;
+    axb->y = az * bx - ax * bz;
+    axb->z = ax * by - ay * bx;
 }
 
 f32 C_VECSquareDistance(const Vec* a, const Vec* b) {

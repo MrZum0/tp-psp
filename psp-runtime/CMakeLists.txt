@@ -102,7 +102,7 @@ add_library(aurora_psp STATIC
 )
 target_include_directories(aurora_psp PUBLIC ${TP_PSP_INCLUDE_DIRS})
 target_compile_definitions(aurora_psp PUBLIC ${TP_PSP_COMPILE_DEFS})
-target_compile_options(aurora_psp PRIVATE ${TP_PSP_COMMON_FLAGS} -O2)
+target_compile_options(aurora_psp PRIVATE ${TP_PSP_COMMON_FLAGS} -O3 -ffast-math -fomit-frame-pointer -funroll-loops)
 
 # -------------------------------------------------------------------------
 # 2. Full Upstream TwilitRealm/dusklight Engine (JSYSTEM + SSYSTEM + DOLZEL + Z2AudioLib)
@@ -201,10 +201,20 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
         ${TP_PSP_COMMON_FLAGS}
         $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
     )
-    set_source_files_properties(
+    # Hyper-optimize hot rendering, animation, math, and DSP translation units at -O2 -ffast-math
+    # while keeping cold init/menu/756-REL modules at -Os so the PRX stays compact in 64 MiB RAM!
+    set(TP_PSP_HOT_JSYSTEM_FILES
         "${DUSKLIGHT_ROOT}/src/dusk/audio/Adpcm.cpp"
         "${DUSKLIGHT_ROOT}/src/dusk/audio/DuskDsp.cpp"
-        PROPERTIES COMPILE_OPTIONS "-O2"
+    )
+    foreach(_f ${DUSKLIGHT_JSYSTEM_SOURCES} ${DUSKLIGHT_SSYSTEM_SOURCES})
+        if(_f MATCHES "/J3DGraphBase/|/J3DGraphAnimator/|/J2DGraph/|/JMath/|/SComponent/c_m3d")
+            list(APPEND TP_PSP_HOT_JSYSTEM_FILES "${_f}")
+        endif()
+    endforeach()
+    set_source_files_properties(
+        ${TP_PSP_HOT_JSYSTEM_FILES}
+        PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math;-fomit-frame-pointer"
     )
 
     # DOLZEL + Z2AudioLib + Dusk settings + Profile Table as OBJECT library so all 24
@@ -224,6 +234,16 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
     target_compile_options(dusklight_dolzel PRIVATE
         ${TP_PSP_COMMON_FLAGS}
         $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
+    )
+    set(TP_PSP_HOT_DOLZEL_FILES "")
+    foreach(_f ${DUSKLIGHT_DOLZEL_SOURCES})
+        if(_f MATCHES "/m_Do_mtx\\.cpp$|/d_drawlist\\.cpp$|/d_kankyo\\.cpp$|/d_bg_s|/d_cc_s\\.cpp$|/d_cam_param")
+            list(APPEND TP_PSP_HOT_DOLZEL_FILES "${_f}")
+        endif()
+    endforeach()
+    set_source_files_properties(
+        ${TP_PSP_HOT_DOLZEL_FILES}
+        PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math;-fomit-frame-pointer"
     )
 
     # REL Actor Modules as OBJECT library so every compiled actor's strong g_profile_*
@@ -284,7 +304,7 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.52"
+        VERSION "00.60"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX

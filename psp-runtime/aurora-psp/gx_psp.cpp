@@ -126,14 +126,21 @@ struct AppliedGuState {
     bool hasTexEnvColor = false;
     uint32_t texEnvColor = 0xFFFFFFFFu;
     bool fogEnable = false;
+    uint32_t projEpoch = 0;
+    uint32_t modelEpoch = 0;
+    bool modelWasIdentity = false;
+    int lastModelSlot = -1;
 };
 AppliedGuState g_guCache{};
 
-// --- TPTX Pre-Converted Sidecar Texture Index ---
+// --- TPTX Pre-Converted Sidecar Texture Index (with 64 KiB read-ahead cache) ---
 struct TptxIndex {
     SceUID fd = -1;
     std::vector<TptxEntry> entries;
     std::unordered_map<uint64_t, uint32_t> hashToIdx;
+    alignas(64) mutable uint8_t readBuf[65536];
+    mutable uint32_t bufStart = 0;
+    mutable uint32_t bufLen = 0;
 
     void init() {
         fd = sceIoOpen("data/tex_cache.ptx", PSP_O_RDONLY, 0);
@@ -168,8 +175,29 @@ struct TptxIndex {
 
     bool read_bytes(const TptxEntry& e, void* dst) const {
         if (fd < 0) return false;
-        if (sceIoLseek32(fd, static_cast<SceOff>(e.data_offset), PSP_SEEK_SET) < 0) return false;
-        return sceIoRead(fd, dst, e.data_size) == static_cast<int>(e.data_size);
+        const uint32_t off = e.data_offset;
+        const uint32_t sz = e.data_size;
+        if (sz <= sizeof(readBuf)) {
+            if (off >= bufStart && off + sz <= bufStart + bufLen) {
+                std::memcpy(dst, readBuf + (off - bufStart), sz);
+                return true;
+            }
+            const uint32_t aligned = off & ~4095u;
+            const uint32_t delta = off - aligned;
+            if (delta + sz <= sizeof(readBuf) &&
+                sceIoLseek32(fd, static_cast<SceOff>(aligned), PSP_SEEK_SET) >= 0) {
+                const int n = sceIoRead(fd, readBuf, sizeof(readBuf));
+                if (n > 0 && static_cast<uint32_t>(n) >= delta + sz) {
+                    bufStart = aligned;
+                    bufLen = static_cast<uint32_t>(n);
+                    std::memcpy(dst, readBuf + delta, sz);
+                    return true;
+                }
+                bufLen = 0;
+            }
+        }
+        if (sceIoLseek32(fd, static_cast<SceOff>(off), PSP_SEEK_SET) < 0) return false;
+        return sceIoRead(fd, dst, sz) == static_cast<int>(sz);
     }
 };
 TptxIndex g_tptx;
@@ -190,7 +218,7 @@ struct CachedTexture {
     float vScale = 1.0f;
 };
 
-constexpr size_t kMaxCachedTextures = 512;
+constexpr size_t kMaxCachedTextures = 768;
 constexpr uint32_t kMaxTexRamBytes = 2u * 1024u * 1024u; // Strict 2 MiB cap for swizzled RAM texture fallback tier
 uint32_t g_texRamBytesUsed = 0;
 uint32_t g_texCacheEpoch = 1;
@@ -385,12 +413,15 @@ struct GxState {
     bool frameActive = false;
     int offscreenDepth = 0; // >0 when GXCreateFrameBuffer is active
 
-    // Matrices (10 pos/nrm slots + 10 tex mtx slots + projection)
+    // Matrices (10 pos/nrm slots + 10 tex mtx slots + projection + precomputed PSP proj)
     Mtx posMtx[10]{};
     Mtx nrmMtx[10]{};
     Mtx texMtx[10]{};
     u32 curPosMtx = 0;
     Mtx44 projMtx{};
+    ScePspFMatrix4 pspProjMtx{};
+    uint32_t projEpoch = 1;
+    uint32_t posMtxEpoch[10]{1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     GXProjectionType projType = GX_PERSPECTIVE;
 
     // Viewport & Scissor (stored in GC coordinates for GXGetViewportv / GXGetScissor / GXProject)
@@ -1008,7 +1039,8 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
             ct.width = pre->width;
             ct.height = pre->height;
             ct.bufWidth = pre->width;
-            ct.pspPsm = pre->psp_psm;
+            // Auto-repair legacy v0.5.2 TPTX entries where GU_PSM_DXT1 was written as 6 (GU_PSM_T16)
+            ct.pspPsm = (pre->psp_psm == 6u) ? GU_PSM_DXT1 : pre->psp_psm;
             ct.swizzled = pre->swizzled;
             ct.byteSize = pre->data_size;
 
@@ -1359,18 +1391,33 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
         ++g_stats.stateEmits;
     }
 
-    // 6) Upload Projection + ModelView matrices
-    ScePspFMatrix4 pProj{}, pMv{}, pId{};
-    gx_mtx44_to_psp(g_gx.projMtx, &pProj);
-    gumLoadIdentity(&pId);
-    if (identityModelMtx) {
-        pMv = pId;
+    // 6) Upload Projection & Model matrices ONLY when dirty (GU_VIEW identity is uploaded once per GE list!)
+    if (!g_guCache.valid || g_guCache.projEpoch != g_gx.projEpoch) {
+        sceGuSetMatrix(GU_PROJECTION, &g_gx.pspProjMtx);
+        g_guCache.projEpoch = g_gx.projEpoch;
+        ++g_stats.stateEmits;
     } else {
-        gx_mtx34_to_psp(g_gx.posMtx[g_gx.curPosMtx % 10], &pMv);
+        ++g_stats.stateSkips;
     }
-    sceGuSetMatrix(GU_PROJECTION, &pProj);
-    sceGuSetMatrix(GU_VIEW, &pId);
-    sceGuSetMatrix(GU_MODEL, &pMv);
+
+    const int slot = static_cast<int>(g_gx.curPosMtx % 10u);
+    if (!g_guCache.valid || g_guCache.modelWasIdentity != identityModelMtx ||
+        (!identityModelMtx &&
+         (g_guCache.lastModelSlot != slot || g_guCache.modelEpoch != g_gx.posMtxEpoch[slot]))) {
+        ScePspFMatrix4 pMv{};
+        if (identityModelMtx) {
+            gumLoadIdentity(&pMv);
+        } else {
+            gx_mtx34_to_psp(g_gx.posMtx[slot], &pMv);
+        }
+        sceGuSetMatrix(GU_MODEL, &pMv);
+        g_guCache.modelWasIdentity = identityModelMtx;
+        g_guCache.lastModelSlot = slot;
+        g_guCache.modelEpoch = g_gx.posMtxEpoch[slot];
+        ++g_stats.stateEmits;
+    } else {
+        ++g_stats.stateSkips;
+    }
 
     g_guCache.valid = true;
     return true;
@@ -1392,6 +1439,9 @@ void flush_ge_list_midframe() {
     sceGuColor(0xFFFFFFFFu);
     sceGuShadeModel(GU_SMOOTH);
     sceGuEnable(GU_CLIP_PLANES);
+    ScePspFMatrix4 pId{};
+    gumLoadIdentity(&pId);
+    sceGuSetMatrix(GU_VIEW, &pId);
     g_guCache.valid = false;
 }
 
@@ -1693,6 +1743,7 @@ void decode_xf_reg(u16 addr, const u8* payload, u16 count) {
                 float f;
                 std::memcpy(&f, &w, sizeof(f));
                 g_gx.posMtx[slot][rem / 4u][rem % 4u] = f;
+                ++g_gx.posMtxEpoch[slot];
             }
         } else if (a >= 0x0400u && a < 0x045Au) {
             // Normal matrices (10 x 3x3 floats at XF 0x0400..0x0459)
@@ -1958,8 +2009,31 @@ struct DlVtxCache {
     size_t clr0DirectSz = 0;
     size_t clr1DirectSz = 0;
     size_t texDirectSz[8]{};
+    // Pre-validated array metadata hoisted out of the per-vertex inner loop!
+    const u8* posBase = nullptr;
+    u32 posStride = 0;
+    GXCompType posType = GX_F32;
+    u8 posComps = 3;
+    bool posLE = false;
     float posScale = 1.0f;
+
+    const u8* uvBase = nullptr;
+    u32 uvStride = 0;
+    GXCompType uvType = GX_F32;
+    u8 uvComps = 2;
+    bool uvLE = false;
     float uvScale = 1.0f;
+
+    const u8* nrmBase = nullptr;
+    u32 nrmStride = 0;
+    GXCompType nrmType = GX_S16;
+    bool nrmLE = false;
+    float nrmScale = 1.0f;
+
+    const u8* clr0Base = nullptr;
+    u32 clr0Stride = 0;
+    GXCompType clr0Type = GX_RGBA8;
+
     int targetTc = GX_VA_TEX0;
     bool perVertMtx = false;
     bool doHemisphere = false;
@@ -1981,16 +2055,50 @@ static inline DlVtxCache build_dl_vtx_cache(GXVtxFmt fmt, const TevEvalResult& t
     c.nrmDesc = g_gx.vtxDesc[GX_VA_NRM];
     c.clr0Desc = g_gx.vtxDesc[GX_VA_CLR0];
     c.clr1Desc = g_gx.vtxDesc[GX_VA_CLR1];
-    if (c.posDesc == GX_DIRECT) {
+
+    {
         const auto& af = g_gx.vtxFmt[f][GX_VA_POS];
-        c.posDirectSz = direct_attr_byte_size(af, GX_VA_POS);
+        c.posType = af.type;
+        c.posComps = (af.cnt == GX_POS_XY) ? 2u : 3u;
         c.posScale = (af.type == GX_F32) ? 1.0f : (1.0f / static_cast<float>(1u << af.frac));
+        if (c.posDesc == GX_DIRECT) {
+            c.posDirectSz = direct_attr_byte_size(af, GX_VA_POS);
+        } else if (c.posDesc == GX_INDEX16 || c.posDesc == GX_INDEX8) {
+            const auto& arr = g_gx.arrays[GX_VA_POS];
+            if (arr.base && is_valid_psp_ptr(arr.base, 12)) {
+                c.posBase = static_cast<const u8*>(arr.base);
+                c.posStride = arr.stride;
+                c.posLE = arr.littleEndian;
+            }
+        }
     }
-    if (c.nrmDesc == GX_DIRECT) {
-        c.nrmDirectSz = direct_attr_byte_size(g_gx.vtxFmt[f][GX_VA_NRM], GX_VA_NRM);
+    {
+        const auto& af = g_gx.vtxFmt[f][GX_VA_NRM];
+        c.nrmType = af.type;
+        c.nrmScale = (af.type == GX_F32) ? 1.0f : ((af.type == GX_S8) ? (1.0f / 64.0f) : (1.0f / 16384.0f));
+        if (c.nrmDesc == GX_DIRECT) {
+            c.nrmDirectSz = direct_attr_byte_size(af, GX_VA_NRM);
+        } else if (c.nrmDesc == GX_INDEX16 || c.nrmDesc == GX_INDEX8) {
+            const auto& arr = g_gx.arrays[GX_VA_NRM];
+            if (arr.base && is_valid_psp_ptr(arr.base, 12)) {
+                c.nrmBase = static_cast<const u8*>(arr.base);
+                c.nrmStride = arr.stride;
+                c.nrmLE = arr.littleEndian;
+            }
+        }
     }
-    if (c.clr0Desc == GX_DIRECT) {
-        c.clr0DirectSz = direct_attr_byte_size(g_gx.vtxFmt[f][GX_VA_CLR0], GX_VA_CLR0);
+    {
+        const auto& af = g_gx.vtxFmt[f][GX_VA_CLR0];
+        c.clr0Type = af.type;
+        if (c.clr0Desc == GX_DIRECT) {
+            c.clr0DirectSz = direct_attr_byte_size(af, GX_VA_CLR0);
+        } else if (c.clr0Desc == GX_INDEX16 || c.clr0Desc == GX_INDEX8) {
+            const auto& arr = g_gx.arrays[GX_VA_CLR0];
+            if (arr.base && is_valid_psp_ptr(arr.base, 4)) {
+                c.clr0Base = static_cast<const u8*>(arr.base);
+                c.clr0Stride = arr.stride;
+            }
+        }
     }
     if (c.clr1Desc == GX_DIRECT) {
         c.clr1DirectSz = direct_attr_byte_size(g_gx.vtxFmt[f][GX_VA_CLR1], GX_VA_CLR1);
@@ -2002,22 +2110,112 @@ static inline DlVtxCache build_dl_vtx_cache(GXVtxFmt fmt, const TevEvalResult& t
     for (int i = 0; i < 8; ++i) {
         const GXAttr a = static_cast<GXAttr>(GX_VA_TEX0 + i);
         c.texDesc[i] = g_gx.vtxDesc[a];
+        const auto& af = g_gx.vtxFmt[f][a];
         if (c.texDesc[i] == GX_DIRECT) {
-            const auto& af = g_gx.vtxFmt[f][a];
             c.texDirectSz[i] = direct_attr_byte_size(af, a);
-            if (static_cast<int>(a) == c.targetTc) {
-                c.uvScale = (af.type == GX_F32) ? 1.0f : (1.0f / static_cast<float>(1u << af.frac));
+        }
+        if (static_cast<int>(a) == c.targetTc) {
+            c.uvType = af.type;
+            c.uvComps = (af.cnt == GX_TEX_S) ? 1u : 2u;
+            c.uvScale = (af.type == GX_F32) ? 1.0f : (1.0f / static_cast<float>(1u << af.frac));
+            if (c.texDesc[i] == GX_INDEX16 || c.texDesc[i] == GX_INDEX8) {
+                const auto& arr = g_gx.arrays[a];
+                if (arr.base && is_valid_psp_ptr(arr.base, 8)) {
+                    c.uvBase = static_cast<const u8*>(arr.base);
+                    c.uvStride = arr.stride;
+                    c.uvLE = arr.littleEndian;
+                }
             }
         }
     }
     c.perVertMtx = perVertMtx;
-    c.doHemisphere = (c.nrmDesc == GX_INDEX16 || c.nrmDesc == GX_INDEX8) &&
+    c.doHemisphere = (c.nrmBase != nullptr) &&
                      (c.clr0Desc == GX_NONE) &&
                      (g_gx.projType == GX_PERSPECTIVE) &&
                      tev.usesRasC && !tev.useBlendTfx;
     c.defaultClr = defaultClr;
     c.tev = &tev;
     return c;
+}
+
+static inline void decode_pos_cached(const DlVtxCache& c, u32 idx, float& x, float& y, float& z) {
+    if (!c.posBase) { x = y = z = 0.0f; return; }
+    const u8* p = c.posBase + idx * c.posStride;
+    if (c.posLE) {
+        if (c.posType == GX_F32) {
+            std::memcpy(&x, p, 4);
+            std::memcpy(&y, p + 4, 4);
+            if (c.posComps == 3) std::memcpy(&z, p + 8, 4); else z = 0.0f;
+            return;
+        }
+        if (c.posType == GX_S16) {
+            int16_t sx, sy, sz = 0;
+            std::memcpy(&sx, p, 2);
+            std::memcpy(&sy, p + 2, 2);
+            if (c.posComps == 3) std::memcpy(&sz, p + 4, 2);
+            x = sx * c.posScale; y = sy * c.posScale; z = sz * c.posScale;
+            return;
+        }
+    }
+    read_indexed_pos(static_cast<u16>(idx), c.fmt, x, y, z);
+}
+
+static inline void decode_uv_cached(const DlVtxCache& c, u32 idx, float& u, float& v) {
+    if (!c.uvBase) { u = v = 0.0f; return; }
+    const u8* p = c.uvBase + idx * c.uvStride;
+    if (c.uvLE) {
+        if (c.uvType == GX_F32) {
+            std::memcpy(&u, p, 4);
+            if (c.uvComps == 2) std::memcpy(&v, p + 4, 4); else v = 0.0f;
+            return;
+        }
+        if (c.uvType == GX_S16) {
+            int16_t su, sv = 0;
+            std::memcpy(&su, p, 2);
+            if (c.uvComps == 2) std::memcpy(&sv, p + 2, 2);
+            u = su * c.uvScale; v = sv * c.uvScale;
+            return;
+        }
+        if (c.uvType == GX_U16) {
+            uint16_t su, sv = 0;
+            std::memcpy(&su, p, 2);
+            if (c.uvComps == 2) std::memcpy(&sv, p + 2, 2);
+            u = su * c.uvScale; v = sv * c.uvScale;
+            return;
+        }
+    }
+    read_indexed_uv(static_cast<u16>(idx), c.fmt, static_cast<GXAttr>(c.targetTc), u, v);
+}
+
+static inline void decode_nrm_cached(const DlVtxCache& c, u32 idx, float& nx, float& ny, float& nz) {
+    const u8* p = c.nrmBase + idx * c.nrmStride;
+    if (c.nrmLE) {
+        if (c.nrmType == GX_F32) {
+            std::memcpy(&nx, p, 4); std::memcpy(&ny, p + 4, 4); std::memcpy(&nz, p + 8, 4);
+            return;
+        }
+        if (c.nrmType == GX_S16) {
+            int16_t x, y, z;
+            std::memcpy(&x, p, 2); std::memcpy(&y, p + 2, 2); std::memcpy(&z, p + 4, 2);
+            nx = x * c.nrmScale; ny = y * c.nrmScale; nz = z * c.nrmScale;
+            return;
+        }
+        if (c.nrmType == GX_S8) {
+            nx = static_cast<int8_t>(p[0]) * c.nrmScale;
+            ny = static_cast<int8_t>(p[1]) * c.nrmScale;
+            nz = static_cast<int8_t>(p[2]) * c.nrmScale;
+            return;
+        }
+    }
+    read_indexed_nrm(static_cast<u16>(idx), c.fmt, nx, ny, nz);
+}
+
+static inline uint32_t decode_clr_cached(const DlVtxCache& c, u32 idx) {
+    if (!c.clr0Base) return 0xFFFFFFFFu;
+    const u8* p = c.clr0Base + idx * c.clr0Stride;
+    if (c.clr0Type == GX_RGBA8) return pack_abgr(p[0], p[1], p[2], p[3]);
+    if (c.clr0Type == GX_RGBX8 || c.clr0Type == GX_RGB8) return pack_abgr(p[0], p[1], p[2], 255);
+    return read_indexed_color(static_cast<u16>(idx), c.fmt, GX_VA_CLR0);
 }
 
 static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtxCache& c, PspVertex& pv) {
@@ -2035,10 +2233,10 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
 
     // Position
     if (c.posDesc == GX_INDEX16 && p + 2 <= end) {
-        read_indexed_pos(read_be16(p), c.fmt, pv.x, pv.y, pv.z);
+        decode_pos_cached(c, read_be16(p), pv.x, pv.y, pv.z);
         p += 2;
     } else if (c.posDesc == GX_INDEX8 && p < end) {
-        read_indexed_pos(*p++, c.fmt, pv.x, pv.y, pv.z);
+        decode_pos_cached(c, *p++, pv.x, pv.y, pv.z);
     } else if (c.posDesc == GX_DIRECT && p + c.posDirectSz <= end) {
         const auto& af = g_gx.vtxFmt[c.fmt][GX_VA_POS];
         const int comps = (af.cnt == GX_POS_XY) ? 2 : 3;
@@ -2071,9 +2269,9 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
     if (c.nrmDesc == GX_INDEX16 && p + 2 <= end) {
         if (c.doHemisphere) {
             float nx, ny, nz;
-            read_indexed_nrm(read_be16(p), c.fmt, nx, ny, nz);
-            const float ndotl = std::clamp(nx * 0.35f + ny * 0.80f + nz * 0.48f, -1.0f, 1.0f);
-            const uint32_t s8 = static_cast<uint32_t>((0.62f + 0.38f * std::max(0.0f, ndotl)) * 255.0f);
+            decode_nrm_cached(c, read_be16(p), nx, ny, nz);
+            const float ndotl = std::clamp(nx * 0.35f + ny * 0.80f + nz * 0.48f, 0.0f, 1.0f);
+            const uint32_t s8 = static_cast<uint32_t>((0.62f + 0.38f * ndotl) * 255.0f);
             pv.color = pack_abgr(
                 static_cast<u8>(((pv.color & 0xFFu) * s8) >> 8),
                 static_cast<u8>((((pv.color >> 8) & 0xFFu) * s8) >> 8),
@@ -2084,9 +2282,9 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
     } else if (c.nrmDesc == GX_INDEX8 && p < end) {
         if (c.doHemisphere) {
             float nx, ny, nz;
-            read_indexed_nrm(*p, c.fmt, nx, ny, nz);
-            const float ndotl = std::clamp(nx * 0.35f + ny * 0.80f + nz * 0.48f, -1.0f, 1.0f);
-            const uint32_t s8 = static_cast<uint32_t>((0.62f + 0.38f * std::max(0.0f, ndotl)) * 255.0f);
+            decode_nrm_cached(c, *p, nx, ny, nz);
+            const float ndotl = std::clamp(nx * 0.35f + ny * 0.80f + nz * 0.48f, 0.0f, 1.0f);
+            const uint32_t s8 = static_cast<uint32_t>((0.62f + 0.38f * ndotl) * 255.0f);
             pv.color = pack_abgr(
                 static_cast<u8>(((pv.color & 0xFFu) * s8) >> 8),
                 static_cast<u8>((((pv.color >> 8) & 0xFFu) * s8) >> 8),
@@ -2101,10 +2299,10 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
     // Colors
     if (c.clr0Desc != GX_NONE) {
         if (c.clr0Desc == GX_INDEX16 && p + 2 <= end) {
-            pv.color = transform_vertex_color(*c.tev, read_indexed_color(read_be16(p), c.fmt, GX_VA_CLR0), true);
+            pv.color = transform_vertex_color(*c.tev, decode_clr_cached(c, read_be16(p)), true);
             p += 2;
         } else if (c.clr0Desc == GX_INDEX8 && p < end) {
-            pv.color = transform_vertex_color(*c.tev, read_indexed_color(*p++, c.fmt, GX_VA_CLR0), true);
+            pv.color = transform_vertex_color(*c.tev, decode_clr_cached(c, *p++), true);
         } else if (c.clr0Desc == GX_DIRECT && p + c.clr0DirectSz <= end) {
             uint32_t raw = 0xFFFFFFFFu;
             if (c.clr0DirectSz == 4) raw = pack_abgr(p[0], p[1], p[2], p[3]);
@@ -2130,10 +2328,10 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
         const int tc = GX_VA_TEX0 + i;
         if (d == GX_INDEX16 && p + 2 <= end) {
             const u16 idx = read_be16(p); p += 2;
-            if (tc == c.targetTc) read_indexed_uv(idx, c.fmt, static_cast<GXAttr>(tc), pv.u, pv.v);
+            if (tc == c.targetTc) decode_uv_cached(c, idx, pv.u, pv.v);
         } else if (d == GX_INDEX8 && p < end) {
             const u8 idx = *p++;
-            if (tc == c.targetTc) read_indexed_uv(idx, c.fmt, static_cast<GXAttr>(tc), pv.u, pv.v);
+            if (tc == c.targetTc) decode_uv_cached(c, idx, pv.u, pv.v);
         } else if (d == GX_DIRECT && p + c.texDirectSz[i] <= end) {
             if (tc == c.targetTc) {
                 const auto& af = g_gx.vtxFmt[c.fmt][tc];
@@ -2155,6 +2353,170 @@ static inline void parse_dl_vertex_fast(const u8*& p, const u8* end, const DlVtx
             p += c.texDirectSz[i];
         }
     }
+}
+
+// --- Compiled Static J3D Display-List Vertex Cache (zero-parse GE DMA on hit!) ---
+struct CompiledDlEntry {
+    const u8* dlPtr = nullptr;
+    const void* posBase = nullptr;
+    const void* uvBase = nullptr;
+    uint32_t sentDl0 = 0;
+    uint32_t sentDlEnd = 0;
+    uint32_t sentPos0 = 0;
+    uint32_t sentPos1 = 0;
+    uint32_t defaultClr = 0;
+    uint32_t stateHash = 0;
+    u16 vertCount = 0;
+    u8 guPrim = 0;
+    u8 vtxFmt = 0;
+    uint32_t lastUsedFrame = 0;
+    uint32_t byteSize = 0;
+    PspVertex* verts = nullptr;
+};
+
+constexpr size_t kMaxCompiledDlEntries = 640;
+constexpr uint32_t kMaxCompiledDlBytes = 2u * 1024u * 1024u; // Strict 2 MiB aligned cache cap
+uint32_t g_compiledDlBytesUsed = 0;
+std::unordered_map<uint64_t, CompiledDlEntry> g_compiledDlCache;
+
+static inline uint32_t compute_dl_state_hash(const DlVtxCache& c, const TevEvalResult& tev) {
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint32_t v) { h ^= v; h *= 16777619u; };
+    mix(static_cast<uint32_t>(c.posDesc) | (static_cast<uint32_t>(c.nrmDesc) << 4) |
+        (static_cast<uint32_t>(c.clr0Desc) << 8) | (static_cast<uint32_t>(c.targetTc) << 12) |
+        (c.doHemisphere ? (1u << 20) : 0u));
+    mix(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(c.posBase)));
+    mix(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(c.uvBase)));
+    mix(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(c.clr0Base)));
+    mix(c.posStride | (c.uvStride << 8) | (static_cast<uint32_t>(c.posType) << 16) |
+        (static_cast<uint32_t>(c.uvType) << 20));
+    if (c.clr0Desc != GX_NONE) {
+        mix(pack_gx_color(tev.lowRgb) ^ (pack_gx_color(tev.highRgb) * 31u) ^
+            (static_cast<uint32_t>(tev.mulAlpha) << 24) ^
+            (tev.isIdentityMod ? 1u : 0u) ^ (tev.usesRasC ? 2u : 0u) ^ (tev.usesRasA ? 4u : 0u));
+    }
+    return h;
+}
+
+static bool evict_lru_compiled_dl() {
+    uint64_t oldestKey = 0;
+    uint32_t oldestFrame = 0xFFFFFFFFu;
+    for (const auto& kv : g_compiledDlCache) {
+        if (kv.second.lastUsedFrame < oldestFrame) {
+            oldestFrame = kv.second.lastUsedFrame;
+            oldestKey = kv.first;
+        }
+    }
+    if (oldestKey == 0) return false;
+    auto it = g_compiledDlCache.find(oldestKey);
+    if (it == g_compiledDlCache.end()) return false;
+    if (it->second.lastUsedFrame == g_stats.frameIndex) {
+        flush_ge_list_midframe();
+    }
+    if (it->second.verts) {
+        g_compiledDlBytesUsed = (g_compiledDlBytesUsed >= it->second.byteSize)
+                                    ? (g_compiledDlBytesUsed - it->second.byteSize)
+                                    : 0u;
+        std::free(it->second.verts);
+    }
+    g_compiledDlCache.erase(it);
+    return true;
+}
+
+static PspVertex* lookup_or_compile_static_dl(const u8*& p, const u8* end, size_t payloadBytes,
+                                              u16 vcount, u8 guPrim, GXVtxFmt fmt,
+                                              const DlVtxCache& c, const TevEvalResult& tev,
+                                              u16& outVerts) {
+    if (payloadBytes < 4 || p + payloadBytes > end) return nullptr;
+    uint32_t sentDl0 = 0, sentDlEnd = 0, sentPos0 = 0, sentPos1 = 0;
+    std::memcpy(&sentDl0, p, 4);
+    std::memcpy(&sentDlEnd, p + payloadBytes - 4, 4);
+    if (c.posBase) {
+        std::memcpy(&sentPos0, c.posBase, 4);
+        if (c.posStride >= 8) std::memcpy(&sentPos1, c.posBase + 4, 4);
+    }
+    const uint32_t stateHash = compute_dl_state_hash(c, tev);
+    const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) << 32) ^
+                         (static_cast<uint64_t>(stateHash) * 0x9E3779B185EBCA87ULL) ^
+                         (static_cast<uint64_t>(c.defaultClr) << 16) ^
+                         (static_cast<uint64_t>(vcount) << 4) ^
+                         static_cast<uint64_t>(guPrim);
+
+    auto it = g_compiledDlCache.find(key);
+    if (it != g_compiledDlCache.end()) {
+        auto& e = it->second;
+        if (e.dlPtr == p && e.posBase == c.posBase && e.uvBase == c.uvBase &&
+            e.sentDl0 == sentDl0 && e.sentDlEnd == sentDlEnd &&
+            e.sentPos0 == sentPos0 && e.sentPos1 == sentPos1 &&
+            e.defaultClr == c.defaultClr && e.stateHash == stateHash &&
+            e.vertCount == vcount && e.guPrim == guPrim && e.vtxFmt == static_cast<u8>(fmt)) {
+            e.lastUsedFrame = g_stats.frameIndex;
+            p += payloadBytes;
+            outVerts = e.vertCount;
+            return e.verts;
+        }
+        // Hash collision or mutated JKRHeap buffer: replace cleanly
+        if (e.lastUsedFrame == g_stats.frameIndex) {
+            flush_ge_list_midframe();
+        }
+        if (e.verts) {
+            g_compiledDlBytesUsed = (g_compiledDlBytesUsed >= e.byteSize)
+                                        ? (g_compiledDlBytesUsed - e.byteSize)
+                                        : 0u;
+            std::free(e.verts);
+        }
+        g_compiledDlCache.erase(it);
+    }
+
+    const uint32_t byteSize = static_cast<uint32_t>(vcount) * static_cast<uint32_t>(sizeof(PspVertex));
+    if (byteSize > (kMaxCompiledDlBytes / 4u)) {
+        return nullptr;
+    }
+    int tries = 0;
+    while ((g_compiledDlCache.size() >= kMaxCompiledDlEntries ||
+            g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes) &&
+           tries++ < 32) {
+        if (!evict_lru_compiled_dl()) break;
+    }
+    if (g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes) {
+        return nullptr;
+    }
+    auto* verts = static_cast<PspVertex*>(memalign(16, byteSize));
+    if (!verts) {
+        return nullptr;
+    }
+
+    const u8* dlStart = p;
+    u16 parsed = 0;
+    for (; parsed < vcount && p < end; ++parsed) {
+        parse_dl_vertex_fast(p, end, c, verts[parsed]);
+    }
+    if (parsed == 0) {
+        std::free(verts);
+        return nullptr;
+    }
+    DCFlushRange(verts, static_cast<int>(parsed * sizeof(PspVertex)));
+    g_compiledDlBytesUsed += byteSize;
+
+    CompiledDlEntry entry{};
+    entry.dlPtr = dlStart;
+    entry.posBase = c.posBase;
+    entry.uvBase = c.uvBase;
+    entry.sentDl0 = sentDl0;
+    entry.sentDlEnd = sentDlEnd;
+    entry.sentPos0 = sentPos0;
+    entry.sentPos1 = sentPos1;
+    entry.defaultClr = c.defaultClr;
+    entry.stateHash = stateHash;
+    entry.vertCount = parsed;
+    entry.guPrim = guPrim;
+    entry.vtxFmt = static_cast<u8>(fmt);
+    entry.lastUsedFrame = g_stats.frameIndex;
+    entry.byteSize = byteSize;
+    entry.verts = verts;
+    g_compiledDlCache.emplace(key, entry);
+    outVerts = parsed;
+    return verts;
 }
 
 // Compute exact byte stride of one vertex in a GX display list (for fast zero-decode skipping)
@@ -2209,6 +2571,9 @@ void tp_psp_gx_begin_frame(void) {
     sceGuClearColor(g_gx.clearColorAbgr);
     sceGuClearDepth(65535);
     sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    ScePspFMatrix4 pId{};
+    gumLoadIdentity(&pId);
+    sceGuSetMatrix(GU_VIEW, &pId);
     g_guCache.valid = false;
     g_gx.frameActive = true;
 }
@@ -2297,6 +2662,8 @@ GXFifoObj* GXInit(void* base, u32 size) {
         }
         std::memset(g_gx.projMtx, 0, sizeof(Mtx44));
         g_gx.projMtx[0][0] = g_gx.projMtx[1][1] = g_gx.projMtx[2][2] = g_gx.projMtx[3][3] = 1.0f;
+        gx_mtx44_to_psp(g_gx.projMtx, &g_gx.pspProjMtx);
+        ++g_gx.projEpoch;
         for (int i = 0; i < 16; ++i) {
             g_gx.tevOp[i] = GX_MODULATE;
             g_gx.tevTexMap[i] = GX_TEXMAP_NULL;
@@ -2608,6 +2975,8 @@ void GXCmd1u64(const u64 x) {
 void GXSetProjection(const void* mtx, GXProjectionType type) {
     if (mtx) std::memcpy(g_gx.projMtx, mtx, sizeof(Mtx44));
     g_gx.projType = type;
+    gx_mtx44_to_psp(g_gx.projMtx, &g_gx.pspProjMtx);
+    ++g_gx.projEpoch;
 }
 
 void GXSetProjectionv(const f32* p) {
@@ -2625,12 +2994,15 @@ void GXSetProjectionv(const f32* p) {
         g_gx.projMtx[2][2] = p[5]; g_gx.projMtx[2][3] = p[6];
         g_gx.projMtx[3][3] = 1.0f;
     }
+    gx_mtx44_to_psp(g_gx.projMtx, &g_gx.pspProjMtx);
+    ++g_gx.projEpoch;
 }
 
 void GXLoadPosMtxImm(const void* mtx, u32 id) {
     if (!mtx) return;
     const u32 slot = (id / 3u) % 10u;
     std::memcpy(g_gx.posMtx[slot], mtx, sizeof(Mtx));
+    ++g_gx.posMtxEpoch[slot];
 }
 
 void GXLoadNrmMtxImm(const void* mtx, u32 id) {
@@ -3019,6 +3391,32 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
             }
 
             if (guPrim >= 0 && vcount <= 8192u) {
+                if (g_gx.cullMode == GX_CULL_ALL) {
+                    p = (p + payloadBytes <= end) ? (p + payloadBytes) : end;
+                    continue;
+                }
+                // Fast path #1: Compiled Static J3D Vertex Buffer Cache (zero CPU decode + zero GE copy!)
+                // Compile/lookup BEFORE apply_gu_pipeline_state so any LRU flush_ge_list_midframe()
+                // never clobbers the bound texture/blend/matrix state for this draw!
+                if (!perVertMtx && vcount >= 6u && vcount <= 4096u) {
+                    g_gx.activeUvAttr = static_cast<GXAttr>(GX_VA_TEX0 + (texCoordIdx & 7));
+                    const DlVtxCache vcache = build_dl_vtx_cache(fmt, tev, defaultClr, false);
+                    u16 compiledCount = 0;
+                    if (PspVertex* cachedVerts = lookup_or_compile_static_dl(
+                            p, end, payloadBytes, vcount, static_cast<u8>(guPrim), fmt, vcache, tev, compiledCount)) {
+                        ensure_ge_list_space(2048u);
+                        if (apply_gu_pipeline_state(false, mapIdx, texCoordIdx, tev, envClr)) {
+                            sceGuDrawArray(guPrim,
+                                           GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
+                                           static_cast<int>(compiledCount), nullptr, cachedVerts);
+                            ++g_stats.drawCalls;
+                            g_stats.vertices += compiledCount;
+                        }
+                        continue;
+                    }
+                }
+
+                // Fast path #2: Direct-to-GE zero-copy streaming (skinned / tiny / huge batches)
                 const size_t vtxBytes = static_cast<size_t>(vcount) * sizeof(PspVertex);
                 ensure_ge_list_space(vtxBytes + 2048u);
                 if (!apply_gu_pipeline_state(perVertMtx, mapIdx, texCoordIdx, tev, envClr)) {

@@ -314,6 +314,38 @@ index c47cd17..5002a2c 100644
  
                  if (!open) {
                      if (kusaTex) {
+diff --git a/src/d/d_drawlist.cpp b/src/d/d_drawlist.cpp
+index d50c050..8ea73b8 100644
+--- a/src/d/d_drawlist.cpp
++++ b/src/d/d_drawlist.cpp
+@@ -1564,6 +1564,13 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+         {0, 0, 0, 255},
+     };
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP has no GameCube EFB-to-texture shadow map readback; skip redundant offscreen
++    // shadow-caster J3D re-renders (simple contact blob shadows remain enabled!).
++    (void)param_0;
++    return;
++#endif
++
+ 
+     GXCallDisplayList(l_matDL, 0x60);
+     GXSetZMode(GX_DISABLE, GX_LEQUAL, GX_DISABLE);
+@@ -1702,6 +1709,13 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
+ 
+ int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, cXyz* param_4,
+                                        f32 param_5, f32 param_6, dKy_tevstr_c* param_7) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Avoid expensive per-actor BgS collision shadow polygon queries (`ShdwDraw`) for
++    // EFB-copy real-time shadows that cannot read back EFB on PSP hardware.
++    (void)param_1; (void)param_2; (void)param_3; (void)param_4;
++    (void)param_5; (void)param_6; (void)param_7;
++    return 0;
++#endif
+     static Mtx mtx_adj = {
+         {0.5f, 0.0f, 0.0f, 0.5f},
+         {0.0f, -0.5f, 0.0f, 0.5f},
 diff --git a/src/d/d_msg_out_font.cpp b/src/d/d_msg_out_font.cpp
 index 9cab28a..07bb7d1 100644
 --- a/src/d/d_msg_out_font.cpp
@@ -426,7 +458,7 @@ index 67b9ac9..91297a3 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..e2d95da 100644
+index 92bfb74..c2d4f70 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -646,11 +678,15 @@ index 92bfb74..e2d95da 100644
      }
  
      channel.mAramStreamPosition = channel.mWaveAramAddress + ConvertSamplesToDataLength(channel, channel.mSamplePosition);
-@@ -391,6 +445,60 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+@@ -391,6 +445,64 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
   * Adapts IIR biquad filter coeffs for fs = 32kHz -> 48kHz, Hz-preserving.
   */
  static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
 +#if defined(TARGET_PSP) || defined(__PSP__)
++    // At native 32 kHz on Sony PSP, GameCube biquad coefficients apply directly with zero remapping!
++    if constexpr (SampleRate == 32000) {
++        return {b1, b2, a1, a2};
++    }
 +    // Sony PSP Allegrex has NO hardware double-precision FPU: evaluate strictly in
 +    // single-precision float (`f32`) to avoid expensive software `f64` math per voice!
 +    constexpr f32 kOldRate = 32000.0f;
@@ -707,7 +743,7 @@ index 92bfb74..e2d95da 100644
      using cplx = std::complex<f64>;
  
      constexpr auto kOldRate = 32000.0;
-@@ -446,6 +554,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
+@@ -446,6 +558,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
      f64 K = (hOldRef / shapeNewRef).real();
  
      return {float(K), float(-K * z0n), float(a1n), float(a2n)};
@@ -715,7 +751,7 @@ index 92bfb74..e2d95da 100644
  }
  
  /**
-@@ -460,11 +569,19 @@ static void RenderChannel(
+@@ -460,11 +573,19 @@ static void RenderChannel(
          ResetChannel(channel, aux);
      }
  
@@ -736,7 +772,7 @@ index 92bfb74..e2d95da 100644
  
      FillDecodeBuf(channel, aux, needed);
  
-@@ -531,11 +648,12 @@ static void RenderChannel(
+@@ -531,11 +652,12 @@ static void RenderChannel(
  
      // move any remaining samples in the decode buf to the beginning
      int remainingDecodeBuf = aux.decodeBufCount - srcIdx;
@@ -752,7 +788,7 @@ index 92bfb74..e2d95da 100644
  }
  
  struct VolumeValue {
-@@ -817,8 +935,107 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -817,8 +939,107 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
  
      GenerateEvolvingHarmonic();
  
@@ -764,10 +800,10 @@ index 92bfb74..e2d95da 100644
  
 +#if defined(TARGET_PSP) || defined(__PSP__)
 +    // Sony PSP fast stereo path: avoid zeroing 8-channel OutputSubframe (2.5 KiB/voice),
-+    // skip silent non-streaming voices before ADPCM decode, and cap active voices to 24
++    // skip silent non-streaming voices before ADPCM decode, and cap active voices to 20
 +    // so Allegrex keeps >= 90% CPU headroom for 3D gameplay & GE command generation.
 +    int activeRendered = 0;
-+    constexpr int kPspMaxActiveVoices = 24;
++    constexpr int kPspMaxActiveVoices = 20;
 +    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
 +        auto& voice = voices[i];
 +        auto& aux = ChannelAux[i];
@@ -860,7 +896,7 @@ index 92bfb74..e2d95da 100644
      DspSubframe reverbInputL = {};
      DspSubframe reverbInputR = {};
      bool anyReverbInput = false;
-@@ -847,7 +1064,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -847,7 +1068,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
          if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
              RenderOscChannel(voice, aux, monoBuf);
          } else {
@@ -872,7 +908,7 @@ index 92bfb74..e2d95da 100644
              RenderChannel(voice, aux, monoBuf);
          }
  
-@@ -944,6 +1164,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -944,6 +1168,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
              subframe.channels[1][j] += r * HrtfGain;
          }
      }
@@ -880,6 +916,24 @@ index 92bfb74..e2d95da 100644
  
      for (int i = 0; i < OutChannelCount; i++) {
          auto& channel = subframe.channels[i];
+diff --git a/src/dusk/audio/DuskDsp.hpp b/src/dusk/audio/DuskDsp.hpp
+index ef1eb98..46513e3 100644
+--- a/src/dusk/audio/DuskDsp.hpp
++++ b/src/dusk/audio/DuskDsp.hpp
+@@ -10,7 +10,13 @@
+ #include <cassert>
+ 
+ namespace dusk::audio {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Native GameCube hardware DSP rate (32 kHz): eliminates 32->48 kHz resampling & biquad remapping
++    // while Sony PSP sceAudioSRC hardware resamples 32 kHz -> 44.1 kHz in silicon for free!
++    constexpr int SampleRate = 32000;
++#else
+     constexpr int SampleRate = 48000;
++#endif
+ 
+     enum class OutputChannel : u8 {
+         // same as SDL channel layout for 7.1
 diff --git a/src/dusk/config_var.hpp b/src/dusk/config_var.hpp
 index c4d3ac1..e4138f0 100644
 --- a/src/dusk/config_var.hpp
@@ -957,6 +1011,67 @@ index 9be3b5d..8220817 100644
              const int audioMemSize = 0xA00000;
  #else
              const int audioMemSize = 0xB00000;
+diff --git a/src/m_Do/m_Do_graphic.cpp b/src/m_Do/m_Do_graphic.cpp
+index 6bc98b2..78df340 100644
+--- a/src/m_Do/m_Do_graphic.cpp
++++ b/src/m_Do/m_Do_graphic.cpp
+@@ -2449,6 +2449,7 @@ int mDoGph_Painter() {
+                 fapGm_HIO_c::startCpuTimer();
+                 #endif
+ 
++                #if !defined(TARGET_PSP) && !defined(__PSP__)
+                 GX_DEBUG_GROUP(motionBlure, &camera_p->view);
+ 
+                 #if DEBUG
+@@ -2460,6 +2461,9 @@ int mDoGph_Painter() {
+ 
+                 GX_DEBUG_GROUP(drawDepth2, &camera_p->view, view_port, dComIfGp_getCameraZoomForcus(camera_id));
+                 GXInvalidateTexAll();
++                #else
++                g_env_light.is_blure = 0;
++                #endif
+                 GXSetClipMode(GX_CLIP_ENABLE);
+ 
+                 #if DEBUG
+@@ -2542,7 +2546,9 @@ int mDoGph_Painter() {
+                 fapGm_HIO_c::startCpuTimer();
+                 #endif
+ 
++                #if !defined(TARGET_PSP) && !defined(__PSP__)
+                 retry_captue_frame(&camera_p->view, view_port, dComIfGp_getCameraZoomForcus(camera_id));
++                #endif
+ 
+                 #if DEBUG
+                 // "Frame Buffer capture 2nd time (Rendering)"
+@@ -2576,10 +2582,12 @@ int mDoGph_Painter() {
+ 
+                 GX_DEBUG_GROUP(dComIfGd_drawIndScreen);
+ 
++                #if !defined(TARGET_PSP) && !defined(__PSP__)
+                 if (strcmp(dComIfGp_getStartStageName(), "F_SP124") == 0) {
+                     retry_captue_frame(&camera_p->view, view_port,
+                                        dComIfGp_getCameraZoomForcus(camera_id));
+                 }
++                #endif
+ 
+                 GXSetViewport(0.0f, 0.0f, FB_WIDTH, FB_HEIGHT, 0.0f, 1.0f);
+ 
+@@ -2612,6 +2620,7 @@ int mDoGph_Painter() {
+ 
+                 j3dSys.reinitGX();
+ 
++                #if !defined(TARGET_PSP) && !defined(__PSP__)
+                 if ((g_env_light.camera_water_in_status || !strcmp(dComIfGp_getStartStageName(), "D_MN08")))
+                 {
+                     u8 enable = mDoGph_gInf_c::getBloom()->getEnable();
+@@ -2632,6 +2641,7 @@ int mDoGph_Painter() {
+                 GX_DEBUG_GROUP(mDoGph_gInf_c::getBloom()->draw);
+                 j3dSys.setViewMtx(camera_p->view.viewMtx);
+                 GXSetProjection(camera_p->view.projMtx, GX_PERSPECTIVE);
++                #endif
+ 
+                 #if DEBUG
+                 if (g_kankyoHIO.navy.field_0x30d != 0 && dKy_darkworld_check() == TRUE) {
 diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
 index 3d0acca..7d13e2f 100644
 --- a/src/m_Do/m_Do_machine.cpp
