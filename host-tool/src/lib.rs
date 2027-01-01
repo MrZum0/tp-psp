@@ -261,25 +261,16 @@ where
             let can_rewrite_payload = !was_yaz0 || (decompress_yaz0 && unpacked_opt.is_some());
             let inspect_slice: &[u8] = unpacked_opt.as_deref().unwrap_or(&bytes);
             let mut rewritten_payload: Option<Vec<u8>> = None;
+            // Preserve the Title Screen logo archive verbatim so the hero logo stays full-res.
+            let is_title_archive = lower.contains("/title/")
+                || lower.ends_with("/title.arc")
+                || lower.ends_with("/titlepal.arc")
+                || lower.contains("titlelogo");
 
             if rarc::is_rarc(inspect_slice) {
-                if let Ok(rarc_files) = rarc::parse_rarc(inspect_slice) {
-                    for rf in rarc_files {
-                        let rname = rf.file_name.to_ascii_lowercase();
-                        if rname.ends_with(".bti") {
-                            if let Some(conv) = maybe_replace_button_bti(&rf.file_name, rf.data, max_tex) {
-                                textures.push((conv, true));
-                            } else if let Some(conv) = parse_and_convert_bti(rf.data, max_tex) {
-                                textures.push((conv, false));
-                            }
-                        } else if rname.ends_with(".bmd") || rname.ends_with(".bdl") {
-                            for conv in extract_and_convert_bmd_textures(rf.data, world_max_tex) {
-                                textures.push((conv, false));
-                            }
-                        }
-                    }
-                }
-                if can_rewrite_payload {
+                // Optimize embedded .bmd/.bdl models FIRST so that any downscaled TEX1
+                // entries produce the exact runtime gx_hash when extracted to TPTX below.
+                if can_rewrite_payload && !is_title_archive {
                     if let Some((repacked, _cnt)) = rarc::rewrite_rarc_files(inspect_slice, |name, data| {
                         let rn = name.to_ascii_lowercase();
                         if rn.ends_with(".bmd") || rn.ends_with(".bdl") {
@@ -296,6 +287,24 @@ where
                         rewritten_payload = Some(repacked);
                     }
                 }
+                let tex_src = rewritten_payload.as_deref().unwrap_or(inspect_slice);
+                if let Ok(rarc_files) = rarc::parse_rarc(tex_src) {
+                    for rf in rarc_files {
+                        let rname = rf.file_name.to_ascii_lowercase();
+                        if rname.ends_with(".bti") {
+                            if let Some(conv) = maybe_replace_button_bti(&rf.file_name, rf.data, max_tex) {
+                                textures.push((conv, true));
+                            } else if let Some(conv) = parse_and_convert_bti(rf.data, max_tex) {
+                                textures.push((conv, false));
+                            }
+                        } else if rname.ends_with(".bmd") || rname.ends_with(".bdl") {
+                            let bmd_tex_cap = if is_title_archive { max_tex } else { world_max_tex };
+                            for conv in extract_and_convert_bmd_textures(rf.data, bmd_tex_cap) {
+                                textures.push((conv, false));
+                            }
+                        }
+                    }
+                }
             } else if lower.ends_with(".bti") {
                 if let Some(conv) = maybe_replace_button_bti(&entry.path, inspect_slice, max_tex) {
                     textures.push((conv, true));
@@ -303,10 +312,7 @@ where
                     textures.push((conv, false));
                 }
             } else if lower.ends_with(".bmd") || lower.ends_with(".bdl") {
-                for conv in extract_and_convert_bmd_textures(inspect_slice, world_max_tex) {
-                    textures.push((conv, false));
-                }
-                if can_rewrite_payload {
+                if can_rewrite_payload && !is_title_archive {
                     if let Some((opt, st)) = bmd_opt::optimize_bmd_bdl(inspect_slice, model_opt) {
                         models_optimized += 1;
                         tris_before += st.orig_tris;
@@ -314,6 +320,11 @@ where
                         model_bytes_saved += st.orig_bytes.saturating_sub(st.new_bytes) as u64;
                         rewritten_payload = Some(opt);
                     }
+                }
+                let tex_src = rewritten_payload.as_deref().unwrap_or(inspect_slice);
+                let bmd_tex_cap = if is_title_archive { max_tex } else { world_max_tex };
+                for conv in extract_and_convert_bmd_textures(tex_src, bmd_tex_cap) {
+                    textures.push((conv, false));
                 }
             } else if lower.ends_with(".ast") {
                 ast = parse_ast_header(&entry.path, inspect_slice);

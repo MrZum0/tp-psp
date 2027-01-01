@@ -15,12 +15,16 @@
 //! Because all collapsed vertices reference existing `VTX1` entries, `VTX1`, `EVP1`, `DRW1`,
 //! `JNT1`, `MAT3`, `MDL3`, and all skeletal/morph/BVA animations remain 100% intact.
 
-use crate::gx_tex::gx_tex_byte_size;
+use crate::gx_tex::{
+    GX_TF_I8, GX_TF_IA8, GX_TF_RGB565, GX_TF_RGB5A3, GX_TF_RGBA8, decode_gx_to_rgba,
+    encode_rgba_to_gx, gx_tex_byte_size, resample_rgba_hq,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ModelOptProfile {
     pub strip_tex1_mipmaps: bool,
+    pub max_tex1_dim: u16,
     pub target_static_ratio: f32,
     pub target_skinned_ratio: f32,
     pub min_tris_static: usize,
@@ -28,28 +32,35 @@ pub struct ModelOptProfile {
 }
 
 impl ModelOptProfile {
+    /// Tuned specifically for Sony PSP's 480x272 screen and 64 MiB RAM:
+    /// - ~52% triangle reduction on static world/prop meshes (>=32 tris)
+    /// - ~42% triangle reduction on skinned character/NPC meshes (>=80 tris)
+    /// - Strips mipmaps + downscales oversized non-MDL3 embedded TEX1 textures to <=128px
     pub const SLIM_64MB: Self = Self {
         strip_tex1_mipmaps: true,
-        target_static_ratio: 0.70,
-        target_skinned_ratio: 0.80,
-        min_tris_static: 72,
-        min_tris_skinned: 220,
+        max_tex1_dim: 128,
+        target_static_ratio: 0.48,
+        target_skinned_ratio: 0.58,
+        min_tris_static: 32,
+        min_tris_skinned: 80,
     };
 
     pub const FAT_32MB: Self = Self {
         strip_tex1_mipmaps: true,
-        target_static_ratio: 0.55,
-        target_skinned_ratio: 0.68,
-        min_tris_static: 48,
-        min_tris_skinned: 140,
+        max_tex1_dim: 64,
+        target_static_ratio: 0.38,
+        target_skinned_ratio: 0.48,
+        min_tris_static: 24,
+        min_tris_skinned: 64,
     };
 
     pub const HIGH_QUALITY: Self = Self {
         strip_tex1_mipmaps: true,
-        target_static_ratio: 1.0,
-        target_skinned_ratio: 1.0,
-        min_tris_static: usize::MAX,
-        min_tris_skinned: usize::MAX,
+        max_tex1_dim: 256,
+        target_static_ratio: 0.85,
+        target_skinned_ratio: 0.90,
+        min_tris_static: 120,
+        min_tris_skinned: 300,
     };
 }
 
@@ -122,6 +133,9 @@ pub fn optimize_bmd_bdl(data: &[u8], profile: ModelOptProfile) -> Option<(Vec<u8
         .iter()
         .find(|(t, _)| *t == b"VTX1")
         .and_then(|(_, c)| parse_vtx1_positions(c));
+    // Pre-compiled BDL files contain an MDL3 chunk with hardcoded GX BP SetTexImgAttr
+    // dimensions/formats, so only downscale embedded TEX1 dimensions on non-MDL3 BMDs.
+    let has_mdl3 = chunks.iter().any(|(t, _)| *t == b"MDL3");
 
     let mut out = Vec::with_capacity(data.len());
     out.extend_from_slice(&data[0..0x20]);
@@ -135,7 +149,9 @@ pub fn optimize_bmd_bdl(data: &[u8], profile: ModelOptProfile) -> Option<(Vec<u8
 
     for (tag, chunk) in chunks {
         if tag == b"TEX1" && profile.strip_tex1_mipmaps {
-            if let Some((new_tex1, stripped)) = optimize_tex1_chunk(chunk) {
+            if let Some((new_tex1, stripped)) =
+                optimize_tex1_chunk(chunk, profile.max_tex1_dim, !has_mdl3)
+            {
                 if new_tex1.len() < chunk.len() {
                     out.extend_from_slice(&new_tex1);
                     stats.mipmaps_stripped += stripped;
@@ -178,7 +194,11 @@ pub fn optimize_bmd_bdl(data: &[u8], profile: ModelOptProfile) -> Option<(Vec<u8
 // Pass 1: TEX1 Embedded Mipmap & Duplicate Texel Stripping
 // ---------------------------------------------------------------------------
 
-fn optimize_tex1_chunk(chunk: &[u8]) -> Option<(Vec<u8>, usize)> {
+fn optimize_tex1_chunk(
+    chunk: &[u8],
+    max_tex1_dim: u16,
+    allow_downscale: bool,
+) -> Option<(Vec<u8>, usize)> {
     if chunk.len() < 0x20 || &chunk[0..4] != b"TEX1" {
         return None;
     }
@@ -201,7 +221,7 @@ fn optimize_tex1_chunk(chunk: &[u8]) -> Option<(Vec<u8>, usize)> {
 
     struct TexItem<'a> {
         hdr: [u8; 32],
-        texels: &'a [u8],
+        texels: std::borrow::Cow<'a, [u8]>,
         tlut: &'a [u8],
     }
 
@@ -230,7 +250,7 @@ fn optimize_tex1_chunk(chunk: &[u8]) -> Option<(Vec<u8>, usize)> {
         if img_abs + lvl0_sz > chunk.len() {
             return None;
         }
-        let texels = &chunk[img_abs..img_abs + lvl0_sz];
+        let raw_texels = &chunk[img_abs..img_abs + lvl0_sz];
 
         let tlut = if pal_enabled && pal_count > 0 {
             let pal_abs = h_off.checked_add(pal_rel)?;
@@ -253,6 +273,55 @@ fn optimize_tex1_chunk(chunk: &[u8]) -> Option<(Vec<u8>, usize)> {
                 hdr[0x14] = 1;
             }
         }
+
+        // For non-MDL3 BMDs, downscale oversized uncompressed/16-bit/32-bit TEX1 textures
+        // in-place (converting RGBA8 -> RGB5A3 for 2x extra ArchiveHeap RAM savings!).
+        let can_shrink_fmt = matches!(
+            fmt,
+            GX_TF_I8 | GX_TF_IA8 | GX_TF_RGB565 | GX_TF_RGB5A3 | GX_TF_RGBA8
+        );
+        let texels = if allow_downscale
+            && !pal_enabled
+            && can_shrink_fmt
+            && max_tex1_dim >= 16
+            && (w > max_tex1_dim || h > max_tex1_dim)
+        {
+            let mut nw = w;
+            let mut nh = h;
+            while (nw > max_tex1_dim || nh > max_tex1_dim) && (nw >= 16 || nh >= 16) {
+                if nw >= 16 {
+                    nw /= 2;
+                }
+                if nh >= 16 {
+                    nh /= 2;
+                }
+            }
+            let new_fmt = if fmt == GX_TF_RGBA8 {
+                GX_TF_RGB5A3
+            } else {
+                fmt
+            };
+            let tile_w = if new_fmt == GX_TF_I8 { 8u16 } else { 4u16 };
+            nw = ((nw + tile_w - 1) / tile_w * tile_w).max(8);
+            nh = ((nh + 3) / 4 * 4).max(8);
+            let rgba = decode_gx_to_rgba(raw_texels, w, h, fmt, &[], 0);
+            let down = resample_rgba_hq(&rgba, w as usize, h as usize, nw as usize, nh as usize);
+            if let Some(reenc) = encode_rgba_to_gx(&down, nw, nh, new_fmt) {
+                if reenc.len() < raw_texels.len() {
+                    hdr[0] = new_fmt;
+                    hdr[2..4].copy_from_slice(&nw.to_be_bytes());
+                    hdr[4..6].copy_from_slice(&nh.to_be_bytes());
+                    std::borrow::Cow::Owned(reenc)
+                } else {
+                    std::borrow::Cow::Borrowed(raw_texels)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(raw_texels)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(raw_texels)
+        };
+
         items.push(TexItem { hdr, texels, tlut });
     }
 
@@ -271,15 +340,16 @@ fn optimize_tex1_chunk(chunk: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut pal_abs_offs = Vec::with_capacity(tex_count);
 
     for item in &items {
-        let img_off = if let Some(&existing) = texel_map.get(item.texels) {
+        let t_slice: &[u8] = &item.texels;
+        let img_off = if let Some(&existing) = texel_map.get(t_slice) {
             existing
         } else {
             while (blob.len() & 31) != 0 {
                 blob.push(0);
             }
             let abs = data_base + blob.len();
-            blob.extend_from_slice(item.texels);
-            texel_map.insert(item.texels, abs);
+            blob.extend_from_slice(t_slice);
+            texel_map.insert(t_slice, abs);
             abs
         };
         img_abs_offs.push(img_off);
@@ -655,6 +725,7 @@ fn simplify_mesh(
     layout: &VtxLayout,
     positions: &[[f32; 3]],
     target_ratio: f32,
+    is_skinned: bool,
 ) -> Vec<[u32; 3]> {
     let nv = decoded.unique_verts.len();
     let mut vpos = Vec::with_capacity(nv);
@@ -709,9 +780,14 @@ fn simplify_mesh(
     if diag_sq <= 1e-8 {
         return tris;
     }
-    // Cap collapsed edge length at <= 130 world units so large stage floor/cliff quads
-    // never merge into giant triangles that overflow Sony PSP GE's 12-bit guard band!
-    let max_edge_sq = (diag_sq * (0.14 * 0.14)).min(130.0 * 130.0);
+    // Cap collapsed edge length at <= 115 world units so large stage floor/cliff quads
+    // never merge into giant triangles that overflow Sony PSP GE's 12-bit guard band
+    // or trigger runtime subdivision overhead (runtime subdiv threshold is 145 units).
+    let max_edge_sq = (diag_sq * (0.16 * 0.16)).min(115.0 * 115.0);
+    // Edges shorter than 1.2% of mesh diagonal are sub-pixel on PSP's 480x272 screen:
+    // prioritize collapsing micro-detail slivers first before larger structural edges.
+    let micro_edge_sq = diag_sq * (0.012 * 0.012);
+    let min_ndot = if is_skinned { 0.62 } else { 0.52 };
 
     // Count undirected position-edge incidence to lock open boundaries & seams
     let mut edge_use: HashMap<(usize, usize), u32> = HashMap::with_capacity(tris.len() * 2);
@@ -787,10 +863,13 @@ fn simplify_mesh(
             continue;
         }
         let ndot = vec_dot(vnorm[ui], vnorm[vi]).clamp(-1.0, 1.0);
-        if ndot < 0.72 {
+        if ndot < min_ndot {
             continue; // Preserve crisp creases & silhouettes
         }
-        let cost = l2 * (1.0 + 4.0 * (1.0 - ndot));
+        let mut cost = l2 * (1.0 + 3.5 * (1.0 - ndot));
+        if l2 < micro_edge_sq {
+            cost *= 0.25;
+        }
         scored.push((cost, u, v));
     }
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -854,7 +933,7 @@ fn simplify_mesh(
             }
             if let Some(old_n) = tri_normals[ti] {
                 match tri_normal(vpos[na as usize], vpos[nb as usize], vpos[nc as usize]) {
-                    Some(new_n) if vec_dot(old_n, new_n) >= 0.30 => {}
+                    Some(new_n) if vec_dot(old_n, new_n) >= 0.35 => {}
                     _ => {
                         safe = false;
                         break;
@@ -1137,19 +1216,25 @@ fn optimize_shp1_chunk(
             continue;
         }
 
-        let (min_tris, target_ratio) = if job.is_skinned || layout.pn_mtx_off.is_some() {
+        let skinned = job.is_skinned || layout.pn_mtx_off.is_some();
+        let (min_tris, target_ratio) = if skinned {
             (profile.min_tris_skinned, profile.target_skinned_ratio)
         } else {
             (profile.min_tris_static, profile.target_static_ratio)
         };
 
         let ratio = if orig_tris >= min_tris { target_ratio } else { 1.0 };
-        let new_tris = simplify_mesh(&decoded, &layout, positions, ratio);
+        let new_tris = simplify_mesh(&decoded, &layout, positions, ratio, skinned);
         let new_tri_cnt = new_tris.len();
 
         if new_tri_cnt < orig_tris {
             let new_dl = encode_gx_display_list(decoded.vtx_fmt, &decoded.unique_verts, &new_tris);
-            if new_tri_cnt < orig_tris && new_dl.len() <= orig_dl.len() + 64 {
+            let max_dl_len = if new_tri_cnt * 10 <= orig_tris * 9 {
+                orig_dl.len() + 128
+            } else {
+                orig_dl.len() + 64
+            };
+            if new_dl.len() <= max_dl_len {
                 draw_dls[job.draw_idx] = new_dl;
                 total_new_tris += new_tri_cnt;
                 any_improved = true;
@@ -1345,16 +1430,55 @@ mod tests {
         assert_eq!(stats.mipmaps_stripped, 2);
         assert_eq!(stats.orig_tris, 200);
         assert!(
-            stats.new_tris < 165 && stats.new_tris >= 120,
-            "Expected gentle ~70% decimation from 200 tris, got {}",
+            stats.new_tris <= 125 && stats.new_tris >= 80,
+            "Expected PSP 480x272 ~48% decimation from 200 tris, got {}",
             stats.new_tris
         );
         assert!(opt.len() < orig.len(), "Optimized BMD must be smaller");
         assert_eq!(be_u32(&opt, 8) as usize, opt.len());
 
-        // Critical invariant: TPTX texture hash MUST stay bit-for-bit identical!
+        // Critical invariant: for <=128px textures, TPTX texture hash stays identical,
+        // and extracting TPTX from the optimized BMD produces valid PSP textures.
         let new_tex = extract_and_convert_bmd_textures(&opt, 128);
         assert_eq!(new_tex.len(), 1);
         assert_eq!(orig_tex[0].gx_hash, new_tex[0].gx_hash);
+    }
+
+    #[test]
+    fn test_bmd_opt_downscales_oversized_rgba8_tex1_to_rgb5a3() {
+        let mut orig = make_synthetic_grid_bmd(6, false);
+        // Replace the 32x32 RGB565 TEX1 chunk with a 256x256 RGBA8 TEX1 chunk (256 KiB!)
+        let tex_pos = orig.windows(4).position(|w| w == b"TEX1").unwrap();
+        orig.truncate(tex_pos);
+        let lvl0 = gx_tex_byte_size(GX_TF_RGBA8, 256, 256);
+        let tex_sz = align32(0x40 + lvl0);
+        let mut tex = vec![0u8; tex_sz];
+        tex[0..4].copy_from_slice(b"TEX1");
+        tex[4..8].copy_from_slice(&(tex_sz as u32).to_be_bytes());
+        tex[8..10].copy_from_slice(&1u16.to_be_bytes());
+        tex[12..16].copy_from_slice(&0x20u32.to_be_bytes());
+        tex[0x20] = GX_TF_RGBA8;
+        tex[0x22..0x24].copy_from_slice(&256u16.to_be_bytes());
+        tex[0x24..0x26].copy_from_slice(&256u16.to_be_bytes());
+        tex[0x38] = 1;
+        tex[0x3C..0x40].copy_from_slice(&0x20u32.to_be_bytes());
+        for (i, b) in tex[0x40..0x40 + lvl0].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(19).wrapping_add(0xC0);
+        }
+        orig.extend_from_slice(&tex);
+        let total = orig.len() as u32;
+        orig[8..12].copy_from_slice(&total.to_be_bytes());
+
+        let (opt, _stats) = optimize_bmd_bdl(&orig, ModelOptProfile::SLIM_64MB).unwrap();
+        assert!(
+            opt.len() < orig.len() / 4,
+            "256x256 RGBA8 TEX1 should shrink >4x to 128x128 RGB5A3 ({} -> {})",
+            orig.len(),
+            opt.len()
+        );
+        let new_tex = extract_and_convert_bmd_textures(&opt, 128);
+        assert_eq!(new_tex.len(), 1);
+        assert_eq!(new_tex[0].orig_gx_fmt, GX_TF_RGB5A3);
+        assert_eq!((new_tex[0].orig_width, new_tex[0].orig_height), (128, 128));
     }
 }

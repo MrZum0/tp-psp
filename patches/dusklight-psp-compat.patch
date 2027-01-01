@@ -752,8 +752,44 @@ index b91b7d0..bc1eff5 100644
  #endif
  
      char* tmpWork;
+diff --git a/src/d/actor/d_a_title.cpp b/src/d/actor/d_a_title.cpp
+index 982bda1..ba7ecbc 100644
+--- a/src/d/actor/d_a_title.cpp
++++ b/src/d/actor/d_a_title.cpp
+@@ -417,6 +417,10 @@ int daTitle_c::getDemoPrm() {
+     return -1;
+ }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" void tp_psp_gx_set_debug_trace(bool enable);
++#endif
++
+ int daTitle_c::Draw() {
+ #if TARGET_PC
+     if (field_0x600 != NULL && dusk::game_clock::is_presentation_frame()) {
+@@ -438,7 +442,20 @@ int daTitle_c::Draw() {
+ 
+     IF_DUSK(dMenu_Collect3D_c::setViewPortOffsetY(0.0f));
+     dComIfGd_setListItem3D();
++#if defined(TARGET_PSP) || defined(__PSP__)
++    static bool s_loggedTitleLogo = false;
++    const bool traceLogo = (!s_loggedTitleLogo && mIsDispLogo != 0);
++    if (traceLogo) {
++        s_loggedTitleLogo = true;
++        tp_psp_gx_set_debug_trace(true);
++    }
+     mDoExt_modelUpdateDL(mpModel);
++    if (traceLogo) {
++        tp_psp_gx_set_debug_trace(false);
++    }
++#else
++    mDoExt_modelUpdateDL(mpModel);
++#endif
+     dComIfGd_setList();
+ 
+     if (mIsDispLogo) {
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
-index 752389d..82d094e 100644
+index 752389d..b3b8cc6 100644
 --- a/src/d/actor/d_flower.inc
 +++ b/src/d/actor/d_flower.inc
 @@ -950,6 +950,10 @@ void dFlower_packet_c::draw() {
@@ -772,11 +808,11 @@ index 752389d..82d094e 100644
                      continue;
                  }
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Distance-cull distant flowers (>1800u) & thin dense tufts 2-of-3 on Sony PSP
++                // Distance-cull distant flowers (>920u, sub-2px on PSP 480x272) & thin tufts 2-of-3
 +                if (pspCamEye != NULL) {
 +                    const f32 dx = flower->m_pos.x - pspCamEye->x;
 +                    const f32 dz = flower->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (1150.0f * 1150.0f)) {
++                    if (dx * dx + dz * dz > (920.0f * 920.0f)) {
 +                        continue;
 +                    }
 +                }
@@ -818,7 +854,7 @@ index 752389d..82d094e 100644
                  if (!open) {
                      GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
 diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
-index c47cd17..3a2c5de 100644
+index c47cd17..a7f8ea7 100644
 --- a/src/d/actor/d_grass.inc
 +++ b/src/d/actor/d_grass.inc
 @@ -854,6 +854,10 @@ void dGrass_packet_c::draw() {
@@ -837,12 +873,12 @@ index c47cd17..3a2c5de 100644
                      continue;
                  }
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Distance-cull distant grass (>1800u) & thin dense tufts 2-of-3 on Sony PSP
-+                // to slash outdoor CPU/GE foliage load by ~80% while keeping lush grass near Link!
++                // Distance-cull distant grass (>920u, sub-2px on PSP 480x272) & thin tufts 2-of-3
++                // to slash outdoor CPU/GE foliage load while keeping lush grass near Link!
 +                if (pspCamEye != NULL) {
 +                    const f32 dx = blade->m_pos.x - pspCamEye->x;
 +                    const f32 dz = blade->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (1150.0f * 1150.0f)) {
++                    if (dx * dx + dz * dz > (920.0f * 920.0f)) {
 +                        continue;
 +                    }
 +                }
@@ -854,10 +890,10 @@ index c47cd17..3a2c5de 100644
                  if (!open) {
                      if (kusaTex) {
 diff --git a/src/d/d_drawlist.cpp b/src/d/d_drawlist.cpp
-index d50c050..c60ec6c 100644
+index d50c050..4a805ab 100644
 --- a/src/d/d_drawlist.cpp
 +++ b/src/d/d_drawlist.cpp
-@@ -1377,6 +1377,51 @@ static MtxP get_simple_shadow_mtx(Mtx worldMtx, const void* key, Mtx storage) {
+@@ -1377,6 +1377,52 @@ static MtxP get_simple_shadow_mtx(Mtx worldMtx, const void* key, Mtx storage) {
  #endif
  
  void dDlst_shadowSimple_c::draw() {
@@ -872,7 +908,8 @@ index d50c050..c60ec6c 100644
 +    GXLoadPosMtxImm(get_simple_shadow_mtx(mMtx, mMtxKey, pspShadowMtx), GX_PNMTX0);
 +    GXSetCurrentMtx(GX_PNMTX0);
 +    GXSetNumChans(1);
-+    GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
++    GXSetChanMatColor(GX_COLOR0A0, (GXColor){0, 0, 0, 255});
++    GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_VTX, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
 +    GXSetNumTexGens(0);
 +    GXSetNumTevStages(1);
 +    GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
@@ -909,7 +946,7 @@ index d50c050..c60ec6c 100644
      static GXColor l_color = {0, 0, 0, 64};
      l_color.a = mAlpha;
  
-@@ -1564,6 +1609,13 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+@@ -1564,6 +1610,13 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
          {0, 0, 0, 255},
      };
  
@@ -923,7 +960,7 @@ index d50c050..c60ec6c 100644
  
      GXCallDisplayList(l_matDL, 0x60);
      GXSetZMode(GX_DISABLE, GX_LEQUAL, GX_DISABLE);
-@@ -1632,6 +1684,11 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+@@ -1632,6 +1685,11 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
  
  void dDlst_shadowControl_c::draw(Mtx param_0) {
      ZoneScoped;
@@ -935,7 +972,7 @@ index d50c050..c60ec6c 100644
      static GXTevColorChan l_tevColorChan[4] = {
          GX_CH_RED,
          GX_CH_GREEN,
-@@ -1702,6 +1759,13 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
+@@ -1702,6 +1760,13 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
  
  int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, cXyz* param_4,
                                         f32 param_5, f32 param_6, dKy_tevstr_c* param_7) {
@@ -1081,23 +1118,273 @@ index 80dd19c..d58ec4d 100644
      return 1;
  }
 diff --git a/src/d/d_meter2_draw.cpp b/src/d/d_meter2_draw.cpp
-index 39712be..8fa0547 100644
+index 39712be..c510b7f 100644
 --- a/src/d/d_meter2_draw.cpp
 +++ b/src/d/d_meter2_draw.cpp
-@@ -213,7 +213,13 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
+@@ -197,8 +197,14 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
+     J2DTextBox::TFontSize font_size;
+ #if TARGET_PC || VERSION != VERSION_GCN_JPN
+     IF_DUSK_BLOCK(!dusk::version::isRegionJpn())
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Slightly larger, sharper HUD action labels for PSP's 4.3" 480x272 screen
++    font_size.mSizeX = 18.5f;
++    font_size.mSizeY = 21.5f;
++#else
+     font_size.mSizeX = 17.0f;
+     font_size.mSizeY = 20.0f;
++#endif
+     for (int i = 0; i < 5; i++) {
+         static_cast<J2DTextBox*>(mpAText[i]->getPanePtr())->setFontSize(font_size);
+         static_cast<J2DTextBox*>(mpBText[i]->getPanePtr())->setFontSize(font_size);
+@@ -211,10 +217,47 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
+ 
+ #if TARGET_PC
      if (dusk::version::isLessThanWiiJpn()) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++        // Recolor GameCube HUD button orbs to authentic PlayStation / Sony PSP colors
++        // (Sky-Blue Cross, Coral-Red Circle, Rose-Pink Square, Emerald-Mint Triangle)
++        // so even existing ROM packages immediately match Sony PSP hardware!
++        auto recolorBtnTree = [](J2DPane* root, JUtility::TColor blk, JUtility::TColor wht, bool onlyGreenOrb) {
++            if (!root) return;
++            for (J2DPane* child = root->getFirstChildPane(); child != NULL; child = child->getNextChildPane()) {
++                if (child->getTypeID() == 18) {
++                    auto* pic = static_cast<J2DPicture*>(child);
++                    const JUtility::TColor curW = pic->getWhite();
++                    if (!onlyGreenOrb || (curW.g > curW.r + 20 && curW.g > curW.b + 20) ||
++                        (curW.r < 235 || curW.g < 235 || curW.b < 235)) {
++                        pic->setBlackWhite(blk, wht);
++                    }
++                }
++            }
++        };
++        recolorBtnTree(mpScreen->search(MULTI_CHAR('abtn_n')),
++                       JUtility::TColor(10, 22, 48, 0),
++                       JUtility::TColor(88, 174, 255, 255), true);
++        if (J2DPicture* b_btn = static_cast<J2DPicture*>(mpScreen->search(MULTI_CHAR('b_btn')))) {
++            b_btn->setAlpha(255);
++            b_btn->setBlackWhite(JUtility::TColor(34, 10, 14, 0),
++                                 JUtility::TColor(255, 92, 102, 255));
++        }
++        recolorBtnTree(mpScreen->search(MULTI_CHAR('xbtn_n')),
++                       JUtility::TColor(34, 12, 28, 0),
++                       JUtility::TColor(246, 122, 200, 255), true);
++        recolorBtnTree(mpScreen->search(MULTI_CHAR('ybtn_n')),
++                       JUtility::TColor(10, 32, 24, 0),
++                       JUtility::TColor(68, 226, 164, 255), true);
++        // Hide GameCube curly vine swirl behind the right cluster (visual clutter at 480x272)
++        if (J2DPane* uzu = mpScreen->search(MULTI_CHAR('uzu_n'))) {
++            uzu->hide();
++        }
++#else
          if (J2DPicture* b_btn = static_cast<J2DPicture*>(mpScreen->search(MULTI_CHAR('b_btn')))) {
              b_btn->setAlpha(255);
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+            // Sleek PSP Crimson-Coral glass button accent blended into Twilight Princess's HUD
-+            b_btn->setBlackWhite(JUtility::TColor(24, 14, 22, 0),
-+                                 JUtility::TColor(238, 86, 98, 255));
-+#else
              b_btn->setWhite(JUtility::TColor(195, 63, 63, 255));
-+#endif
          }
++#endif
  
          for (int i = 0; i < 5; i++) {
+             static_cast<J2DTextBox*>(mpXYText[i][0]->getPanePtr())->setCharSpace(0.0f);
+diff --git a/src/d/d_meter_HIO.cpp b/src/d/d_meter_HIO.cpp
+index 39b5b3b..26edcff 100644
+--- a/src/d/d_meter_HIO.cpp
++++ b/src/d/d_meter_HIO.cpp
+@@ -1682,6 +1682,28 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     mOxygenMeterPosX = 8.0f;
+     mOxygenMeterPosY = 20.0f;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Clean, legible Sony PSP 480x272 HUD layout:
++    // - Larger, uncluttered face buttons (GC curly swirl hidden via mButtonBaseAlpha=0)
++    // - Action text shifted cleanly left of Cross/Circle so "Roll"/"Speak" never overlaps the icon!
++    mMainHUDButtonsScale = 0.98f;
++    mMainHUDButtonsAlpha = 1.0f;
++    mMainHUDButtonsPosX = -10.0f;
++    mMainHUDButtonsPosY = 6.0f;
++
++    mRingHUDButtonsScale = 0.98f;
++    mRingHUDButtonsAlpha = 1.0f;
++    mRingHUDButtonsPosX = -10.0f;
++    mRingHUDButtonsPosY = 6.0f;
++
++    mButtonDisplayBackScale = 1.0f;
++    mButtonDisplayBackAlpha = 1.0f;
++
++    mButtonAScale = 1.04f;
++    mButtonAAlpha = 1.0f;
++    mButtonAPosX = 4.0f;
++    mButtonAPosY = 0.0f;
++#else
+     mMainHUDButtonsScale = 0.92f;
+     mMainHUDButtonsAlpha = 1.0f;
+     mMainHUDButtonsPosX = -15.0f;
+@@ -1699,6 +1721,7 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     mButtonAAlpha = 1.0f;
+     mButtonAPosX = 0.0f;
+     mButtonAPosY = 0.0f;
++#endif
+     mButtonATalkScale[0] = 1.0f;
+     mButtonATalkPosX[0] = 0.0f;
+     mButtonATalkPosY[0] = -63.0f;
+@@ -1716,10 +1739,17 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     mButtonAVesselPosX = 0.0f;
+     mButtonAVesselPosY = 0.0f;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    mButtonBScale = 1.14f;
++    mButtonBAlpha = 1.0f;
++    mButtonBPosX = -8.0f;
++    mButtonBPosY = 6.0f;
++#else
+     mButtonBScale = 1.1f;
+     mButtonBAlpha = 1.0f;
+     mButtonBPosX = -2.2f;
+     mButtonBPosY = -1.3f;
++#endif
+     mButtonBTalkScale[0] = 1.0f;
+     mButtonBTalkPosX[0] = 0.0f;
+     mButtonBTalkPosY[0] = -62.0f;
+@@ -1744,6 +1774,17 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     field_0x13c = 0.0f;
+     field_0x140 = 0.0f;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    mButtonXScale = 1.08f;
++    mButtonXAlpha = 0.95f;
++    mButtonXPosX = 4.0f;
++    mButtonXPosY = 0.0f;
++
++    mButtonYScale = 1.08f;
++    mButtonYAlpha = 0.95f;
++    mButtonYPosX = 0.0f;
++    mButtonYPosY = -4.0f;
++#else
+     mButtonXScale = 1.0f;
+     mButtonXAlpha = 0.9f;
+     mButtonXPosX = 0.0f;
+@@ -1753,6 +1794,7 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     mButtonYAlpha = 0.9f;
+     mButtonYPosX = 0.0f;
+     mButtonYPosY = 0.0f;
++#endif
+ 
+     field_0x164 = 1.5f;
+     field_0x168 = 1.0f;
+@@ -1871,7 +1913,11 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     mButtonZItemBasePosY = 0.0f;
+     mButtonZItemBaseAlpha = 0.5f;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    mButtonBaseAlpha = 0.0f;
++#else
+     mButtonBaseAlpha = 0.55f;
++#endif
+ 
+     mButtonATextActionID = 1001;
+     field_0x2cc = 1001;
+@@ -1882,17 +1928,29 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+ #else
+     mButtonATextSpacing = 1.0f;
+ #endif
++#if defined(TARGET_PSP) || defined(__PSP__)
++    mButtonATextScale = 1.06f;
++    mButtonATextPosX = -42.0f;
++    mButtonATextPosY = 1.0f;
++#else
+     mButtonATextScale = 1.0f;
+     mButtonATextPosX = 0.0f;
+     mButtonATextPosY = 0.0f;
++#endif
+     mButtonATextColor.r = 255;
+     mButtonATextColor.g = 255;
+     mButtonATextColor.b = 255;
+     mButtonATextColor.a = 255;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    mButtonBFontScale = 1.05f;
++    mButtonBFontPosX = -34.0f;
++    mButtonBFontPosY = 4.0f;
++#else
+     mButtonBFontScale = 1.0f;
+     mButtonBFontPosX = -8.0f;
+     mButtonBFontPosY = 4.0f;
++#endif
+     mButtonBFontColor.r = 255;
+     mButtonBFontColor.g = 255;
+     mButtonBFontColor.b = 255;
+@@ -1977,12 +2035,21 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+     field_0x3f4 = 0.0f;
+     field_0x3f8 = 1.0f;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    mButtonCrossScale = 1.05f;
++    mButtonCrossOFFPosX = 14.0f;
++    mButtonCrossOFFPosY = 0.0f;
++    mButtonCrossONPosX = 14.0f;
++    mButtonCrossONPosY = 0.0f;
++    mButtonCrossTextScale = 1.04f;
++#else
+     mButtonCrossScale = 0.9f;
+     mButtonCrossOFFPosX = 12.0f;
+     mButtonCrossOFFPosY = 0.0f;
+     mButtonCrossONPosX = 12.0f;
+     mButtonCrossONPosY = 0.0f;
+     mButtonCrossTextScale = 0.9f;
++#endif
+     mButtonCrossAlpha = 1.0f;
+     mButtonCrossITEMAlpha = 1.0f;
+     mButtonCrossMAPAlpha = 1.0f;
+diff --git a/src/d/d_meter_button.cpp b/src/d/d_meter_button.cpp
+index 068fcf3..f7bf75e 100644
+--- a/src/d/d_meter_button.cpp
++++ b/src/d/d_meter_button.cpp
+@@ -1186,6 +1186,23 @@ void dMeterButton_c::screenInitButton() {
+     JUT_ASSERT(2052, mpButtonY != NULL);
+     mpButtonY->setAlphaRate(0.0f);
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Recolor floating bottom/top prompt buttons ("Speak [✕]", "Skip [START]", etc.)
++    // from GameCube green/red to authentic Sony PSP PlayStation button accents
++    auto tintPic = [&](u64 tag, JUtility::TColor blk, JUtility::TColor wht) {
++        if (J2DPane* p = mpButtonScreen->search(tag)) {
++            if (p->getTypeID() == 18) {
++                static_cast<J2DPicture*>(p)->setBlackWhite(blk, wht);
++            }
++        }
++    };
++    tintPic(MULTI_CHAR('a_btn1'), JUtility::TColor(10, 22, 48, 0), JUtility::TColor(88, 174, 255, 255));
++    tintPic(MULTI_CHAR('b_btn'),  JUtility::TColor(34, 10, 14, 0), JUtility::TColor(255, 92, 102, 255));
++    tintPic(MULTI_CHAR('x_btn'),  JUtility::TColor(34, 12, 28, 0), JUtility::TColor(246, 122, 200, 255));
++    tintPic(MULTI_CHAR('y_btn'),  JUtility::TColor(10, 32, 24, 0), JUtility::TColor(68, 226, 164, 255));
++    tintPic(MULTI_CHAR('a_btn2'), JUtility::TColor(20, 24, 34, 0), JUtility::TColor(236, 240, 250, 255));
++#endif
++
+     mpButtonNun = NULL;
+     mpButtonRemo = NULL;
+     mpButtonRemo2 = NULL;
+@@ -3174,7 +3191,11 @@ f32 dMeterButton_c::getCenterPosCalc(u8 i_button, char* i_string, int param_2) {
+     switch (i_button) {
+     case BUTTON_A_e:
+         mButtonWidth[i_button] = mButtonAScale * mpButtonScreen->search(MULTI_CHAR('a_btn1'))->getWidth();
++#if defined(TARGET_PSP) || defined(__PSP__)
++        field_0x304[i_button] = field_0x1e4[param_2] + mButtonWidth[i_button] + 8.0f;
++#else
+         field_0x304[i_button] = field_0x1e4[param_2] + mButtonWidth[i_button];
++#endif
+         break;
+     case BUTTON_B_e:
+         mButtonWidth[i_button] = mButtonBScale * mpButtonScreen->search(MULTI_CHAR('b_btn'))->getWidth();
+@@ -3239,7 +3260,11 @@ f32 dMeterButton_c::getCenterPosCalc(u8 i_button, char* i_string, int param_2) {
+         break;
+     case BUTTON_S_e:
+         mButtonWidth[i_button] = mButtonSScale * mpButtonScreen->search(MULTI_CHAR('a_btn2'))->getWidth();
++#if defined(TARGET_PSP) || defined(__PSP__)
++        field_0x304[i_button] = field_0x1e4[param_2] + mButtonWidth[i_button] + 10.0f;
++#else
+         field_0x304[i_button] = field_0x1e4[param_2] + mButtonWidth[i_button];
++#endif
+         break;
+     case BUTTON_X_e:
+         mButtonWidth[i_button] = mButtonXScale * mpButtonScreen->search(MULTI_CHAR('x_btn'))->getWidth();
 diff --git a/src/d/d_msg_out_font.cpp b/src/d/d_msg_out_font.cpp
 index 9cab28a..4037342 100644
 --- a/src/d/d_msg_out_font.cpp

@@ -31,6 +31,7 @@ pub struct ConvertedPspTexture {
     pub orig_gx_fmt: u8,
     pub psp_psm: u8,
     pub swizzled: bool,
+    pub is_psp_prompt: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -377,7 +378,7 @@ pub fn decode_gx_to_rgba(src: &[u8], w: u16, h: u16, fmt: u8, tlut: &[u8], tlut_
 
 /// High-quality area-averaging downscaler (box filter with premultiplied alpha so
 /// foliage/fence edges never pick up dark fringes) with bilinear fallback when upscaling.
-fn resample_rgba_hq(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+pub(crate) fn resample_rgba_hq(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     if sw == dw && sh == dh {
         return src.to_vec();
     }
@@ -494,6 +495,93 @@ pub fn swizzle_psp_16x8(src: &[u8], row_bytes: usize, height: usize) -> Vec<u8> 
 #[inline]
 fn rgb888_to_565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+/// Encode linear RGBA8888 pixels into big-endian GameCube GX tiled blocks
+/// (`I8`, `IA8`, `RGB565`, `RGB5A3`) for in-place `TEX1` downsizing inside `.bmd` files.
+pub(crate) fn encode_rgba_to_gx(rgba: &[u8], w: u16, h: u16, fmt: u8) -> Option<Vec<u8>> {
+    let uw = w as usize;
+    let uh = h as usize;
+    if uw == 0 || uh == 0 || rgba.len() < uw * uh * 4 {
+        return None;
+    }
+    let get_px = |x: usize, y: usize| -> [u8; 4] {
+        let cx = x.min(uw - 1);
+        let cy = y.min(uh - 1);
+        let o = (cy * uw + cx) * 4;
+        [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+    };
+    let mut dst = Vec::with_capacity(gx_tex_byte_size(fmt, w, h));
+    match fmt {
+        GX_TF_I8 => {
+            for ty in 0..(uh + 3) / 4 {
+                for tx in 0..(uw + 7) / 8 {
+                    for y in 0..4 {
+                        for x in 0..8 {
+                            let p = get_px(tx * 8 + x, ty * 4 + y);
+                            let lum = ((p[0] as u16 * 77 + p[1] as u16 * 150 + p[2] as u16 * 29) >> 8) as u8;
+                            dst.push(lum);
+                        }
+                    }
+                }
+            }
+            Some(dst)
+        }
+        GX_TF_IA8 => {
+            for ty in 0..(uh + 3) / 4 {
+                for tx in 0..(uw + 3) / 4 {
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            let p = get_px(tx * 4 + x, ty * 4 + y);
+                            let lum = ((p[0] as u16 * 77 + p[1] as u16 * 150 + p[2] as u16 * 29) >> 8) as u8;
+                            dst.push(p[3]);
+                            dst.push(lum);
+                        }
+                    }
+                }
+            }
+            Some(dst)
+        }
+        GX_TF_RGB565 => {
+            for ty in 0..(uh + 3) / 4 {
+                for tx in 0..(uw + 3) / 4 {
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            let p = get_px(tx * 4 + x, ty * 4 + y);
+                            let v = rgb888_to_565(p[0], p[1], p[2]);
+                            dst.extend_from_slice(&v.to_be_bytes());
+                        }
+                    }
+                }
+            }
+            Some(dst)
+        }
+        GX_TF_RGB5A3 => {
+            for ty in 0..(uh + 3) / 4 {
+                for tx in 0..(uw + 3) / 4 {
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            let p = get_px(tx * 4 + x, ty * 4 + y);
+                            let v: u16 = if p[3] >= 224 {
+                                0x8000
+                                    | (((p[0] as u16) >> 3) << 10)
+                                    | (((p[1] as u16) >> 3) << 5)
+                                    | ((p[2] as u16) >> 3)
+                            } else {
+                                (((p[3] as u16) >> 5) << 12)
+                                    | (((p[0] as u16) >> 4) << 8)
+                                    | (((p[1] as u16) >> 4) << 4)
+                                    | ((p[2] as u16) >> 4)
+                            };
+                            dst.extend_from_slice(&v.to_be_bytes());
+                        }
+                    }
+                }
+            }
+            Some(dst)
+        }
+        _ => None,
+    }
 }
 
 /// Encode a single 4x4 RGBA block into Sony PSP hardware 8-byte `DXT1Block`:
@@ -718,11 +806,19 @@ pub fn convert_gx_texture_ex(
         return None;
     }
     let gx_hash = compute_gx_tex_hash(tex_data, w, h, fmt);
-    // Clamp cleanly to max_dim without double-halving so <=256px CMPR world textures convert
-    // losslessly to 4 bpp PSP GU_PSM_DXT1 (128x128 = 8 KiB, 256x256 = 32 KiB) while oversized
-    // 512px textures downscale gently to 256px (or 128px on Fat 32MB).
-    let pw = clamp_pow2(w, max_dim);
-    let ph = clamp_pow2(h, max_dim);
+    // Size textures specifically for PSP's 480x272 screen and 1.15 MiB eDRAM cache:
+    // - On Slim 64MB (is_world_3d && max_dim <= 128), step >=128px tiled world textures down
+    //   1 level preserving aspect ratio (256->128 = 8 KiB DXT1 for hero/body atlases,
+    //   128->64 = 2 KiB DXT1 for tiled ground/stone/bark = 4x VRAM residency!), while keeping
+    //   <=64px facial/eye/detail textures at full native resolution.
+    // - On HighQuality (max_dim >= 256) and all 2D UI, clamp cleanly to max_dim without halving.
+    let (eff_w, eff_h) = if is_world_3d && max_dim <= 128 && (w >= 128 || h >= 128) {
+        ((w / 2).max(32), (h / 2).max(32))
+    } else {
+        (w, h)
+    };
+    let pw = clamp_pow2(eff_w, max_dim);
+    let ph = clamp_pow2(eff_h, max_dim);
 
     // Zero-recompression CMPR -> PSP hardware DXT1 when already exact power-of-2 size
     if fmt == GX_TF_CMPR && w == pw && h == ph && (w & 3) == 0 && (h & 3) == 0 {
@@ -736,6 +832,7 @@ pub fn convert_gx_texture_ex(
             orig_gx_fmt: fmt,
             psp_psm: GU_PSM_DXT1,
             swizzled: false,
+            is_psp_prompt: false,
             bytes: dxt1,
         });
     }
@@ -771,6 +868,7 @@ pub fn convert_gx_texture_ex(
             orig_gx_fmt: fmt,
             psp_psm: GU_PSM_DXT1,
             swizzled: false,
+            is_psp_prompt: false,
             bytes: dxt1,
         });
     }
@@ -785,6 +883,7 @@ pub fn convert_gx_texture_ex(
             orig_gx_fmt: fmt,
             psp_psm: GU_PSM_DXT3,
             swizzled: false,
+            is_psp_prompt: false,
             bytes: dxt3,
         });
     }
@@ -838,6 +937,7 @@ pub fn convert_gx_texture_ex(
         orig_gx_fmt: fmt,
         psp_psm,
         swizzled: can_swizzle,
+        is_psp_prompt: false,
         bytes,
     })
 }
@@ -960,5 +1060,20 @@ mod tests {
         assert_eq!(conv.psp_psm, GU_PSM_DXT3);
         assert_eq!(conv.psp_psm, 9, "GU_PSM_DXT3 must match PSP SDK pspgu.h (9)");
         assert_eq!(conv.bytes.len(), (64 / 4) * (64 / 4) * 16);
+    }
+
+    #[test]
+    fn test_world_3d_128px_steps_to_64px_for_psp_screen() {
+        // 128x128 world texture -> 64x64 DXT1 (2 KiB in eDRAM) on Slim 480x272 profile,
+        // while staying lossless 128x128 on HighQuality (max_dim=256).
+        let src = vec![0xA5u8; gx_tex_byte_size(GX_TF_CMPR, 128, 128)];
+        let slim = convert_gx_texture_ex(&src, 128, 128, GX_TF_CMPR, &[], 0, 128, true).unwrap();
+        assert_eq!((slim.width, slim.height), (64, 64));
+        assert_eq!(slim.psp_psm, GU_PSM_DXT1);
+        assert_eq!(slim.bytes.len(), (64 / 4) * (64 / 4) * 8);
+
+        let hq = convert_gx_texture_ex(&src, 128, 128, GX_TF_CMPR, &[], 0, 256, true).unwrap();
+        assert_eq!((hq.width, hq.height), (128, 128));
+        assert_eq!(hq.psp_psm, GU_PSM_DXT1);
     }
 }

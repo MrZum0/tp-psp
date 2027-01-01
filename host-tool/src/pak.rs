@@ -283,7 +283,8 @@ pub fn write_tptx(out_path: &Path, textures: &[ConvertedPspTexture]) -> Result<u
         w.write_all(&t.height.to_le_bytes())?;
         w.write_all(&t.orig_width.to_le_bytes())?;
         w.write_all(&t.orig_height.to_le_bytes())?;
-        w.write_all(&[t.psp_psm, if t.swizzled { 1 } else { 0 }, t.orig_gx_fmt, 1])?;
+        let swz_flags = (if t.swizzled { 1u8 } else { 0u8 }) | (if t.is_psp_prompt { 0x80u8 } else { 0u8 });
+        w.write_all(&[t.psp_psm, swz_flags, t.orig_gx_fmt, 1])?;
         written += entry_size;
     }
 
