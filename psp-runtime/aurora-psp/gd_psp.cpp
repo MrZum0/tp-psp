@@ -133,18 +133,53 @@ void GDSetVtxDescv(const GXVtxDescList* attrPtr) {
 }
 
 void GDSetVtxAttrFmtv(GXVtxFmt vtxfmt, const GXVtxAttrFmtList* list) {
-    if (!list) return;
-    // Encode attribute formats into a compact Aurora/PSP command for GXCallDisplayList
+    if (!list || vtxfmt >= GX_MAX_VTXFMT) return;
+    u32 posCnt = GX_POS_XYZ, posType = GX_F32, posFrac = 0;
+    u32 nrmCnt = GX_NRM_XYZ, nrmType = GX_F32, nrmIdx3 = 0;
+    u32 c0Cnt = GX_CLR_RGBA, c0Type = GX_RGBA8;
+    u32 c1Cnt = GX_CLR_RGBA, c1Type = GX_RGBA8;
+    u32 txCnt[8]  = {GX_TEX_ST, GX_TEX_ST, GX_TEX_ST, GX_TEX_ST, GX_TEX_ST, GX_TEX_ST, GX_TEX_ST, GX_TEX_ST};
+    u32 txType[8] = {GX_F32, GX_F32, GX_F32, GX_F32, GX_F32, GX_F32, GX_F32, GX_F32};
+    u32 txFrac[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
     for (int i = 0; list[i].attr != GX_VA_NULL; ++i) {
-        if (list[i].attr >= GX_VA_MAX_ATTR) continue;
-        // Pack (vtxfmt:3, attr:5, cnt:4, type:4, frac:8) into BP reg 0xFA (PSP extension)
-        const u32 packed = (static_cast<u32>(vtxfmt & 7) << 21) |
-                           (static_cast<u32>(list[i].attr & 0x1F) << 16) |
-                           (static_cast<u32>(list[i].cnt & 0x0F) << 12) |
-                           (static_cast<u32>(list[i].type & 0x0F) << 8) |
-                           (static_cast<u32>(list[i].frac & 0xFF));
-        write_bp(0xFA, packed);
+        const GXAttr a = list[i].attr;
+        if (a == GX_VA_POS) {
+            posCnt = list[i].cnt; posType = list[i].type; posFrac = list[i].frac;
+        } else if (a == GX_VA_NRM || a == GX_VA_NBT) {
+            nrmType = list[i].type;
+            if (list[i].cnt == GX_NRM_NBT3) {
+                nrmCnt = GX_NRM_NBT; nrmIdx3 = 1;
+            } else {
+                nrmCnt = list[i].cnt; nrmIdx3 = 0;
+            }
+        } else if (a == GX_VA_CLR0) {
+            c0Cnt = list[i].cnt; c0Type = list[i].type;
+        } else if (a == GX_VA_CLR1) {
+            c1Cnt = list[i].cnt; c1Type = list[i].type;
+        } else if (a >= GX_VA_TEX0 && a <= GX_VA_TEX7) {
+            const int t = a - GX_VA_TEX0;
+            txCnt[t] = list[i].cnt; txType[t] = list[i].type; txFrac[t] = list[i].frac;
+        }
     }
+
+    const u32 grp0 = (posCnt & 1u) | ((posType & 7u) << 1) | ((posFrac & 31u) << 4) |
+                     ((nrmCnt & 1u) << 9) | ((nrmType & 7u) << 10) |
+                     ((c0Cnt & 1u) << 13) | ((c0Type & 7u) << 14) |
+                     ((c1Cnt & 1u) << 17) | ((c1Type & 7u) << 18) |
+                     ((txCnt[0] & 1u) << 21) | ((txType[0] & 7u) << 22) | ((txFrac[0] & 31u) << 25) |
+                     (1u << 30) | ((nrmIdx3 & 1u) << 31);
+    const u32 grp1 = (txCnt[1] & 1u) | ((txType[1] & 7u) << 1) | ((txFrac[1] & 31u) << 4) |
+                     ((txCnt[2] & 1u) << 9) | ((txType[2] & 7u) << 10) | ((txFrac[2] & 31u) << 13) |
+                     ((txCnt[3] & 1u) << 18) | ((txType[3] & 7u) << 19) | ((txFrac[3] & 31u) << 22) |
+                     ((txCnt[4] & 1u) << 27) | ((txType[4] & 7u) << 28) | (1u << 31);
+    const u32 grp2 = (txFrac[4] & 31u) |
+                     ((txCnt[5] & 1u) << 5) | ((txType[5] & 7u) << 6) | ((txFrac[5] & 31u) << 9) |
+                     ((txCnt[6] & 1u) << 14) | ((txType[6] & 7u) << 15) | ((txFrac[6] & 31u) << 18) |
+                     ((txCnt[7] & 1u) << 23) | ((txType[7] & 7u) << 24) | ((txFrac[7] & 31u) << 27);
+    GDWriteCPCmd(static_cast<u8>(0x70 + vtxfmt), grp0);
+    GDWriteCPCmd(static_cast<u8>(0x80 + vtxfmt), grp1);
+    GDWriteCPCmd(static_cast<u8>(0x90 + vtxfmt), grp2);
 }
 
 void GDSetArraySized(GXAttr attr, void* base_ptr, u32 size, u8 stride, bool le) {
@@ -176,12 +211,28 @@ void GDSetCurrentMtx(u32 pn, u32 t0, u32 t1, u32 t2, u32 t3, u32 t4, u32 t5, u32
 
 void GDSetCullMode(GXCullMode mode) {
     static const u8 cm2hw[4] = {0, 2, 1, 3};
+    // Mask bits 14..15 ONLY so nTexGens/nChans/nTevs/nInds in BP 0x00 are never clobbered!
+    write_bp(0xFE, 0x00C000u);
     write_bp(0x00, static_cast<u32>(cm2hw[static_cast<u32>(mode) & 3u]) << 14);
 }
 
-void GDSetGenMode(u8 /*nTexGens*/, u8 /*nChans*/, u8 /*nTevs*/) {}
-void GDSetGenMode2(u8 /*nTexGens*/, u8 /*nChans*/, u8 /*nTevs*/, u8 /*nInds*/, GXCullMode cm) {
-    GDSetCullMode(cm);
+void GDSetGenMode(u8 nTexGens, u8 nChans, u8 nTevs) {
+    const u32 tevsM1 = (nTevs > 0) ? static_cast<u32>(nTevs - 1u) : 0u;
+    write_bp(0xFE, 0x003C7Fu);
+    write_bp(0x00, (static_cast<u32>(nTexGens) & 0x0Fu) |
+                       ((static_cast<u32>(nChans) & 0x07u) << 4) |
+                       ((tevsM1 & 0x0Fu) << 10));
+}
+
+void GDSetGenMode2(u8 nTexGens, u8 nChans, u8 nTevs, u8 nInds, GXCullMode cm) {
+    static const u8 cm2hw[4] = {0, 2, 1, 3};
+    const u32 tevsM1 = (nTevs > 0) ? static_cast<u32>(nTevs - 1u) : 0u;
+    write_bp(0xFE, 0x07FC7Fu);
+    write_bp(0x00, (static_cast<u32>(nTexGens) & 0x0Fu) |
+                       ((static_cast<u32>(nChans) & 0x07u) << 4) |
+                       ((tevsM1 & 0x0Fu) << 10) |
+                       (static_cast<u32>(cm2hw[static_cast<u32>(cm) & 3u]) << 14) |
+                       ((static_cast<u32>(nInds) & 0x07u) << 16));
 }
 void GDSetLPSize(u8, u8, GXTexOffset, GXTexOffset, u8) {}
 void GDSetCoPlanar(u8 /*enable*/) {}
@@ -222,9 +273,32 @@ void GDSetAlphaCompare(GXCompare comp0, u8 ref0, GXAlphaOp op, GXCompare comp1, 
 void GDSetZTexture(GXZTexOp, GXTexFmt, u32) {}
 void GDSetFog(GXFogType, f32, f32, f32, f32, GXColor) {}
 
-void GDSetTevOp(GXTevStageID id, GXTevMode mode) {
-    if (id == GX_TEVSTAGE0) {
-        write_bp(0xF8, static_cast<u32>(mode) & 0xFFu);
+void GDSetTevOp(GXTevStageID stage, GXTevMode mode) {
+    const GXTevColorArg carg = (stage == GX_TEVSTAGE0) ? GX_CC_RASC : GX_CC_CPREV;
+    const GXTevAlphaArg aarg = (stage == GX_TEVSTAGE0) ? GX_CA_RASA : GX_CA_APREV;
+    switch (mode) {
+    case GX_MODULATE:
+        GDSetTevColorCalc(stage, GX_CC_ZERO, GX_CC_TEXC, carg, GX_CC_ZERO, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
+        GDSetTevAlphaCalcAndSwap(stage, GX_CA_ZERO, GX_CA_TEXA, aarg, GX_CA_ZERO, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        break;
+    case GX_DECAL:
+        GDSetTevColorCalc(stage, carg, GX_CC_TEXC, GX_CC_TEXA, GX_CC_ZERO, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
+        GDSetTevAlphaCalcAndSwap(stage, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, aarg, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        break;
+    case GX_BLEND:
+        GDSetTevColorCalc(stage, carg, GX_CC_ONE, GX_CC_TEXC, GX_CC_ZERO, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
+        GDSetTevAlphaCalcAndSwap(stage, GX_CA_ZERO, GX_CA_TEXA, aarg, GX_CA_ZERO, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        break;
+    case GX_REPLACE:
+        GDSetTevColorCalc(stage, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
+        GDSetTevAlphaCalcAndSwap(stage, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        break;
+    case GX_PASSCLR:
+        GDSetTevColorCalc(stage, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, carg, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
+        GDSetTevAlphaCalcAndSwap(stage, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, aarg, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        break;
+    default:
+        break;
     }
 }
 
@@ -269,13 +343,11 @@ void GDSetTevColor(GXTevRegID reg, GXColor color) {
 }
 
 void GDSetTevColorS10(GXTevRegID reg, GXColorS10 color) {
-    GXColor c{
-        static_cast<u8>(color.r < 0 ? 0 : (color.r > 255 ? 255 : color.r)),
-        static_cast<u8>(color.g < 0 ? 0 : (color.g > 255 ? 255 : color.g)),
-        static_cast<u8>(color.b < 0 ? 0 : (color.b > 255 ? 255 : color.b)),
-        static_cast<u8>(color.a < 0 ? 0 : (color.a > 255 ? 255 : color.a)),
-    };
-    GDSetTevColor(reg, c);
+    if (reg >= 4) return;
+    const u32 ra = (static_cast<u32>(color.r) & 0x7FFu) | ((static_cast<u32>(color.a) & 0x7FFu) << 12);
+    const u32 bg = (static_cast<u32>(color.b) & 0x7FFu) | ((static_cast<u32>(color.g) & 0x7FFu) << 12);
+    write_bp(static_cast<u8>(0xE0 + reg * 2), ra);
+    write_bp(static_cast<u8>(0xE1 + reg * 2), bg);
 }
 
 void GDSetTevKColor(GXTevKColorID reg, GXColor color) {
@@ -286,20 +358,40 @@ void GDSetTevKColor(GXTevKColorID reg, GXColor color) {
     write_bp(static_cast<u8>(0xE1 + reg * 2), bg);
 }
 
-void GDSetTevKonstantSel(GXTevStageID, GXTevKColorSel, GXTevKAlphaSel, GXTevKColorSel, GXTevKAlphaSel) {}
-void GDSetTevSwapModeTable(GXTevSwapSel, GXTevColorChan, GXTevColorChan, GXTevColorChan, GXTevColorChan) {}
-
-void GDSetTevOrder(GXTevStageID evenStage, GXTexCoordID coord0, GXTexMapID map0, GXChannelID /*color0*/,
-                   GXTexCoordID coord1, GXTexMapID map1, GXChannelID /*color1*/) {
+void GDSetTevKonstantSel(GXTevStageID evenStage, GXTevKColorSel kcsel0, GXTevKAlphaSel kasel0,
+                         GXTevKColorSel kcsel1, GXTevKAlphaSel kasel1) {
     if (evenStage >= 16) return;
+    write_bp(0xFE, 0xFFFFF0u);
+    const u32 val = ((static_cast<u32>(kcsel0) & 0x1Fu) << 4) |
+                    ((static_cast<u32>(kasel0) & 0x1Fu) << 9) |
+                    ((static_cast<u32>(kcsel1) & 0x1Fu) << 14) |
+                    ((static_cast<u32>(kasel1) & 0x1Fu) << 19);
+    write_bp(static_cast<u8>(0xF6 + (evenStage / 2)), val);
+}
+
+void GDSetTevSwapModeTable(GXTevSwapSel table, GXTevColorChan red, GXTevColorChan green,
+                           GXTevColorChan blue, GXTevColorChan alpha) {
+    if (table >= 4) return;
+    write_bp(0xFE, 0x00000Fu);
+    write_bp(static_cast<u8>(0xF6 + table * 2), (static_cast<u32>(red) & 3u) | ((static_cast<u32>(green) & 3u) << 2));
+    write_bp(0xFE, 0x00000Fu);
+    write_bp(static_cast<u8>(0xF7 + table * 2), (static_cast<u32>(blue) & 3u) | ((static_cast<u32>(alpha) & 3u) << 2));
+}
+
+void GDSetTevOrder(GXTevStageID evenStage, GXTexCoordID coord0, GXTexMapID map0, GXChannelID color0,
+                   GXTexCoordID coord1, GXTexMapID map1, GXChannelID color1) {
+    if (evenStage >= 16) return;
+    static const u8 c2r[16] = {0, 1, 0, 1, 0, 1, 7, 5, 6, 0, 0, 0, 0, 0, 0, 7};
     const u32 en0 = (map0 != GX_TEXMAP_NULL && !(map0 & GX_TEX_DISABLE)) ? 1u : 0u;
     const u32 en1 = (map1 != GX_TEXMAP_NULL && !(map1 & GX_TEX_DISABLE)) ? 1u : 0u;
     const u32 val = (static_cast<u32>(map0) & 7u) |
                     ((static_cast<u32>(coord0) & 7u) << 3) |
                     (en0 << 6) |
+                    (static_cast<u32>(c2r[static_cast<u32>(color0) & 0xFu]) << 7) |
                     ((static_cast<u32>(map1) & 7u) << 12) |
                     ((static_cast<u32>(coord1) & 7u) << 15) |
-                    (en1 << 18);
+                    (en1 << 18) |
+                    (static_cast<u32>(c2r[static_cast<u32>(color1) & 0xFu]) << 19);
     write_bp(static_cast<u8>(0x28 + (evenStage / 2)), val);
 }
 
@@ -334,9 +426,33 @@ void GDSetTevIndTile(GXTevStageID, GXIndTexStageID, u16, u16, u16, u16, GXIndTex
 void GDSetTevIndBumpST(GXTevStageID, GXIndTexStageID, GXIndTexMtxID) {}
 void GDSetTevIndBumpXYZ(GXTevStageID, GXIndTexStageID, GXIndTexMtxID) {}
 void GDSetTevIndRepeat(GXTevStageID) {}
-void GDSetChanAmbColor(GXChannelID, GXColor) {}
-void GDSetChanMatColor(GXChannelID, GXColor) {}
-void GDSetChanCtrl(GXChannelID, u8, GXColorSrc, GXColorSrc, u32, GXDiffuseFn, GXAttnFn) {}
+void GDSetChanAmbColor(GXChannelID chan, GXColor color) {
+    const u32 w = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
+                  (static_cast<u32>(color.b) << 8) | static_cast<u32>(color.a);
+    GDWriteXFCmd(static_cast<u16>(0x100Au + (static_cast<u32>(chan) & 1u)), w);
+}
+
+void GDSetChanMatColor(GXChannelID chan, GXColor color) {
+    const u32 w = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
+                  (static_cast<u32>(color.b) << 8) | static_cast<u32>(color.a);
+    GDWriteXFCmd(static_cast<u16>(0x100Cu + (static_cast<u32>(chan) & 1u)), w);
+}
+
+void GDSetChanCtrl(GXChannelID chan, u8 enable, GXColorSrc amb_src, GXColorSrc mat_src,
+                   u32 light_mask, GXDiffuseFn diff_fn, GXAttnFn attn_fn) {
+    const u32 reg = (static_cast<u32>(mat_src) & 1u) |
+                    ((enable ? 1u : 0u) << 1) |
+                    ((light_mask & 0xFu) << 2) |
+                    ((static_cast<u32>(amb_src) & 1u) << 6) |
+                    ((static_cast<u32>(attn_fn == GX_AF_SPEC ? GX_DF_NONE : diff_fn) & 3u) << 7) |
+                    ((attn_fn != GX_AF_NONE ? 1u : 0u) << 9) |
+                    ((attn_fn != GX_AF_SPEC ? 1u : 0u) << 10) |
+                    (((light_mask >> 4) & 0xFu) << 11);
+    GDWriteXFCmd(static_cast<u16>(0x100Eu + (static_cast<u32>(chan) & 3u)), reg);
+    if (chan == GX_COLOR0A0 || chan == GX_COLOR1A1) {
+        GDWriteXFCmd(static_cast<u16>(0x1010u + (static_cast<u32>(chan) - static_cast<u32>(GX_COLOR0A0))), reg);
+    }
+}
 void GDSetLightAttn(GXLightID, f32, f32, f32, f32, f32, f32) {}
 void GDSetLightSpot(GXLightID, f32, GXSpotFn) {}
 void GDSetLightDistAttn(GXLightID, f32, f32, GXDistAttnFn) {}
