@@ -52,13 +52,13 @@ impl TargetProfile {
         }
     }
 
-    /// Downscaled max dimension for 3D BMD/BDL world & model textures (4x-16x less VRAM/bandwidth
-    /// with hardware DXT1 compression while keeping 2D UI/HUD crisp at `default_max_tex`).
+    /// Max dimension for 3D BMD/BDL world & model textures: keeps <=256px GameCube CMPR
+    /// lossless at 4 bpp GU_PSM_DXT1 on Slim/PPSSPP while downscaling oversized 512px maps.
     pub fn default_world_max_tex(self) -> u16 {
         match self {
-            Self::Slim64Mb => 128,
-            Self::Fat32Mb => 64,
-            Self::HighQuality => 256,
+            Self::Slim64Mb => 256,
+            Self::Fat32Mb => 128,
+            Self::HighQuality => 512,
         }
     }
 

@@ -7,6 +7,7 @@ pub mod gcm;
 pub mod gx_tex;
 pub mod pak;
 pub mod psp_disc;
+pub mod psp_prompts;
 pub mod rarc;
 pub mod synth;
 pub mod yaz0;
@@ -16,6 +17,7 @@ use audio_thp::{MediaIndex, parse_ast_header, parse_thp_header};
 use builder::{VerificationReport, build_psp_runtime, locate_repo_root, verify_port_directory};
 use gcm::DiscReader;
 use gx_tex::{ConvertedPspTexture, extract_and_convert_bmd_textures, parse_and_convert_bti};
+use psp_prompts::maybe_replace_button_bti;
 use pak::{
     ControlsConfig, PakPayload, TPPK_COMP_RAW, TPPK_COMP_YAZ0, TPPK_FLAG_AUDIO_INDEX,
     TPPK_FLAG_TEX_CACHE_PRESENT, TPPK_FLAG_YAZ0_DECOMPRESSED, TargetProfile, create_zip_from_dir,
@@ -198,7 +200,7 @@ where
     struct ProcessedItem {
         payload: PakPayload,
         was_yaz0: bool,
-        textures: Vec<ConvertedPspTexture>,
+        textures: Vec<(ConvertedPspTexture, bool)>,
         ast: Option<audio_thp::AstTrackInfo>,
         thp: Option<audio_thp::ThpMovieInfo>,
         is_baa: bool,
@@ -243,20 +245,28 @@ where
                     for rf in rarc_files {
                         let rname = rf.file_name.to_ascii_lowercase();
                         if rname.ends_with(".bti") {
-                            if let Some(conv) = parse_and_convert_bti(rf.data, max_tex) {
-                                textures.push(conv);
+                            if let Some(conv) = maybe_replace_button_bti(&rf.file_name, rf.data, max_tex) {
+                                textures.push((conv, true));
+                            } else if let Some(conv) = parse_and_convert_bti(rf.data, max_tex) {
+                                textures.push((conv, false));
                             }
                         } else if rname.ends_with(".bmd") || rname.ends_with(".bdl") {
-                            textures.extend(extract_and_convert_bmd_textures(rf.data, world_max_tex));
+                            for conv in extract_and_convert_bmd_textures(rf.data, world_max_tex) {
+                                textures.push((conv, false));
+                            }
                         }
                     }
                 }
             } else if lower.ends_with(".bti") {
-                if let Some(conv) = parse_and_convert_bti(inspect_slice, max_tex) {
-                    textures.push(conv);
+                if let Some(conv) = maybe_replace_button_bti(&entry.path, inspect_slice, max_tex) {
+                    textures.push((conv, true));
+                } else if let Some(conv) = parse_and_convert_bti(inspect_slice, max_tex) {
+                    textures.push((conv, false));
                 }
             } else if lower.ends_with(".bmd") || lower.ends_with(".bdl") {
-                textures.extend(extract_and_convert_bmd_textures(inspect_slice, world_max_tex));
+                for conv in extract_and_convert_bmd_textures(inspect_slice, world_max_tex) {
+                    textures.push((conv, false));
+                }
             } else if lower.ends_with(".ast") {
                 ast = parse_ast_header(&entry.path, inspect_slice);
             } else if lower.ends_with(".thp") {
@@ -291,7 +301,7 @@ where
         .collect();
 
     let mut payloads = Vec::with_capacity(processed.len());
-    let mut dedup_textures: HashMap<u64, ConvertedPspTexture> = HashMap::new();
+    let mut dedup_textures: HashMap<u64, (ConvertedPspTexture, bool)> = HashMap::new();
     let mut media_index = MediaIndex::default();
     let mut yaz0_arcs = 0usize;
 
@@ -308,13 +318,19 @@ where
         if item.is_baa {
             media_index.baa_archives.push(item.payload.fst.path.clone());
         }
-        for tex in item.textures {
-            dedup_textures.entry(tex.gx_hash).or_insert(tex);
+        for (tex, is_prompt) in item.textures {
+            if is_prompt {
+                dedup_textures.insert(tex.gx_hash, (tex, true));
+            } else {
+                dedup_textures.entry(tex.gx_hash).or_insert((tex, false));
+            }
         }
         payloads.push(item.payload);
     }
 
-    let mut tex_list: Vec<ConvertedPspTexture> = dedup_textures.into_values().collect();
+    let psp_prompts_replaced = dedup_textures.values().filter(|(_, p)| *p).count();
+    let mut tex_list: Vec<ConvertedPspTexture> =
+        dedup_textures.into_values().map(|(t, _)| t).collect();
     tex_list.sort_by_key(|t| t.gx_hash);
     let dxt1_fastpath = tex_list
         .iter()
@@ -359,12 +375,13 @@ where
 
     let elapsed_secs = t0.elapsed().as_secs_f32();
     log(&format!(
-        "Converted in {:.2}s: {} FST entries ({} Yaz0), {} PSP GU textures ({} DXT1), {} AST, {} THP",
+        "Converted in {:.2}s: {} FST entries ({} Yaz0), {} PSP GU textures ({} DXT1, {} PSP button prompts), {} AST, {} THP",
         elapsed_secs,
         payloads.len(),
         yaz0_arcs,
         tex_list.len(),
         dxt1_fastpath,
+        psp_prompts_replaced,
         media_index.ast_tracks.len(),
         media_index.thp_movies.len()
     ));

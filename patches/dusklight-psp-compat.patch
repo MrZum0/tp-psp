@@ -72,6 +72,35 @@ index 74026d9..2465dec 100644
                                      mUpdateSamplesLeft = i_dspChannel->mSamplesLeft;
                                      mChannelUpdateFlags |= CHANNEL_UPDATE_SAMPLES_LEFT;
                                  }
+diff --git a/libs/JSystem/src/JAudio2/JASTaskThread.cpp b/libs/JSystem/src/JAudio2/JASTaskThread.cpp
+index 6f7222e..e640fe5 100644
+--- a/libs/JSystem/src/JAudio2/JASTaskThread.cpp
++++ b/libs/JSystem/src/JAudio2/JASTaskThread.cpp
+@@ -102,11 +102,24 @@ void* JASTaskThread::run() {
+             OSSleepThread(&threadQueue_);
+         }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++        if (callstack == NULL) {
++            continue;
++        }
++        if (callstack->callback_ != NULL) {
++            if (callstack->msgType_) {
++                callstack->callback_(callstack->msg.buffer);
++            } else {
++                callstack->callback_(callstack->msg.bufferPtr);
++            }
++        }
++#else
+         if (callstack->msgType_) {
+             callstack->callback_(callstack->msg.buffer);
+         } else {
+             callstack->callback_(callstack->msg.bufferPtr);
+         }
++#endif
+ 
+         JASKernel::getCommandHeap()->free(callstack);
+     } while (true);
 diff --git a/libs/JSystem/src/JKernel/JKRExpHeap.cpp b/libs/JSystem/src/JKernel/JKRExpHeap.cpp
 index dc88090..415642f 100644
 --- a/libs/JSystem/src/JKernel/JKRExpHeap.cpp
@@ -150,7 +179,7 @@ index 3c329e0..6f08441 100644
  JKRHeap* JKRHeap::sCurrentHeap;
  #endif
 diff --git a/libs/JSystem/src/JUtility/JUTResFont.cpp b/libs/JSystem/src/JUtility/JUTResFont.cpp
-index 3f31961..60fdcf4 100644
+index 3f31961..e7ea9ef 100644
 --- a/libs/JSystem/src/JUtility/JUTResFont.cpp
 +++ b/libs/JSystem/src/JUtility/JUTResFont.cpp
 @@ -58,6 +58,12 @@ bool JUTResFont::initiate(const ResFONT* pFont, JKRHeap* pHeap) {
@@ -166,7 +195,17 @@ index 3f31961..60fdcf4 100644
      if (mGly1BlockNum != 1) {
          CRASH("mGly1BlockNum must be 1!");
      }
-@@ -491,7 +497,7 @@ void JUTResFont::loadImage(int code, GXTexMapID id FONT_DRAW_CTX){
+@@ -345,6 +351,9 @@ f32 JUTResFont::drawChar_scale(f32 pos_x, f32 pos_y, f32 scale_x, f32 scale_y, i
+ #if TARGET_PC
+ void JUTResFont::pushDrawState() {
+     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++#if defined(TARGET_PSP) || defined(__PSP__)
++    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_U16, 15);
++#endif
+ }
+ 
+ void JUTResFont::popDrawState() {
+@@ -491,7 +500,7 @@ void JUTResFont::loadImage(int code, GXTexMapID id FONT_DRAW_CTX){
          mWidth = cellCol * cellW;
          mHeight = cellRow * cellH;
  
@@ -275,6 +314,97 @@ index c47cd17..5002a2c 100644
  
                  if (!open) {
                      if (kusaTex) {
+diff --git a/src/d/d_msg_out_font.cpp b/src/d/d_msg_out_font.cpp
+index 9cab28a..07bb7d1 100644
+--- a/src/d/d_msg_out_font.cpp
++++ b/src/d/d_msg_out_font.cpp
+@@ -103,22 +103,67 @@ void COutFont_c::createPane() {
+         mpPane[i] = JKR_NEW J2DPicture(img);
+         switch (i) {
+         case 0:
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // PSP Cross (X) — PlayStation Blue
++            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                     JUtility::TColor(110, 175, 255, 255));
++#else
+             mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
+                                      JUtility::TColor(98, 163, 46, 255));
++#endif
+             break;
+         case 1:
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // PSP Circle (O) — PlayStation Coral Red
++            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                     JUtility::TColor(245, 95, 95, 255));
++#else
+             mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
+                                      JUtility::TColor(200, 39, 39, 255));
++#endif
+             break;
+         case 2:
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // PSP D-Pad (Camera / C-Stick) — Bright Gold
++            mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
++                                     JUtility::TColor(240, 215, 115, 255));
++#else
+             mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
+                                      JUtility::TColor(255, 200, 50, 255));
++#endif
+             break;
+         case 3:
+         case 4:
++        case 8:
++            if (field_0x242 == 0x1) {
++                mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                         JUtility::TColor(150, 150, 150, 255));
++            } else {
++                mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
++                                         JUtility::TColor(220, 220, 220, 255));
++            }
++            break;
+         case 5:
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // PSP Square ([]) — PlayStation Pink
++            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                     JUtility::TColor(235, 125, 195, 255));
++#else
++            if (field_0x242 == 0x1) {
++                mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                         JUtility::TColor(120, 120, 120, 255));
++            } else {
++                mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
++                                         JUtility::TColor(200, 200, 200, 255));
++            }
++#endif
++            break;
+         case 6:
+-        case 8:
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // PSP Triangle (/\) — PlayStation Emerald Green
++            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                     JUtility::TColor(80, 215, 155, 255));
++#else
+             if (field_0x242 == 0x1) {
+                 mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
+                                          JUtility::TColor(120, 120, 120, 255));
+@@ -126,10 +171,17 @@ void COutFont_c::createPane() {
+                 mpPane[i]->setBlackWhite(JUtility::TColor(0, 0, 0, 0),
+                                          JUtility::TColor(200, 200, 200, 255));
+             }
++#endif
+             break;
+         case 7:
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // PSP SELECT (maps from GC Z) — Sleek Steel Blue
++            mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
++                                     JUtility::TColor(145, 185, 235, 255));
++#else
+             mpPane[i]->setBlackWhite(JUtility::TColor(255, 255, 255, 0),
+                                      JUtility::TColor(80, 70, 165, 255));
++#endif
+             break;
+         case 9:
+         case 0xe:
 diff --git a/src/dusk/audio/Adpcm.cpp b/src/dusk/audio/Adpcm.cpp
 index 67b9ac9..91297a3 100644
 --- a/src/dusk/audio/Adpcm.cpp

@@ -447,12 +447,6 @@ pub fn encode_rgba_to_psp_dxt1(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
         for bx in 0..bw {
             let mut blk = [[0u8; 4]; 16];
             let mut has_alpha = false;
-            let mut min_r = 255u8;
-            let mut min_g = 255u8;
-            let mut min_b = 255u8;
-            let mut max_r = 0u8;
-            let mut max_g = 0u8;
-            let mut max_b = 0u8;
 
             for y in 0..4 {
                 let py = (by * 4 + y).min(h - 1);
@@ -463,35 +457,45 @@ pub fn encode_rgba_to_psp_dxt1(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
                     blk[y * 4 + x] = c;
                     if c[3] < 128 {
                         has_alpha = true;
-                    } else {
-                        min_r = min_r.min(c[0]);
-                        min_g = min_g.min(c[1]);
-                        min_b = min_b.min(c[2]);
-                        max_r = max_r.max(c[0]);
-                        max_g = max_g.max(c[1]);
-                        max_b = max_b.max(c[2]);
                     }
                 }
             }
 
-            // Inset bounding box slightly by 1/16 to reduce outlier endpoint error
-            if max_r >= min_r {
-                let ir = (max_r - min_r) >> 4;
-                let ig = (max_g - min_g) >> 4;
-                let ib = (max_b - min_b) >> 4;
-                min_r = min_r.saturating_add(ir);
-                min_g = min_g.saturating_add(ig);
-                min_b = min_b.saturating_add(ib);
-                max_r = max_r.saturating_sub(ir);
-                max_g = max_g.saturating_sub(ig);
-                max_b = max_b.saturating_sub(ib);
-            } else {
-                min_r = 0; min_g = 0; min_b = 0;
-                max_r = 0; max_g = 0; max_b = 0;
+            // Pick the two actual opaque pixels in the 4x4 block with maximum perceptual RGB
+            // distance (prevents bounding-box min/max from inventing fake purple/green hues!).
+            let mut c0_rgb = [0u8; 3];
+            let mut c1_rgb = [0u8; 3];
+            let mut opaque_idx = [0usize; 16];
+            let mut opaque_cnt = 0usize;
+            for i in 0..16 {
+                if blk[i][3] >= 128 {
+                    opaque_idx[opaque_cnt] = i;
+                    opaque_cnt += 1;
+                }
+            }
+            if opaque_cnt > 0 {
+                c0_rgb = [blk[opaque_idx[0]][0], blk[opaque_idx[0]][1], blk[opaque_idx[0]][2]];
+                c1_rgb = c0_rgb;
+                let mut best_dist = 0u32;
+                for i in 0..opaque_cnt {
+                    let a = blk[opaque_idx[i]];
+                    for j in (i + 1)..opaque_cnt {
+                        let b = blk[opaque_idx[j]];
+                        let dr = a[0] as i32 - b[0] as i32;
+                        let dg = a[1] as i32 - b[1] as i32;
+                        let db = a[2] as i32 - b[2] as i32;
+                        let dist = (dr * dr * 2 + dg * dg * 4 + db * db) as u32;
+                        if dist > best_dist {
+                            best_dist = dist;
+                            c0_rgb = [a[0], a[1], a[2]];
+                            c1_rgb = [b[0], b[1], b[2]];
+                        }
+                    }
+                }
             }
 
-            let mut c0 = rgb888_to_565(max_r, max_g, max_b);
-            let mut c1 = rgb888_to_565(min_r, min_g, min_b);
+            let mut c0 = rgb888_to_565(c0_rgb[0], c0_rgb[1], c0_rgb[2]);
+            let mut c1 = rgb888_to_565(c1_rgb[0], c1_rgb[1], c1_rgb[2]);
 
             if has_alpha {
                 if c0 > c1 {
@@ -594,20 +598,11 @@ pub fn convert_gx_texture_ex(
         return None;
     }
     let gx_hash = compute_gx_tex_hash(tex_data, w, h, fmt);
-    // Gently downscale large 3D model/world textures (>= 128px) by 1 power-of-2 step when
-    // targeting Slim/Fat PSP profiles, keeping 2D UI/HUD crisp at full max_dim.
-    let target_w = if is_world_3d && w >= 128 && max_dim <= 128 {
-        (w / 2).max(16)
-    } else {
-        w
-    };
-    let target_h = if is_world_3d && h >= 128 && max_dim <= 128 {
-        (h / 2).max(16)
-    } else {
-        h
-    };
-    let pw = clamp_pow2(target_w, max_dim);
-    let ph = clamp_pow2(target_h, max_dim);
+    // Clamp cleanly to max_dim without double-halving so <=256px CMPR world textures convert
+    // losslessly to 4 bpp PSP GU_PSM_DXT1 (128x128 = 8 KiB, 256x256 = 32 KiB) while oversized
+    // 512px textures downscale gently to 256px (or 128px on Fat 32MB).
+    let pw = clamp_pow2(w, max_dim);
+    let ph = clamp_pow2(h, max_dim);
 
     // Zero-recompression CMPR -> PSP hardware DXT1 when already exact power-of-2 size
     if fmt == GX_TF_CMPR && w == pw && h == ph && (w & 3) == 0 && (h & 3) == 0 {
@@ -629,10 +624,10 @@ pub fn convert_gx_texture_ex(
     let rgba = resample_rgba_bilinear(&rgba_orig, w as usize, h as usize, pw as usize, ph as usize);
 
     // Pick compact PSP format:
-    // - GU_PSM_DXT1 (4 bpp!) for opaque or 1-bit cutout 3D world textures >= 16x16
+    // - GU_PSM_DXT1 (4 bpp!) for fully opaque 3D world textures (or downscaled CMPR) >= 16x16
     // - GU_PSM_5650 for opaque 2D/UI textures (best RGB precision)
-    // - GU_PSM_5551 for 1-bit cutout 2D/UI textures
-    // - GU_PSM_4444 for smooth translucent alpha
+    // - GU_PSM_5551 for 1-bit cutout textures (crisp edges without DXT1 haloing)
+    // - GU_PSM_4444 for smooth translucent alpha (logos, fonts, effects)
     let mut has_transparent = false;
     let mut has_semi_alpha = false;
     for px in rgba.chunks_exact(4) {
@@ -645,7 +640,14 @@ pub fn convert_gx_texture_ex(
         }
     }
 
-    if is_world_3d && !has_semi_alpha && pw >= 16 && ph >= 16 && (pw & 3) == 0 && (ph & 3) == 0 {
+    let allow_dxt1_reencode = is_world_3d
+        && pw >= 16
+        && ph >= 16
+        && (pw & 3) == 0
+        && (ph & 3) == 0
+        && (!has_transparent || (fmt == GX_TF_CMPR && !has_semi_alpha));
+
+    if allow_dxt1_reencode {
         let dxt1 = encode_rgba_to_psp_dxt1(&rgba, pw as usize, ph as usize);
         return Some(ConvertedPspTexture {
             gx_hash,
