@@ -647,7 +647,7 @@ index 3015130..33a52d6 100644
  typedef struct ModMeta {
      uint32_t struct_size;
 diff --git a/src/d/actor/d_a_alink_swindow.inc b/src/d/actor/d_a_alink_swindow.inc
-index 33f1fee..4a9382c 100644
+index 33f1fee..692e715 100644
 --- a/src/d/actor/d_a_alink_swindow.inc
 +++ b/src/d/actor/d_a_alink_swindow.inc
 @@ -40,8 +40,10 @@ void daAlink_c::setOriginalHeap(JKRExpHeap** i_ppheap, u32 i_size) {
@@ -658,7 +658,7 @@ index 33f1fee..4a9382c 100644
 +#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
          size *= 20; // Increase Link's heap size to prevent mods from crashing with higher-quality models.
 +#elif defined(TARGET_PSP) || defined(__PSP__)
-+        size += (size >> 2); // 1.25x headroom for 32-bit Dusklight structs (avoids 12.7 MiB GameHeap OOM!)
++        size += (size >> 3); // 1.125x headroom for 32-bit Dusklight structs (saves ~81 KiB GameHeap!)
  #endif
          JKRHeap* parent = mDoExt_getGameHeap();
  
@@ -735,6 +735,23 @@ index aabe220..d1362ab 100644
      if (daMP_Fail_alloc) {
          return 1;
      }
+diff --git a/src/d/actor/d_a_player.cpp b/src/d/actor/d_a_player.cpp
+index b91b7d0..bc1eff5 100644
+--- a/src/d/actor/d_a_player.cpp
++++ b/src/d/actor/d_a_player.cpp
+@@ -255,8 +255,11 @@ void daPy_anmHeap_c::createHeap(daPy_anmHeap_c::daAlinkHEAP_TYPE i_heapType, con
+     } else {
+         size = 0xA0;
+     }
+-#if TARGET_PC
++#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+     size *= 2;
++#elif defined(TARGET_PSP) || defined(__PSP__)
++    // 32-bit PSP matches GameCube pointer sizes; +12.5% cushion saves ~250 KiB in GameHeap
++    size += (size >> 3);
+ #endif
+ 
+     char* tmpWork;
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
 index 752389d..82d094e 100644
 --- a/src/d/actor/d_flower.inc
@@ -1172,6 +1189,45 @@ index 9cab28a..4037342 100644
              break;
          case 9:
          case 0xe:
+diff --git a/src/d/d_resorce.cpp b/src/d/d_resorce.cpp
+index 2629515..7f68a72 100644
+--- a/src/d/d_resorce.cpp
++++ b/src/d/d_resorce.cpp
+@@ -308,7 +308,8 @@ J3DModelData* dRes_info_c::loaderBasicBmd(u32 i_tag, void* i_data) {
+     }
+ 
+     // FRAME INTERP NOTE: Always create shared DL buffers so we can use J3DMaterial::diff()
+-#ifndef TARGET_PC
++    // On Sony PSP (frame interpolation Off), keep exact GameCube retail rule to save GameHeap RAM!
++#if !defined(TARGET_PC) || defined(TARGET_PSP) || defined(__PSP__)
+     if (i_tag == 'BMDR' || i_tag == 'BMWR')
+ #endif
+     {
+@@ -641,6 +642,11 @@ int dRes_info_c::setRes() {
+             mDataHeap = mDoExt_createSolidHeapFromGameToCurrent(0, 0);
+             if (mDataHeap == NULL) {
+                 OSReport_Error("<%s.arc> mDMCommandsetRes: can't alloc memory\n", mArchiveName);
++                // Unmount the archive we just received from mDMCommand so it never leaks in ArchiveHeap/ZeldaHeap!
++                if (mArchive != NULL) {
++                    mArchive->unmount();
++                    mArchive = NULL;
++                }
+                 return -1;
+             }
+             JKRHEAP_NAMEF(mDataHeap, "Resource (%s)", mArchiveName);
+diff --git a/src/d/d_stage.cpp b/src/d/d_stage.cpp
+index 1416772..0a71156 100644
+--- a/src/d/d_stage.cpp
++++ b/src/d/d_stage.cpp
+@@ -394,7 +394,7 @@ static void dummy1(dStage_roomControl_c* roomControl) {
+ }
+ 
+ JKRExpHeap* dStage_roomControl_c::createMemoryBlock(int i_blockIdx, u32 i_heapSize) {
+-    #if TARGET_PC
++    #if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+     i_heapSize *= 2;
+     #endif
+ 
 diff --git a/src/dusk/audio/Adpcm.cpp b/src/dusk/audio/Adpcm.cpp
 index 67b9ac9..91297a3 100644
 --- a/src/dusk/audio/Adpcm.cpp
@@ -1815,6 +1871,23 @@ index 6d8c621..a3662a9 100644
  }
  
  DUSK_GAME_DATA fapGm_HIO_c g_HIO;
+diff --git a/src/f_op/f_op_actor_mng.cpp b/src/f_op/f_op_actor_mng.cpp
+index 2a87638..07bd3cb 100644
+--- a/src/f_op/f_op_actor_mng.cpp
++++ b/src/f_op/f_op_actor_mng.cpp
+@@ -736,8 +736,11 @@ u8 var_r30 = fopAcM::HeapAdjustEntry;
+ #endif
+ 
+     u32 size = i_size & 0xFFFFFF;
+-#if TARGET_PC
++#if TARGET_PC && !defined(TARGET_PSP) && !defined(__PSP__)
+     size *= 2;
++#elif defined(TARGET_PSP) || defined(__PSP__)
++    // 32-bit PSP matches GameCube pointer sizes; add +12.5% cushion instead of 2x bloat
++    size += (size >> 3);
+ #endif
+     bool result = fopAcM_entrySolidHeap_(i_actor, i_heapCallback, size);
+ #if DEBUG
 diff --git a/src/f_op/f_op_msg_mng.cpp b/src/f_op/f_op_msg_mng.cpp
 index 812c9ec..4ecc759 100644
 --- a/src/f_op/f_op_msg_mng.cpp
@@ -1883,6 +1956,32 @@ index 9be3b5d..8220817 100644
              const int audioMemSize = 0xA00000;
  #else
              const int audioMemSize = 0xB00000;
+diff --git a/src/m_Do/m_Do_dvd_thread.cpp b/src/m_Do/m_Do_dvd_thread.cpp
+index 35f918a..2913683 100644
+--- a/src/m_Do/m_Do_dvd_thread.cpp
++++ b/src/m_Do/m_Do_dvd_thread.cpp
+@@ -295,8 +295,21 @@ s32 mDoDvdThd_mountArchive_c::execute() {
+             OSReport_Error("mDoDvdThd_mountArchive_c::execute アーカイブヒープで再チャレンジ！\n");
+             heap = mDoExt_getArchiveHeapPtr();
+         } else if (!isGameHeap) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // Defense-in-depth on PSP: never let an archive spill starve GameHeap below 1.25 MiB
++            // (which would trigger cascade actor solid-heap failures and uninitialized vtable crashes).
++            JKRHeap* gh = mDoExt_getGameHeap();
++            if (gh != NULL && gh->getFreeSize() > 0x140000) {
++                OSReport_Error("mDoDvdThd_mountArchive_c::execute ゲームヒープで再チャレンジ！\n");
++                heap = gh;
++            } else {
++                isGameHeap = true;
++                heap = mDoExt_getJ2dHeap();
++            }
++#else
+             OSReport_Error("mDoDvdThd_mountArchive_c::execute ゲームヒープで再チャレンジ！\n");
+             heap = mDoExt_getGameHeap();
++#endif
+         } else if (!isJ2DHeap) {
+             OSReport_Error("mDoDvdThd_mountArchive_c::execute J2Dヒープで再チャレンジ！\n");
+             heap = mDoExt_getJ2dHeap();
 diff --git a/src/m_Do/m_Do_ext.cpp b/src/m_Do/m_Do_ext.cpp
 index f2f4216..afb3c37 100644
 --- a/src/m_Do/m_Do_ext.cpp

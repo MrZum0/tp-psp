@@ -845,7 +845,7 @@ impl PorterApp {
                 } else {
                     self.rebuild_from_source = false;
                     ui.label(
-                        RichText::new("✓ Bundled v0.7.4 PSP Runtime Ready (Fixed title demo & S_MV000 hang, whole-DL batching, frustum culling & 30 FPS)")
+                        RichText::new("✓ Bundled v0.7.5 PSP Runtime Ready (Fixed Ordon Village OOM crash, transparent title floor, white logo & multi-segment 30 FPS DL cache)")
                             .small()
                             .color(GREEN_OK),
                     );
@@ -1610,7 +1610,7 @@ impl PorterApp {
                 .color(Color32::WHITE),
         );
         ui.label(
-            RichText::new("v0.7.4 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
+            RichText::new("v0.7.5 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
                 .color(GOLD),
         );
         ui.add_space(14.0);

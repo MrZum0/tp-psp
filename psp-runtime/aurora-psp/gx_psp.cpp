@@ -248,14 +248,30 @@ struct CachedTexture {
 
 constexpr uint16_t kTexPoolCapacity = 1536;
 constexpr uint16_t kInvalidTexSlot = 0xFFFFu;
-constexpr uint32_t kMaxTexRamBytes = 2048u * 1024u; // 2.0 MiB swizzled RAM texture spillover tier (GE DMAs directly!)
+constexpr uint32_t kMaxTexRamBytes = 1536u * 1024u; // 1.5 MiB swizzled RAM texture spillover tier (GE DMAs directly!)
 uint32_t g_texRamBytesUsed = 0;
 CachedTexture g_texPool[kTexPoolCapacity]{};
 uint16_t g_texFreeList[kTexPoolCapacity]{};
 uint16_t g_texFreeCount = 0;
 bool g_texPoolInitDone = false;
 std::unordered_map<uint64_t, uint16_t> g_texKeyToPool;
-std::vector<uint8_t> g_texDecodeScratch;
+uint8_t* g_texDecodeScratch = nullptr;
+size_t g_texDecodeScratchCap = 0;
+uint8_t* g_texAlphaScratch = nullptr;
+size_t g_texAlphaScratchCap = 0;
+uint8_t* g_texCompScratch = nullptr;
+size_t g_texCompScratchCap = 0;
+
+static bool ensure_tex_scratch(uint8_t*& buf, size_t& cap, size_t needed) {
+    if (needed == 0) return false;
+    if (buf && cap >= needed) return true;
+    const size_t aligned = (needed + 4095u) & ~static_cast<size_t>(4095u);
+    void* grown = std::realloc(buf, aligned);
+    if (!grown) return false;
+    buf = static_cast<uint8_t*>(grown);
+    cap = aligned;
+    return true;
+}
 
 static void init_tex_pool() {
     if (g_texPoolInitDone) return;
@@ -601,6 +617,7 @@ struct GxState {
     bool chanAlphaEnable[2]{false, false};
     bool tevDirty = true;
     int cachedTevMapIdx = -2;
+    int cachedTevAlphaMapIdx = -2;
     TevEvalResult cachedTev{};
 
     // Direct inline FIFO byte assembler for GXCmd1u* (zero heap allocations!)
@@ -787,8 +804,8 @@ int map_gx_blend_factor(GXBlendFactor f, bool isSrc) {
     switch (f) {
     case GX_BL_ZERO:        return GU_FIX;
     case GX_BL_ONE:         return GU_FIX;
-    case GX_BL_SRCCLR:      return GU_SRC_COLOR;
-    case GX_BL_INVSRCCLR:   return GU_ONE_MINUS_SRC_COLOR;
+    case GX_BL_SRCCLR:      return isSrc ? GU_DST_COLOR : GU_SRC_COLOR;
+    case GX_BL_INVSRCCLR:   return isSrc ? GU_ONE_MINUS_DST_COLOR : GU_ONE_MINUS_SRC_COLOR;
     case GX_BL_SRCALPHA:    return GU_SRC_ALPHA;
     case GX_BL_INVSRCALPHA: return GU_ONE_MINUS_SRC_ALPHA;
     case GX_BL_DSTALPHA:    return GU_DST_ALPHA;
@@ -832,7 +849,8 @@ static inline int resolve_konst_alpha(GXTevKAlphaSel sel) {
     return 255;
 }
 
-static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C, bool& outUsesRas0A) {
+static TevRegS10 eval_tev_pass(int activeMapIdx, int alphaMapIdx, int texVal,
+                               bool& outUsesRas0C, bool& outUsesRas0A) {
     const int numStages = std::clamp<int>(g_gx.numTevStages, 1, 16);
     TevRegS10 regs[4];
     for (int i = 0; i < 4; ++i) regs[i] = g_gx.tevReg[i];
@@ -841,8 +859,9 @@ static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C,
 
     for (int s = 0; s < numStages; ++s) {
         // Active texture sample for this stage:
-        // Only vary with `texVal` when this stage samples the bound `activeMapIdx`!
-        // For secondary non-bound textures (e.g. eye_kage01 shadow / highlight02 glint),
+        // Only vary with `texVal` when this stage samples the bound `activeMapIdx`
+        // (or `alphaMapIdx` for composited 2-texture alpha-cutout logos/decals)!
+        // For other non-bound secondary textures (e.g. eye_kage01 shadow / highlight02 glint),
         // evaluate at their neutral pass-through value so they never crush the primary
         // diffuse/eyeball texture to flat shadow, white, or black!
         int stTexC = 255;
@@ -852,9 +871,10 @@ static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C,
             const int midx = static_cast<int>(m);
             const auto& slot = g_gx.textures[midx];
             if (slot.valid && slot.data && !is_efb_copy_tex(slot.data)) {
+                const bool hasSeparateAlpha = (alphaMapIdx >= 0 && alphaMapIdx != activeMapIdx);
                 if (activeMapIdx < 0 || midx == activeMapIdx) {
                     stTexC = texVal;
-                    stTexA = texVal;
+                    stTexA = hasSeparateAlpha ? 255 : texVal;
                 } else {
                     const GXTevColorArg ca = g_gx.tevColorIn[s][0];
                     const GXTevColorArg cc = g_gx.tevColorIn[s][2];
@@ -865,13 +885,17 @@ static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C,
                     } else {
                         stTexC = 255; // Neutral for CPREV * TEX or lerp(shadow, CPREV, TEX)
                     }
-                    const GXTevAlphaArg aa = g_gx.tevAlphaIn[s][0];
-                    const GXTevAlphaArg ac = g_gx.tevAlphaIn[s][2];
-                    const GXTevAlphaArg ad = g_gx.tevAlphaIn[s][3];
-                    if (ad == GX_CA_APREV || (ac == GX_CA_TEXA && aa == GX_CA_APREV)) {
-                        stTexA = 0;
+                    if (hasSeparateAlpha && midx == alphaMapIdx) {
+                        stTexA = texVal;
                     } else {
-                        stTexA = 255;
+                        const GXTevAlphaArg aa = g_gx.tevAlphaIn[s][0];
+                        const GXTevAlphaArg ac = g_gx.tevAlphaIn[s][2];
+                        const GXTevAlphaArg ad = g_gx.tevAlphaIn[s][3];
+                        if (ad == GX_CA_APREV || (ac == GX_CA_TEXA && aa == GX_CA_APREV)) {
+                            stTexA = 0;
+                        } else {
+                            stTexA = 255;
+                        }
                     }
                 }
             }
@@ -995,10 +1019,12 @@ static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C,
         const u8 aOut = g_gx.tevAlphaOutReg[s] & 3u;
         const int16_t na = evalChan(aa, ba, ca, da, g_gx.tevAlphaOp[s], g_gx.tevAlphaBias[s],
                                     g_gx.tevAlphaScale[s], g_gx.tevAlphaClamp[s]);
+        // Must use alpha-channel dependency `uaA` (never color-channel `uA`!), otherwise
+        // multi-stage lit terrain/bridge floors falsely inherit vertex-blend alpha and turn transparent!
         const bool nextHasRasA = uaD ||
-                                 uA ||
-                                 (aArgC != GX_CA_ZERO && uaB) ||
-                                 (aArgA != aArgB && uaC);
+                                 (ca < 255 && uaA) ||
+                                 (ca > 0 && uaB) ||
+                                 (aa != ba && uaC);
 
         regs[cOut].r = nr; regs[cOut].g = ng; regs[cOut].b = nb;
         hasRasC[cOut] = nextHasRasC;
@@ -1016,13 +1042,15 @@ static TevRegS10 eval_tev_pass(int activeMapIdx, int texVal, bool& outUsesRas0C,
     };
 }
 
-static const TevEvalResult& get_cached_tev_state(int activeMapIdx) {
-    if (!g_gx.tevDirty && g_gx.cachedTevMapIdx == activeMapIdx) {
+static const TevEvalResult& get_cached_tev_state(int activeMapIdx, int alphaMapIdx = -1) {
+    if (!g_gx.tevDirty && g_gx.cachedTevMapIdx == activeMapIdx &&
+        g_gx.cachedTevAlphaMapIdx == alphaMapIdx) {
         return g_gx.cachedTev;
     }
 
     // O(1) fast path for the common 1-stage GX_MODULATE (ZERO, TEXC, RASC, ZERO) draw!
     if (g_gx.numTevStages == 1 && activeMapIdx >= 0 &&
+        (alphaMapIdx < 0 || alphaMapIdx == activeMapIdx) &&
         g_gx.tevTexMap[0] == static_cast<GXTexMapID>(activeMapIdx) &&
         g_gx.tevOp[0] != GX_DECAL &&
         g_gx.tevColorOp[0] == 0 && g_gx.tevColorBias[0] == 0 && g_gx.tevColorScale[0] == 0 &&
@@ -1047,17 +1075,18 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx) {
         res.isIdentityMod = (!res.rasColorFromReg && !res.rasAlphaFromReg);
         g_gx.cachedTev = res;
         g_gx.cachedTevMapIdx = activeMapIdx;
+        g_gx.cachedTevAlphaMapIdx = alphaMapIdx;
         g_gx.tevDirty = false;
         return g_gx.cachedTev;
     }
 
     TevEvalResult res{};
     bool usesRas0C = false, usesRas0A = false;
-    const TevRegS10 out1 = eval_tev_pass(activeMapIdx, 255, usesRas0C, usesRas0A);
+    const TevRegS10 out1 = eval_tev_pass(activeMapIdx, alphaMapIdx, 255, usesRas0C, usesRas0A);
     TevRegS10 out0 = out1;
     if (activeMapIdx >= 0) {
         bool dummyC = false, dummyA = false;
-        out0 = eval_tev_pass(activeMapIdx, 0, dummyC, dummyA);
+        out0 = eval_tev_pass(activeMapIdx, alphaMapIdx, 0, dummyC, dummyA);
         usesRas0C = usesRas0C || dummyC;
         usesRas0A = usesRas0A || dummyA;
     }
@@ -1117,6 +1146,7 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx) {
 
     g_gx.cachedTev = res;
     g_gx.cachedTevMapIdx = activeMapIdx;
+    g_gx.cachedTevAlphaMapIdx = alphaMapIdx;
     g_gx.tevDirty = false;
     return g_gx.cachedTev;
 }
@@ -1258,6 +1288,87 @@ static inline uint32_t alloc_tex_vram_with_evict(uint32_t bytes) {
     return off;
 }
 
+// Decode a GameCube GX texture slot into linear 16bpp PSP pixels (`GU_PSM_4444` or `GU_PSM_5650`),
+// automatically 2x box-downsampling oversized (>512px, up to 1024px) GameCube banners/logos
+// (e.g. Title.arc) into <=512px so PSP GU hardware never drops them to a solid white rectangle!
+static bool decode_gx_slot_to_16bpp(const GxTexSlot& slot, uint32_t srcTexBytes, uint8_t dstPsm,
+                                    uint8_t*& scratchBuf, size_t& scratchCap,
+                                    uint16_t& outW, uint16_t& outH) {
+    if (slot.width == 0 || slot.height == 0 || slot.width > 1024 || slot.height > 1024) {
+        return false;
+    }
+    const uint32_t fullBytes = static_cast<uint32_t>(slot.width) * static_cast<uint32_t>(slot.height) * 2u;
+    if (!ensure_tex_scratch(scratchBuf, scratchCap, fullBytes)) {
+        return false;
+    }
+    std::memset(scratchBuf, 0, fullBytes);
+
+    TpGxTexDecodeParams dp{};
+    dp.src_gx = static_cast<const uint8_t*>(slot.data);
+    dp.src_len = srcTexBytes;
+    if (slot.tlutName < 20 && g_gx.tluts[slot.tlutName].data &&
+        is_valid_psp_ptr(g_gx.tluts[slot.tlutName].data, 32)) {
+        dp.tlut_data = static_cast<const uint8_t*>(g_gx.tluts[slot.tlutName].data);
+        dp.tlut_fmt = static_cast<uint32_t>(g_gx.tluts[slot.tlutName].fmt);
+    }
+    dp.dst_gu = scratchBuf;
+    dp.dst_cap = fullBytes;
+    dp.width = slot.width;
+    dp.height = slot.height;
+    dp.gx_fmt = static_cast<uint8_t>(slot.fmt);
+    dp.dst_psm = dstPsm;
+    dp.swizzle = 0;
+
+    if (tp_rust_gx_decode_tex(&dp) == 0) {
+        return false;
+    }
+
+    uint16_t dw = slot.width;
+    uint16_t dh = slot.height;
+    if (dw > 512 || dh > 512) {
+        const uint16_t sx = (dw > 512) ? 2u : 1u;
+        const uint16_t sy = (dh > 512) ? 2u : 1u;
+        const uint16_t nw = static_cast<uint16_t>((dw + sx - 1u) / sx);
+        const uint16_t nh = static_cast<uint16_t>((dh + sy - 1u) / sy);
+        auto* px = reinterpret_cast<uint16_t*>(scratchBuf);
+        for (uint16_t y = 0; y < nh; ++y) {
+            const uint16_t sy0 = static_cast<uint16_t>(y * sy);
+            const uint16_t sy1 = static_cast<uint16_t>(std::min<uint16_t>(sy0 + sy - 1u, dh - 1u));
+            for (uint16_t x = 0; x < nw; ++x) {
+                const uint16_t sx0 = static_cast<uint16_t>(x * sx);
+                const uint16_t sx1 = static_cast<uint16_t>(std::min<uint16_t>(sx0 + sx - 1u, dw - 1u));
+                const uint16_t p00 = px[sy0 * dw + sx0];
+                const uint16_t p10 = px[sy0 * dw + sx1];
+                const uint16_t p01 = px[sy1 * dw + sx0];
+                const uint16_t p11 = px[sy1 * dw + sx1];
+                if (dstPsm == GU_PSM_5650) {
+                    const uint32_t r = ((p00 & 0x1Fu) + (p10 & 0x1Fu) + (p01 & 0x1Fu) + (p11 & 0x1Fu) + 2u) >> 2;
+                    const uint32_t g = (((p00 >> 5) & 0x3Fu) + ((p10 >> 5) & 0x3Fu) +
+                                        ((p01 >> 5) & 0x3Fu) + ((p11 >> 5) & 0x3Fu) + 2u) >> 2;
+                    const uint32_t b = (((p00 >> 11) & 0x1Fu) + ((p10 >> 11) & 0x1Fu) +
+                                        ((p01 >> 11) & 0x1Fu) + ((p11 >> 11) & 0x1Fu) + 2u) >> 2;
+                    px[y * nw + x] = static_cast<uint16_t>((r & 0x1Fu) | ((g & 0x3Fu) << 5) | ((b & 0x1Fu) << 11));
+                } else {
+                    const uint32_t r = ((p00 & 0xFu) + (p10 & 0xFu) + (p01 & 0xFu) + (p11 & 0xFu) + 2u) >> 2;
+                    const uint32_t g = (((p00 >> 4) & 0xFu) + ((p10 >> 4) & 0xFu) +
+                                        ((p01 >> 4) & 0xFu) + ((p11 >> 4) & 0xFu) + 2u) >> 2;
+                    const uint32_t b = (((p00 >> 8) & 0xFu) + ((p10 >> 8) & 0xFu) +
+                                        ((p01 >> 8) & 0xFu) + ((p11 >> 8) & 0xFu) + 2u) >> 2;
+                    const uint32_t a = (((p00 >> 12) & 0xFu) + ((p10 >> 12) & 0xFu) +
+                                        ((p01 >> 12) & 0xFu) + ((p11 >> 12) & 0xFu) + 2u) >> 2;
+                    px[y * nw + x] = static_cast<uint16_t>((r & 0xFu) | ((g & 0xFu) << 4) |
+                                                           ((b & 0xFu) << 8) | ((a & 0xFu) << 12));
+                }
+            }
+        }
+        dw = nw;
+        dh = nh;
+    }
+    outW = dw;
+    outH = dh;
+    return true;
+}
+
 const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     if (!slot.valid || !slot.data || slot.width == 0 || slot.height == 0) return nullptr;
     // Ultra-fast same-frame slot cache hit (3 cycles, zero sentinel memcpy or hash-table probe!)
@@ -1371,55 +1482,75 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     }
 
     // 2) Runtime fallback: decode via Rust `tp_rust_gx_decode_tex` + `tp_rust_swizzle_tex`
-    // Reject oversized textures (> 512 in either axis) that PSP GU hardware cannot sample.
-    if (slot.width > 512 || slot.height > 512) {
+    // Automatically downsamples oversized (>512px, up to 1024px) textures instead of dropping them!
+    if (slot.width > 1024 || slot.height > 1024) {
         return nullptr;
     }
-    const uint16_t pw = next_pow2_clamped(slot.width);
-    const uint16_t ph = next_pow2_clamped(slot.height);
-    const uint8_t dstPsm = (slot.fmt == GX_TF_CMPR && (slot.width & 3) == 0 && (slot.height & 3) == 0 &&
-                            slot.width == pw && slot.height == ph)
+
+    uint16_t dw = slot.width;
+    uint16_t dh = slot.height;
+    const bool directDxt1 = (slot.width <= 512 && slot.height <= 512 &&
+                             slot.fmt == GX_TF_CMPR && (slot.width & 3) == 0 && (slot.height & 3) == 0 &&
+                             slot.width == next_pow2_clamped(slot.width) &&
+                             slot.height == next_pow2_clamped(slot.height));
+    const uint8_t dstPsm = directDxt1
                                ? GU_PSM_DXT1
                                : ((slot.fmt == GX_TF_RGB565) ? GU_PSM_5650 : GU_PSM_4444);
 
-    const uint32_t rowBytes = (dstPsm == GU_PSM_DXT1) ? (pw / 2u) : (pw * 2u);
-    const uint32_t outBytes = (dstPsm == GU_PSM_DXT1) ? ((pw / 4u) * (ph / 4u) * 8u) : (rowBytes * ph);
+    uint16_t pw = 8;
+    uint16_t ph = 8;
+    uint32_t rowBytes = 0;
+    uint32_t outBytes = 0;
 
-    if (g_texDecodeScratch.size() < outBytes) {
-        g_texDecodeScratch.resize(outBytes);
-    }
-    std::memset(g_texDecodeScratch.data(), 0, outBytes);
-
-    TpGxTexDecodeParams dp{};
-    dp.src_gx = static_cast<const uint8_t*>(slot.data);
-    dp.src_len = srcTexBytes;
-    if (slot.tlutName < 20 && g_gx.tluts[slot.tlutName].data &&
-        is_valid_psp_ptr(g_gx.tluts[slot.tlutName].data, 32)) {
-        dp.tlut_data = static_cast<const uint8_t*>(g_gx.tluts[slot.tlutName].data);
-        dp.tlut_fmt = static_cast<uint32_t>(g_gx.tluts[slot.tlutName].fmt);
-    }
-    dp.dst_gu = g_texDecodeScratch.data();
-    dp.dst_cap = outBytes;
-    dp.width = slot.width;
-    dp.height = slot.height;
-    dp.gx_fmt = static_cast<uint8_t>(slot.fmt);
-    dp.dst_psm = dstPsm;
-    dp.swizzle = 0;
-
-    if (tp_rust_gx_decode_tex(&dp) == 0) {
-        return nullptr;
-    }
-
-    // Repack rows to power-of-two `pw` stride when source width != pw so GU stride matches cleanly
-    if (dstPsm != GU_PSM_DXT1 && slot.width < pw) {
-        const uint32_t srcRowBytes = static_cast<uint32_t>(slot.width) * 2u;
-        for (int y = static_cast<int>(slot.height) - 1; y >= 0; --y) {
-            uint8_t* dstRow = g_texDecodeScratch.data() + static_cast<size_t>(y) * rowBytes;
-            const uint8_t* srcRow = g_texDecodeScratch.data() + static_cast<size_t>(y) * srcRowBytes;
-            std::memmove(dstRow, srcRow, srcRowBytes);
-            if (rowBytes > srcRowBytes) {
-                std::memset(dstRow + srcRowBytes, 0, rowBytes - srcRowBytes);
+    if (directDxt1) {
+        pw = slot.width;
+        ph = slot.height;
+        rowBytes = pw / 2u;
+        outBytes = (pw / 4u) * (ph / 4u) * 8u;
+        if (!ensure_tex_scratch(g_texDecodeScratch, g_texDecodeScratchCap, outBytes)) {
+            return nullptr;
+        }
+        std::memset(g_texDecodeScratch, 0, outBytes);
+        TpGxTexDecodeParams dp{};
+        dp.src_gx = static_cast<const uint8_t*>(slot.data);
+        dp.src_len = srcTexBytes;
+        dp.dst_gu = g_texDecodeScratch;
+        dp.dst_cap = outBytes;
+        dp.width = slot.width;
+        dp.height = slot.height;
+        dp.gx_fmt = static_cast<uint8_t>(slot.fmt);
+        dp.dst_psm = GU_PSM_DXT1;
+        dp.swizzle = 0;
+        if (tp_rust_gx_decode_tex(&dp) == 0) {
+            return nullptr;
+        }
+    } else {
+        if (!decode_gx_slot_to_16bpp(slot, srcTexBytes, dstPsm,
+                                     g_texDecodeScratch, g_texDecodeScratchCap, dw, dh)) {
+            return nullptr;
+        }
+        pw = next_pow2_clamped(dw);
+        ph = next_pow2_clamped(dh);
+        rowBytes = static_cast<uint32_t>(pw) * 2u;
+        outBytes = rowBytes * ph;
+        if (!ensure_tex_scratch(g_texDecodeScratch, g_texDecodeScratchCap, outBytes)) {
+            return nullptr;
+        }
+        // Repack rows to power-of-two `pw` stride when decoded width != pw so GU stride matches cleanly
+        if (dw < pw) {
+            const uint32_t srcRowBytes = static_cast<uint32_t>(dw) * 2u;
+            for (int y = static_cast<int>(dh) - 1; y >= 0; --y) {
+                uint8_t* dstRow = g_texDecodeScratch + static_cast<size_t>(y) * rowBytes;
+                const uint8_t* srcRow = g_texDecodeScratch + static_cast<size_t>(y) * srcRowBytes;
+                std::memmove(dstRow, srcRow, srcRowBytes);
+                if (rowBytes > srcRowBytes) {
+                    std::memset(dstRow + srcRowBytes, 0, rowBytes - srcRowBytes);
+                }
             }
+        }
+        if (dh < ph) {
+            std::memset(g_texDecodeScratch + static_cast<size_t>(dh) * rowBytes, 0,
+                        static_cast<size_t>(ph - dh) * rowBytes);
         }
     }
 
@@ -1440,9 +1571,9 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     ct.pspPsm = dstPsm;
     ct.swizzled = doSwizzle ? 1 : 0;
     ct.byteSize = outBytes;
-    // Runtime fallback pads non-pow2 textures into [0..slot.width, 0..slot.height] inside pw x ph
-    ct.uScale = (pw > 0) ? (static_cast<float>(slot.width) / static_cast<float>(pw)) : 1.0f;
-    ct.vScale = (ph > 0) ? (static_cast<float>(slot.height) / static_cast<float>(ph)) : 1.0f;
+    // Runtime fallback pads non-pow2 textures into [0..dw, 0..dh] inside pw x ph
+    ct.uScale = (pw > 0) ? (static_cast<float>(dw) / static_cast<float>(pw)) : 1.0f;
+    ct.vScale = (ph > 0) ? (static_cast<float>(dh) / static_cast<float>(ph)) : 1.0f;
 
     const uint32_t vramOff = alloc_tex_vram_with_evict(outBytes);
     void* dstPtr = nullptr;
@@ -1463,9 +1594,9 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     }
 
     if (doSwizzle) {
-        tp_rust_swizzle_tex(static_cast<uint8_t*>(dstPtr), g_texDecodeScratch.data(), rowBytes, ph);
+        tp_rust_swizzle_tex(static_cast<uint8_t*>(dstPtr), g_texDecodeScratch, rowBytes, ph);
     } else {
-        tp_rust_memcpy_vfpu(dstPtr, g_texDecodeScratch.data(), outBytes);
+        tp_rust_memcpy_vfpu(dstPtr, g_texDecodeScratch, outBytes);
     }
     if (ct.ramPtr) {
         DCFlushRange(ct.ramPtr, outBytes);
@@ -1478,6 +1609,127 @@ const CachedTexture* resolve_psp_texture(const GxTexSlot& slot) {
     slot.cachedPoolIdx = poolIdx;
     slot.cachedPoolGen = ct.gen;
     slot.cachedFrame = g_stats.frameIndex;
+    return &ct;
+}
+
+// Composite (RGB from colorSlot, Alpha from alphaSlot) into ONE hardware-swizzled GU_PSM_4444
+// cached PSP texture! Fixes 2-texture alpha-masked title logos, effects, and UI banners that
+// would otherwise draw as solid opaque rectangles on single-texture PSP GE hardware.
+const CachedTexture* resolve_psp_texture_alpha_masked(const GxTexSlot& colorSlot,
+                                                      const GxTexSlot& alphaSlot) {
+    if (!colorSlot.valid || !colorSlot.data || !alphaSlot.valid || !alphaSlot.data) return nullptr;
+    if (colorSlot.width == 0 || colorSlot.height == 0 || colorSlot.width > 1024 || colorSlot.height > 1024 ||
+        alphaSlot.width == 0 || alphaSlot.height == 0 || alphaSlot.width > 1024 || alphaSlot.height > 1024) {
+        return nullptr;
+    }
+    const uint32_t cBytes = gx_tex_byte_size(colorSlot.fmt, colorSlot.width, colorSlot.height);
+    const uint32_t aBytes = gx_tex_byte_size(alphaSlot.fmt, alphaSlot.width, alphaSlot.height);
+    if (cBytes == 0 || aBytes == 0 ||
+        !is_valid_psp_ptr(colorSlot.data, cBytes) || !is_valid_psp_ptr(alphaSlot.data, aBytes)) {
+        return nullptr;
+    }
+
+    bool dummyHit = false;
+    uint16_t dummyStaleIdx = kInvalidTexSlot;
+    uint32_t dummyStaleGen = 0;
+    const uint64_t cHash = lookup_tex_memo(colorSlot, cBytes, dummyHit, dummyStaleIdx, dummyStaleGen).hash;
+    const uint64_t aHash = lookup_tex_memo(alphaSlot, aBytes, dummyHit, dummyStaleIdx, dummyStaleGen).hash;
+    const uint64_t compKey = (cHash * 0x9E3779B97F4A7C15ULL) ^ (aHash + 0xA1FA56789ABCDEF0ULL);
+
+    auto it = g_texKeyToPool.find(compKey);
+    if (it != g_texKeyToPool.end() && it->second < kTexPoolCapacity) {
+        auto& ct = g_texPool[it->second];
+        if (ct.occupied) {
+            ct.lastUsedFrame = g_stats.frameIndex;
+            ++g_stats.texCacheHits;
+            return &ct;
+        }
+    }
+    ++g_stats.texCacheMisses;
+
+    uint16_t cw = 0, ch = 0, aw = 0, ah = 0;
+    if (!decode_gx_slot_to_16bpp(colorSlot, cBytes, GU_PSM_4444,
+                                 g_texDecodeScratch, g_texDecodeScratchCap, cw, ch) ||
+        !decode_gx_slot_to_16bpp(alphaSlot, aBytes, GU_PSM_4444,
+                                 g_texAlphaScratch, g_texAlphaScratchCap, aw, ah)) {
+        return nullptr;
+    }
+
+    const uint16_t dw = std::max(cw, aw);
+    const uint16_t dh = std::max(ch, ah);
+    const uint16_t pw = next_pow2_clamped(dw);
+    const uint16_t ph = next_pow2_clamped(dh);
+    const uint32_t rowBytes = static_cast<uint32_t>(pw) * 2u;
+    const uint32_t outBytes = rowBytes * ph;
+    if (!ensure_tex_scratch(g_texCompScratch, g_texCompScratchCap, outBytes)) {
+        return nullptr;
+    }
+    std::memset(g_texCompScratch, 0, outBytes);
+
+    const auto* cPx = reinterpret_cast<const uint16_t*>(g_texDecodeScratch);
+    const auto* aPx = reinterpret_cast<const uint16_t*>(g_texAlphaScratch);
+    auto* dPx = reinterpret_cast<uint16_t*>(g_texCompScratch);
+    for (uint16_t y = 0; y < dh; ++y) {
+        const uint32_t cy = (static_cast<uint32_t>(y) * ch) / dh;
+        const uint32_t ay = (static_cast<uint32_t>(y) * ah) / dh;
+        const uint16_t* cRow = cPx + cy * cw;
+        const uint16_t* aRow = aPx + ay * aw;
+        uint16_t* dRow = dPx + static_cast<uint32_t>(y) * pw;
+        for (uint16_t x = 0; x < dw; ++x) {
+            const uint32_t cx = (static_cast<uint32_t>(x) * cw) / dw;
+            const uint32_t ax = (static_cast<uint32_t>(x) * aw) / dw;
+            dRow[x] = static_cast<uint16_t>((cRow[cx] & 0x0FFFu) | (aRow[ax] & 0xF000u));
+        }
+    }
+
+    const uint16_t poolIdx = alloc_tex_pool_slot();
+    if (poolIdx == kInvalidTexSlot) return nullptr;
+
+    const bool doSwizzle = (rowBytes >= 16) && (ph >= 8) && ((rowBytes & 15u) == 0u) && ((ph & 7u) == 0u);
+    auto& ct = g_texPool[poolIdx];
+    const uint32_t savedGen = ct.gen;
+    ct = CachedTexture{};
+    ct.gen = savedGen;
+    ct.key = compKey;
+    ct.lastUsedFrame = g_stats.frameIndex;
+    ct.width = pw;
+    ct.height = ph;
+    ct.bufWidth = pw;
+    ct.pspPsm = GU_PSM_4444;
+    ct.swizzled = doSwizzle ? 1 : 0;
+    ct.byteSize = outBytes;
+    ct.uScale = (pw > 0) ? (static_cast<float>(dw) / static_cast<float>(pw)) : 1.0f;
+    ct.vScale = (ph > 0) ? (static_cast<float>(dh) / static_cast<float>(ph)) : 1.0f;
+
+    const uint32_t vramOff = alloc_tex_vram_with_evict(outBytes);
+    void* dstPtr = nullptr;
+    if (vramOff != 0xFFFFFFFFu) {
+        ct.vramOffset = vramOff;
+        dstPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) + vramOff);
+    } else {
+        dstPtr = alloc_tex_ram_capped(outBytes);
+        if (!dstPtr) {
+            ct = CachedTexture{};
+            ct.gen = savedGen;
+            ct.occupied = 0;
+            g_texFreeList[g_texFreeCount++] = poolIdx;
+            return nullptr;
+        }
+        ct.ramPtr = dstPtr;
+        ++g_stats.texRamFallbacks;
+    }
+
+    if (doSwizzle) {
+        tp_rust_swizzle_tex(static_cast<uint8_t*>(dstPtr), g_texCompScratch, rowBytes, ph);
+    } else {
+        tp_rust_memcpy_vfpu(dstPtr, g_texCompScratch, outBytes);
+    }
+    if (ct.ramPtr) {
+        DCFlushRange(ct.ramPtr, outBytes);
+    }
+
+    ct.occupied = 1;
+    g_texKeyToPool[compKey] = poolIdx;
     return &ct;
 }
 
@@ -1515,21 +1767,40 @@ static inline GXAttr resolve_uv_attr_for_coord(int texCoordIdx) {
 // Also identifies an optional 2nd UV-mapped overlay pass for multi-texture character eyes/decals.
 static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
                                           SecondaryTexPass* outPass2 = nullptr,
-                                          bool allowMultiplyPass2 = false) {
+                                          bool allowMultiplyPass2 = false,
+                                          int* outAlphaMap = nullptr) {
     outCoordIdx = 0;
     outSkippedEfb = false;
     if (outPass2) *outPass2 = SecondaryTexPass{};
+    if (outAlphaMap) *outAlphaMap = -1;
     const bool passClrOnly = (g_gx.numTevStages <= 1 && g_gx.tevOp[0] == GX_PASSCLR &&
                               g_gx.tevTexMap[0] == GX_TEXMAP_NULL);
     if (passClrOnly) return -1;
 
     const int maxStage = std::clamp<int>(g_gx.numTevStages, 1, 8);
+    const bool alphaMatters = (g_gx.blendMode == GX_BM_BLEND) ||
+                              (g_gx.alphaComp0 != GX_ALWAYS) ||
+                              (g_gx.alphaComp1 != GX_ALWAYS);
     int bestStage = -1;
     int bestMap = -1;
     int bestCoord = 0;
     int bestScore = -1;
+    bool bestUsesTexA = false;
     int fallbackMap = -1;
     int fallbackCoord = 0;
+
+    auto stage_reads_texc = [](int s) -> bool {
+        for (int a = 0; a < 4; ++a) {
+            if (g_gx.tevColorIn[s][a] == GX_CC_TEXC || g_gx.tevColorIn[s][a] == GX_CC_TEXA) return true;
+        }
+        return false;
+    };
+    auto stage_reads_texa = [](int s) -> bool {
+        for (int a = 0; a < 4; ++a) {
+            if (g_gx.tevAlphaIn[s][a] == GX_CA_TEXA) return true;
+        }
+        return false;
+    };
 
     for (int s = 0; s < maxStage; ++s) {
         const GXTexMapID m = g_gx.tevTexMap[s];
@@ -1543,15 +1814,24 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
         }
         const int coord = g_gx.tevTexCoord[s] & 7;
         if (slot.width > 4 || slot.height > 4) {
+            const bool usesTexC = stage_reads_texc(s);
+            const bool usesTexA = stage_reads_texa(s);
+            const bool isStaticUv = g_gx.texCoord[coord].isUvSrc &&
+                                    g_gx.texCoord[coord].texMtxId == GX_IDENTITY &&
+                                    g_gx.texCoord[coord].postTexMtxId >= 60u;
             int score = 10;
             if (g_gx.texCoord[coord].isUvSrc) score += 100;
             if (is_color_gx_tex_fmt(slot.fmt)) score += 40;
+            if (usesTexC) score += 20;
+            if (alphaMatters && usesTexA) score += 35;
+            if (isStaticUv) score += 15;
             if (s == 0) score += 5;
             if (score > bestScore) {
                 bestScore = score;
                 bestStage = s;
                 bestMap = idx;
                 bestCoord = coord;
+                bestUsesTexA = usesTexA;
             }
         } else if (fallbackMap < 0) {
             fallbackMap = idx;
@@ -1562,6 +1842,26 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
     if (bestMap >= 0) {
         outCoordIdx = bestCoord;
         outSkippedEfb = false;
+        // Detect a separate alpha-cutout mask texture (e.g. Title.arc logo color + I8/IA8 alpha mask)
+        // sharing the same UV attribute so we can composite (RGB + Alpha) into one cached PSP texture!
+        if (outAlphaMap && alphaMatters && !bestUsesTexA && maxStage >= 2) {
+            const GXAttr bestUvAttr = resolve_uv_attr_for_coord(bestCoord);
+            for (int s = 0; s < maxStage; ++s) {
+                if (s == bestStage || !stage_reads_texa(s)) continue;
+                const GXTexMapID m = g_gx.tevTexMap[s];
+                if (m == GX_TEXMAP_NULL || (m & GX_TEX_DISABLE) || static_cast<int>(m) >= 8) continue;
+                const int idx = static_cast<int>(m);
+                if (idx == bestMap) continue;
+                const auto& slot = g_gx.textures[idx];
+                if (!slot.valid || !slot.data || is_efb_copy_tex(slot.data)) continue;
+                if (slot.width <= 4 && slot.height <= 4) continue;
+                const int coord = g_gx.tevTexCoord[s] & 7;
+                if (g_gx.texCoord[coord].isUvSrc && resolve_uv_attr_for_coord(coord) == bestUvAttr) {
+                    *outAlphaMap = idx;
+                    break;
+                }
+            }
+        }
         // Detect a clean 2nd UV-mapped texture stage (e.g. eyelid/shadow/glint over eyeball!)
         if (outPass2 && maxStage >= 2 && g_gx.projType == GX_PERSPECTIVE) {
             for (int s = 0; s < maxStage; ++s) {
@@ -1569,7 +1869,7 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
                 const GXTexMapID m = g_gx.tevTexMap[s];
                 if (m == GX_TEXMAP_NULL || (m & GX_TEX_DISABLE) || static_cast<int>(m) >= 8) continue;
                 const int idx = static_cast<int>(m);
-                if (idx == bestMap) continue;
+                if (idx == bestMap || (outAlphaMap && idx == *outAlphaMap)) continue;
                 const auto& slot = g_gx.textures[idx];
                 if (!slot.valid || !slot.data || is_efb_copy_tex(slot.data)) continue;
                 if (slot.width <= 4 && slot.height <= 4) continue;
@@ -1710,7 +2010,8 @@ static inline void compute_effective_uv_transform(int texCoordIdx, float uScale,
 bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
                              const TevEvalResult& tev, uint32_t texEnvColor,
                              int overrideModelSlot = -1,
-                             Pass2BlendKind pass2Kind = Pass2BlendKind::None) {
+                             Pass2BlendKind pass2Kind = Pass2BlendKind::None,
+                             int alphaMapIdx = -1) {
     if (g_gx.cullMode == GX_CULL_ALL || (!g_gx.colorUpdate && !g_gx.zUpdate)) {
         return false;
     }
@@ -1865,9 +2166,15 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
 
     // 5) Texture + Hardware J3DTexMtx UV Transform + Evaluated TEV -> PSP GU_TFX translation
     g_gx.activeUvAttr = resolve_uv_attr_for_coord(texCoordIdx);
-    const CachedTexture* tex = (mapIdx >= 0 && mapIdx < 8)
-                                   ? resolve_psp_texture(g_gx.textures[mapIdx])
-                                   : nullptr;
+    const CachedTexture* tex = nullptr;
+    if (mapIdx >= 0 && mapIdx < 8) {
+        if (!isPass2 && alphaMapIdx >= 0 && alphaMapIdx < 8 && alphaMapIdx != mapIdx) {
+            tex = resolve_psp_texture_alpha_masked(g_gx.textures[mapIdx], g_gx.textures[alphaMapIdx]);
+        }
+        if (!tex) {
+            tex = resolve_psp_texture(g_gx.textures[mapIdx]);
+        }
+    }
     if (tex) {
         if (!g_guCache.valid || !g_guCache.texEnable) {
             sceGuEnable(GU_TEXTURE_2D);
@@ -2034,7 +2341,8 @@ static inline void ensure_ge_list_space(size_t neededBytes) {
 }
 
 void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCount, bool identityModelMtx,
-                        int mapIdx, int texCoordIdx, const TevEvalResult& tev, uint32_t texEnvColor) {
+                        int mapIdx, int texCoordIdx, const TevEvalResult& tev, uint32_t texEnvColor,
+                        int alphaMapIdx = -1) {
     if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || !verts || vertCount == 0) return;
 
     if (prim == GX_QUADS) {
@@ -2047,7 +2355,8 @@ void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCou
             const size_t outVerts = qChunk * 6u;
             const size_t vtxBytes = outVerts * sizeof(PspVertex);
             ensure_ge_list_space(vtxBytes + 2048u);
-            if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor)) return;
+            if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor,
+                                         -1, Pass2BlendKind::None, alphaMapIdx)) return;
             auto* dst = static_cast<PspVertex*>(sceGuGetMemory(static_cast<int>(vtxBytes)));
             if (!dst) return;
             for (size_t i = 0; i < qChunk; ++i) {
@@ -2089,7 +2398,8 @@ void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCou
             const size_t chunk = std::min<size_t>(total - off, 3072u);
             const size_t vtxBytes = chunk * sizeof(PspVertex);
             ensure_ge_list_space(vtxBytes + 2048u);
-            if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor)) return;
+            if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor,
+                                         -1, Pass2BlendKind::None, alphaMapIdx)) return;
             void* mem = sceGuGetMemory(static_cast<int>(vtxBytes));
             if (!mem) return;
             tp_rust_memcpy_vfpu(mem, verts + off, static_cast<uint32_t>(vtxBytes));
@@ -2106,7 +2416,8 @@ void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCou
     const size_t vtxBytes = vertCount * sizeof(PspVertex);
     if (vtxBytes > kGeListBytes - 32768u) return;
     ensure_ge_list_space(vtxBytes + 2048u);
-    if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor)) return;
+    if (!apply_gu_pipeline_state(identityModelMtx, mapIdx, texCoordIdx, tev, texEnvColor,
+                                 -1, Pass2BlendKind::None, alphaMapIdx)) return;
 
     void* mem = sceGuGetMemory(static_cast<int>(vtxBytes));
     if (!mem) return;
@@ -2126,12 +2437,13 @@ static void flush_current_imm_batch() {
     }
     int texCoordIdx = 0;
     bool skippedEfb = false;
-    const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb);
+    int alphaMapIdx = -1;
+    const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb, nullptr, false, &alphaMapIdx);
     if (skippedEfb && mapIdx < 0) {
         g_immVertCount = 0;
         return;
     }
-    const TevEvalResult& tev = get_cached_tev_state(mapIdx);
+    const TevEvalResult& tev = get_cached_tev_state(mapIdx, alphaMapIdx);
     const uint32_t envClr = tev.useBlendTfx
                                 ? compute_blend_env_color(tev, g_immVerts[0].color, g_gx.batchHasPerVertColor)
                                 : 0x00FFFFFFu;
@@ -2140,7 +2452,8 @@ static void flush_current_imm_batch() {
             g_immVerts[i].color = transform_vertex_color(tev, g_immVerts[i].color, g_gx.batchHasPerVertColor);
         }
     }
-    flush_psp_vertices(g_gx.activePrim, g_immVerts, g_immVertCount, false, mapIdx, texCoordIdx, tev, envClr);
+    flush_psp_vertices(g_gx.activePrim, g_immVerts, g_immVertCount, false, mapIdx, texCoordIdx,
+                       tev, envClr, alphaMapIdx);
     g_immVertCount = 0;
 }
 
@@ -3273,11 +3586,24 @@ static u16 decode_dl_vertices_batch(const u8*& p, const u8* end, u16 vcount,
     return parsed;
 }
 
-// --- Flat O(1) 4-Way Set-Associative Whole-Display-List Cache + Frustum Culling ---
-// Consolidates an ENTIRE J3DShapeDraw display list (typically 20-120 tiny GX_TRIANGLESTRIPs)
-// into ONE single GU_TRIANGLE_STRIP (degenerate-stitched) or GU_TRIANGLES buffer in object space,
-// with a precomputed bounding sphere for ~25-cycle view-space frustum culling BEFORE GU state/texture
-// setup, zero mid-frame GPU sync stalls, and O(1) zero-thrash budget guards!
+// --- Flat O(1) 4-Way Set-Associative Multi-Segment Whole-Display-List Cache + Frustum Culling ---
+// Consolidates an ENTIRE J3DShapeDraw display list (including >4096v Hyrule Field/Ordon terrain
+// DLs and multi-matrix rigid buildings/trees!) into 1..16 contiguous GU batches in object space,
+// with per-segment adaptive floor bisection, per-segment bounding-sphere frustum culling (~25 cycles),
+// 20-byte PspVertexNoClr packing, and O(1) zero-thrash budget guards!
+constexpr size_t kMaxDlBatches = 16;
+
+struct CompiledDlBatch {
+    u32 byteOffset = 0;
+    u16 drawVertCount = 0;
+    u8 drawGuPrim = 0;
+    u8 uniformMtxSlot = 0xFFu; // 0..9 when uniform PNMTXIDX, 0xFF when !perVertMtx
+    float boundCx = 0.0f;
+    float boundCy = 0.0f;
+    float boundCz = 0.0f;
+    float boundR = 0.0f;
+};
+
 struct CompiledWholeDlEntry {
     const u8* dlPtr = nullptr;
     u32 dlBytes = 0;
@@ -3289,18 +3615,13 @@ struct CompiledWholeDlEntry {
     uint32_t sentPos0 = 0;
     uint32_t defaultClr = 0;
     uint32_t stateHash = 0;
-    u16 drawVertCount = 0;
-    u8 drawGuPrim = 0;
     u8 vtxFmt = 0;
-    u8 uniformMtxSlot = 0xFFu; // 0..9 when uniform PNMTXIDX, 0xFF when !perVertMtx
     u8 hasVertColor = 1;       // 0 -> PspVertexNoClr (20B) + hardware sceGuColor(defaultClr)!
-    float boundCx = 0.0f;
-    float boundCy = 0.0f;
-    float boundCz = 0.0f;
-    float boundR = 0.0f;
+    u8 batchCount = 0;
     uint32_t lastUsedFrame = 0;
     uint32_t byteSize = 0;
     void* verts = nullptr;
+    CompiledDlBatch batches[kMaxDlBatches]{};
 };
 
 struct NonCacheableDlHint {
@@ -3311,9 +3632,10 @@ struct NonCacheableDlHint {
 constexpr size_t kNonCacheHintSize = 256;
 NonCacheableDlHint g_nonCacheDlHint[kNonCacheHintSize]{};
 
-constexpr size_t kCompiledDlSets = 256; // 256 x 4 = 1,024 whole-DL slots (covers 20,000-50,000 strips!)
+constexpr size_t kCompiledDlSets = 256; // 256 x 4 = 1,024 whole-DL slots (covers 20,000-60,000 strips!)
 constexpr int kCompiledDlWays = 4;
-constexpr uint32_t kMaxCompiledDlBytes = 2816u * 1024u; // 2.75 MiB aligned whole-DL cache (~120k verts)
+constexpr uint32_t kMaxCompiledDlBytes = 2816u * 1024u; // 2.75 MiB aligned whole-DL cache (~140k NoClr verts)
+constexpr uint32_t kMaxSingleDlBytes = 256u * 1024u;    // 256 KiB per-DL cap (fits ~13k verts / multi-segment rooms!)
 CompiledWholeDlEntry g_compiledDlTable[kCompiledDlSets][kCompiledDlWays]{};
 uint32_t g_compiledDlBytesUsed = 0;
 size_t g_compiledDlSweep = 0;
@@ -3322,6 +3644,7 @@ uint32_t g_dlCacheFullFrame = 0xFFFFFFFFu;
 constexpr size_t kMaxWholeDlVerts = 4096u;
 constexpr size_t kMaxSubdivVerts = 3072u;
 PspVertex* g_wholeDlScratch = nullptr;
+uint8_t* g_wholeDlPackBuf = nullptr;
 PspVertex* g_subdivBufA = nullptr;
 PspVertex* g_subdivBufB = nullptr;
 
@@ -3600,12 +3923,21 @@ static void compute_verts_bounding_sphere(const PspVertex* verts, u16 count,
 }
 
 static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
-    if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || nbytes < 4u || (list[0] & 0x80u) == 0u) {
+    if (!g_gx.frameActive || g_gx.offscreenDepth > 0 || nbytes < 4u) {
+        return false;
+    }
+
+    const u8* const end = list + nbytes;
+    const u8* firstDraw = list;
+    while (firstDraw < end && *firstDraw == 0x00) {
+        ++firstDraw; // Skip leading GX_NOP alignment padding common in J3DShapeDraw display lists!
+    }
+    if (firstDraw + 3 > end || (*firstDraw & 0x80u) == 0u) {
         return false;
     }
 
     uint32_t sentDl0 = 0;
-    std::memcpy(&sentDl0, list, 4);
+    std::memcpy(&sentDl0, firstDraw, (end - firstDraw >= 4) ? 4u : static_cast<size_t>(end - firstDraw));
     const uintptr_t pAddr = reinterpret_cast<uintptr_t>(list);
     const size_t hintIdx = ((pAddr >> 5) ^ (pAddr >> 13)) & (kNonCacheHintSize - 1u);
     {
@@ -3615,13 +3947,14 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
         }
     }
 
-    const GXVtxFmt firstFmt = static_cast<GXVtxFmt>(list[0] & 0x07u);
+    const GXVtxFmt firstFmt = static_cast<GXVtxFmt>(firstDraw[0] & 0x07u);
     const bool perVertMtx = (g_gx.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT);
 
     int texCoordIdx = 0;
     bool skippedEfb = false;
     SecondaryTexPass pass2{};
-    const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb, &pass2, perVertMtx);
+    int alphaMapIdx = -1;
+    const int mapIdx = select_active_tex_stage(texCoordIdx, skippedEfb, &pass2, perVertMtx, &alphaMapIdx);
     const GXAttr uvAttr0 = resolve_uv_attr_for_coord(texCoordIdx);
     // Keep distinct-UV multi-texture eye meshes (TEX1 != TEX0) on the streamed path so Pass 2 gets exact TEX1 UVs
     if (pass2.kind != Pass2BlendKind::None && pass2.mapIdx >= 0) {
@@ -3631,7 +3964,7 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
         }
     }
 
-    const TevEvalResult& tev = get_cached_tev_state(mapIdx);
+    const TevEvalResult& tev = get_cached_tev_state(mapIdx, alphaMapIdx);
     const uint32_t defaultClr = transform_vertex_color(tev, 0xFFFFFFFFu, false);
     const uint32_t envClr = tev.useBlendTfx ? compute_blend_env_color(tev, 0xFFFFFFFFu, false) : 0x00FFFFFFu;
     g_gx.activeUvAttr = uvAttr0;
@@ -3655,37 +3988,43 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
             g_gx.cullMode == GX_CULL_ALL || (!g_gx.colorUpdate && !g_gx.zUpdate)) {
             return;
         }
-        const int mtxSlot = (e.uniformMtxSlot != 0xFFu)
-                                ? static_cast<int>(e.uniformMtxSlot)
-                                : static_cast<int>(g_gx.curPosMtx % 10u);
-        if (!is_sphere_in_frustum(mtxSlot, e.boundCx, e.boundCy, e.boundCz, e.boundR)) {
-            ++g_stats.culledDraws;
-            return;
-        }
-        ensure_ge_list_space(2048u);
-        const int overrideSlot = (e.uniformMtxSlot != 0xFFu) ? static_cast<int>(e.uniformMtxSlot) : -1;
-        if (apply_gu_pipeline_state(false, mapIdx, texCoordIdx, tev, envClr, overrideSlot)) {
-            const int vtype = e.hasVertColor
-                                  ? (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D)
-                                  : (GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D);
-            if (!e.hasVertColor && g_guCache.guColor != defaultClr) {
-                sceGuColor(defaultClr);
-                g_guCache.guColor = defaultClr;
+        const int vtype = e.hasVertColor
+                              ? (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D)
+                              : (GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D);
+        const u8* baseVerts = static_cast<const u8*>(e.verts);
+        for (u8 bi = 0; bi < e.batchCount; ++bi) {
+            const auto& b = e.batches[bi];
+            const int mtxSlot = (b.uniformMtxSlot != 0xFFu)
+                                    ? static_cast<int>(b.uniformMtxSlot)
+                                    : static_cast<int>(g_gx.curPosMtx % 10u);
+            if (!is_sphere_in_frustum(mtxSlot, b.boundCx, b.boundCy, b.boundCz, b.boundR)) {
+                ++g_stats.culledDraws;
+                continue;
             }
-            sceGuDrawArray(e.drawGuPrim, vtype, static_cast<int>(e.drawVertCount), nullptr, e.verts);
-            ++g_stats.drawCalls;
-            g_stats.vertices += e.drawVertCount;
-            if (e.drawVertCount <= 256u && pass2.kind != Pass2BlendKind::None && pass2.mapIdx >= 0) {
-                ensure_ge_list_space(2048u);
-                if (apply_gu_pipeline_state(false, pass2.mapIdx, pass2.coordIdx,
-                                            tev, 0x00FFFFFFu, overrideSlot, pass2.kind)) {
-                    if (!e.hasVertColor && g_guCache.guColor != 0xFFFFFFFFu) {
-                        sceGuColor(0xFFFFFFFFu);
-                        g_guCache.guColor = 0xFFFFFFFFu;
+            ensure_ge_list_space(2048u);
+            const int overrideSlot = (b.uniformMtxSlot != 0xFFu) ? static_cast<int>(b.uniformMtxSlot) : -1;
+            if (apply_gu_pipeline_state(false, mapIdx, texCoordIdx, tev, envClr,
+                                        overrideSlot, Pass2BlendKind::None, alphaMapIdx)) {
+                if (!e.hasVertColor && g_guCache.guColor != defaultClr) {
+                    sceGuColor(defaultClr);
+                    g_guCache.guColor = defaultClr;
+                }
+                const void* bPtr = baseVerts + b.byteOffset;
+                sceGuDrawArray(b.drawGuPrim, vtype, static_cast<int>(b.drawVertCount), nullptr, bPtr);
+                ++g_stats.drawCalls;
+                g_stats.vertices += b.drawVertCount;
+                if (b.drawVertCount <= 256u && pass2.kind != Pass2BlendKind::None && pass2.mapIdx >= 0) {
+                    ensure_ge_list_space(2048u);
+                    if (apply_gu_pipeline_state(false, pass2.mapIdx, pass2.coordIdx,
+                                                tev, 0x00FFFFFFu, overrideSlot, pass2.kind)) {
+                        if (!e.hasVertColor && g_guCache.guColor != 0xFFFFFFFFu) {
+                            sceGuColor(0xFFFFFFFFu);
+                            g_guCache.guColor = 0xFFFFFFFFu;
+                        }
+                        sceGuDrawArray(b.drawGuPrim, vtype, static_cast<int>(b.drawVertCount), nullptr, bPtr);
+                        ++g_stats.drawCalls;
+                        g_stats.vertices += b.drawVertCount;
                     }
-                    sceGuDrawArray(e.drawGuPrim, vtype, static_cast<int>(e.drawVertCount), nullptr, e.verts);
-                    ++g_stats.drawCalls;
-                    g_stats.vertices += e.drawVertCount;
                 }
             }
         }
@@ -3713,22 +4052,28 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
         return false;
     }
 
-    // 3) Lightweight pre-scan to verify pure-geometry DL, uniform PNMTXIDX, and total vertex budget
+    // 3) Lightweight pre-scan: partition pure-geometry DLs into 1..16 rigid segments (<=4096v each)
+    // grouped by uniform PNMTXIDX slot & strip/tri compatibility!
     const size_t vtxStride = dl_vertex_stride(firstFmt);
     if (vtxStride == 0) {
         g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
         return false;
     }
 
-    const u8* scan = list;
-    const u8* const end = list + nbytes;
-    bool allStrips = true;
-    int uniformSlot = -2;
-    u32 primCount = 0;
-    u32 totalSrcVerts = 0;
-    u32 estExpandedTrisVerts = 0;
+    struct ScanSeg {
+        const u8* start = nullptr;
+        const u8* stop = nullptr;
+        u8 uniformSlot = 0xFFu;
+        bool allStrips = true;
+        u32 estVerts = 0;
+    };
+    ScanSeg segs[kMaxDlBatches]{};
+    u8 segCount = 0;
+    u32 totalEstVerts = 0;
 
+    const u8* scan = firstDraw;
     while (scan < end) {
+        const u8* cmdStart = scan;
         const u8 cmd = *scan++;
         if (cmd == 0x00) continue;
         if ((cmd & 0x80u) == 0u || scan + 2 > end) {
@@ -3748,28 +4093,53 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
             g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
             return false;
         }
-        if (prim != GX_TRIANGLESTRIP) allStrips = false;
         if (vc >= 3u) {
+            u8 slotId = 0xFFu;
             if (perVertMtx) {
                 const int s = detect_uniform_pnmtx_slot(scan, pay, vc, vtxStride);
-                if (s < 0 || (uniformSlot >= 0 && s != uniformSlot)) {
+                if (s < 0) {
+                    // Truly multi-bone per-vertex skinned strip -> fast streamed path!
                     g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
                     return false;
                 }
-                uniformSlot = s;
+                slotId = static_cast<u8>(s);
             }
-            ++primCount;
-            totalSrcVerts += vc;
-            if (prim == GX_TRIANGLES) estExpandedTrisVerts += (vc / 3u) * 3u;
-            else                      estExpandedTrisVerts += (vc - 2u) * 3u;
+            const bool isStrip = (prim == GX_TRIANGLESTRIP);
+            const u32 addVerts = isStrip
+                                     ? static_cast<u32>(vc)
+                                     : ((prim == GX_TRIANGLES) ? ((static_cast<u32>(vc) / 3u) * 3u)
+                                                               : ((static_cast<u32>(vc) - 2u) * 3u));
+            if (addVerts > kMaxWholeDlVerts) {
+                g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
+                return false;
+            }
+            const u32 bridgeCost = isStrip ? 3u : 0u;
+            const bool canAppend = (segCount > 0) &&
+                                   (segs[segCount - 1u].uniformSlot == slotId) &&
+                                   (segs[segCount - 1u].allStrips == isStrip) &&
+                                   (segs[segCount - 1u].estVerts + bridgeCost + addVerts <= kMaxWholeDlVerts);
+            if (canAppend) {
+                auto& curSeg = segs[segCount - 1u];
+                curSeg.estVerts += bridgeCost + addVerts;
+                curSeg.stop = scan + pay;
+                totalEstVerts += bridgeCost + addVerts;
+            } else {
+                if (segCount >= kMaxDlBatches) {
+                    g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
+                    return false;
+                }
+                segs[segCount++] = ScanSeg{cmdStart, scan + pay, slotId, isStrip, addVerts};
+                totalEstVerts += addVerts;
+            }
         }
         scan += pay;
     }
 
-    const u32 estOutVerts = allStrips
-                                ? (totalSrcVerts + (primCount > 1u ? (primCount - 1u) * 3u : 0u))
-                                : estExpandedTrisVerts;
-    if (primCount == 0 || totalSrcVerts < 3u || estOutVerts > kMaxWholeDlVerts) {
+    const uint32_t vtxByteStride = useNoClrVerts
+                                       ? static_cast<uint32_t>(sizeof(PspVertexNoClr))
+                                       : static_cast<uint32_t>(sizeof(PspVertex));
+    const uint32_t estBytes = totalEstVerts * vtxByteStride;
+    if (segCount == 0 || totalEstVerts < 3u || estBytes > kMaxSingleDlBytes) {
         g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
         return false;
     }
@@ -3793,18 +4163,12 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
         return false;
     }
 
-    const uint32_t estBytes = estOutVerts * static_cast<uint32_t>(sizeof(PspVertex));
-    if (estBytes > (kMaxCompiledDlBytes / 3u)) {
-        g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
-        return false;
-    }
-
     auto& slot = g_compiledDlTable[set][victim];
     if (slot.verts) {
         free_compiled_dl_slot_idle(slot);
     }
     int tries = 0;
-    while (g_compiledDlBytesUsed + estBytes > kMaxCompiledDlBytes && tries++ < 4) {
+    while (g_compiledDlBytesUsed + estBytes > kMaxCompiledDlBytes && tries++ < 6) {
         if (!evict_some_compiled_dl()) break;
     }
     if (g_compiledDlBytesUsed + estBytes > kMaxCompiledDlBytes) {
@@ -3815,117 +4179,139 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
     if (!g_wholeDlScratch) {
         g_wholeDlScratch = static_cast<PspVertex*>(std::malloc(kMaxWholeDlVerts * sizeof(PspVertex)));
     }
-    if (!g_wholeDlScratch) {
+    if (!g_wholeDlPackBuf) {
+        g_wholeDlPackBuf = static_cast<uint8_t*>(std::malloc(kMaxSingleDlBytes));
+    }
+    if (!g_wholeDlScratch || !g_wholeDlPackBuf) {
         return false;
     }
 
-    // 5) Decode & consolidate the ENTIRE display list in object space (perVertMtx = false!)
+    // 5) Decode, subdivide (per segment!), compute tight bounding spheres, and pack all segments!
     DlVtxCache objCache = vcache;
     objCache.perVertMtx = false;
-    size_t outCount = 0;
-    const u8* p = list;
-    while (p < end) {
-        const u8 cmd = *p++;
-        if (cmd == 0x00) continue;
-        const GXPrimitive prim = static_cast<GXPrimitive>(cmd & 0xF8u);
-        const u16 vc = read_be16(p);
-        p += 2;
-        if (vc < 3u) {
-            p += static_cast<size_t>(vc) * vtxStride;
-            continue;
-        }
-        const u16 parsed = decode_dl_vertices_batch(p, end, vc, objCache, g_immVerts);
-        if (parsed < 3u) continue;
+    CompiledDlBatch builtBatches[kMaxDlBatches]{};
+    u8 builtCount = 0;
+    u32 packOff = 0;
 
-        if (allStrips) {
-            // Stitch consecutive strips into ONE single GU_TRIANGLE_STRIP with exact winding parity!
-            if (outCount > 0) {
-                const PspVertex lastA = g_wholeDlScratch[outCount - 1u];
-                const PspVertex firstB = g_immVerts[0];
-                const size_t bridge = ((outCount & 1u) == 0u) ? 2u : 3u;
-                if (outCount + bridge + parsed > kMaxWholeDlVerts) break;
-                g_wholeDlScratch[outCount++] = lastA;
-                if (bridge == 3u) g_wholeDlScratch[outCount++] = lastA;
-                g_wholeDlScratch[outCount++] = firstB;
+    for (u8 si = 0; si < segCount; ++si) {
+        const auto& sg = segs[si];
+        size_t outCount = 0;
+        const u8* p = sg.start;
+        while (p < sg.stop) {
+            const u8 cmd = *p++;
+            if (cmd == 0x00) continue;
+            const GXPrimitive prim = static_cast<GXPrimitive>(cmd & 0xF8u);
+            const u16 vc = read_be16(p);
+            p += 2;
+            if (vc < 3u) {
+                p += static_cast<size_t>(vc) * vtxStride;
+                continue;
             }
-            if (outCount + parsed > kMaxWholeDlVerts) break;
-            std::memcpy(g_wholeDlScratch + outCount, g_immVerts, parsed * sizeof(PspVertex));
-            outCount += parsed;
-        } else {
-            // Consolidate mixed primitives into ONE single GU_TRIANGLES buffer
-            if (prim == GX_TRIANGLES) {
-                const u16 trisVerts = static_cast<u16>((parsed / 3u) * 3u);
-                if (outCount + trisVerts > kMaxWholeDlVerts) break;
-                std::memcpy(g_wholeDlScratch + outCount, g_immVerts, trisVerts * sizeof(PspVertex));
-                outCount += trisVerts;
-            } else if (prim == GX_TRIANGLESTRIP) {
-                for (u16 i = 0; i + 2u < parsed && outCount + 3u <= kMaxWholeDlVerts; ++i) {
-                    if ((i & 1u) == 0u) {
+            const u16 parsed = decode_dl_vertices_batch(p, sg.stop, vc, objCache, g_immVerts);
+            if (parsed < 3u) continue;
+
+            if (sg.allStrips) {
+                if (outCount > 0) {
+                    const PspVertex lastA = g_wholeDlScratch[outCount - 1u];
+                    const PspVertex firstB = g_immVerts[0];
+                    const size_t bridge = ((outCount & 1u) == 0u) ? 2u : 3u;
+                    if (outCount + bridge + parsed > kMaxWholeDlVerts) break;
+                    g_wholeDlScratch[outCount++] = lastA;
+                    if (bridge == 3u) g_wholeDlScratch[outCount++] = lastA;
+                    g_wholeDlScratch[outCount++] = firstB;
+                }
+                if (outCount + parsed > kMaxWholeDlVerts) break;
+                std::memcpy(g_wholeDlScratch + outCount, g_immVerts, parsed * sizeof(PspVertex));
+                outCount += parsed;
+            } else {
+                if (prim == GX_TRIANGLES) {
+                    const u16 trisVerts = static_cast<u16>((parsed / 3u) * 3u);
+                    if (outCount + trisVerts > kMaxWholeDlVerts) break;
+                    std::memcpy(g_wholeDlScratch + outCount, g_immVerts, trisVerts * sizeof(PspVertex));
+                    outCount += trisVerts;
+                } else if (prim == GX_TRIANGLESTRIP) {
+                    for (u16 i = 0; i + 2u < parsed && outCount + 3u <= kMaxWholeDlVerts; ++i) {
+                        if ((i & 1u) == 0u) {
+                            g_wholeDlScratch[outCount++] = g_immVerts[i];
+                            g_wholeDlScratch[outCount++] = g_immVerts[i + 1u];
+                            g_wholeDlScratch[outCount++] = g_immVerts[i + 2u];
+                        } else {
+                            g_wholeDlScratch[outCount++] = g_immVerts[i + 1u];
+                            g_wholeDlScratch[outCount++] = g_immVerts[i];
+                            g_wholeDlScratch[outCount++] = g_immVerts[i + 2u];
+                        }
+                    }
+                } else { // GX_TRIANGLEFAN
+                    for (u16 i = 1u; i + 1u < parsed && outCount + 3u <= kMaxWholeDlVerts; ++i) {
+                        g_wholeDlScratch[outCount++] = g_immVerts[0];
                         g_wholeDlScratch[outCount++] = g_immVerts[i];
                         g_wholeDlScratch[outCount++] = g_immVerts[i + 1u];
-                        g_wholeDlScratch[outCount++] = g_immVerts[i + 2u];
-                    } else {
-                        g_wholeDlScratch[outCount++] = g_immVerts[i + 1u];
-                        g_wholeDlScratch[outCount++] = g_immVerts[i];
-                        g_wholeDlScratch[outCount++] = g_immVerts[i + 2u];
                     }
                 }
-            } else { // GX_TRIANGLEFAN
-                for (u16 i = 1u; i + 1u < parsed && outCount + 3u <= kMaxWholeDlVerts; ++i) {
-                    g_wholeDlScratch[outCount++] = g_immVerts[0];
-                    g_wholeDlScratch[outCount++] = g_immVerts[i];
-                    g_wholeDlScratch[outCount++] = g_immVerts[i + 1u];
-                }
             }
         }
+        if (outCount < 3u) continue;
+
+        const PspVertex* srcVerts = g_wholeDlScratch;
+        u16 finalCount = static_cast<u16>(outCount);
+        u8 finalPrim = sg.allStrips ? static_cast<u8>(GU_TRIANGLE_STRIP) : static_cast<u8>(GU_TRIANGLES);
+        const PspVertex* subPtr = nullptr;
+        u16 subCount = 0;
+        if (try_subdivide_large_tris(g_wholeDlScratch, finalCount, finalPrim, subPtr, subCount)) {
+            srcVerts = subPtr;
+            finalCount = subCount;
+            finalPrim = GU_TRIANGLES;
+        }
+
+        const u32 segBytes = static_cast<u32>(finalCount) * vtxByteStride;
+        const u32 alignedOff = (packOff + 15u) & ~15u;
+        if (alignedOff + segBytes > kMaxSingleDlBytes) {
+            g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
+            return false;
+        }
+
+        if (useNoClrVerts) {
+            auto* dstNC = reinterpret_cast<PspVertexNoClr*>(g_wholeDlPackBuf + alignedOff);
+            for (u16 i = 0; i < finalCount; ++i) {
+                dstNC[i].u = srcVerts[i].u;
+                dstNC[i].v = srcVerts[i].v;
+                dstNC[i].x = srcVerts[i].x;
+                dstNC[i].y = srcVerts[i].y;
+                dstNC[i].z = srcVerts[i].z;
+            }
+        } else {
+            tp_rust_memcpy_vfpu(g_wholeDlPackBuf + alignedOff, srcVerts, segBytes);
+        }
+
+        auto& b = builtBatches[builtCount++];
+        b.byteOffset = alignedOff;
+        b.drawVertCount = finalCount;
+        b.drawGuPrim = finalPrim;
+        b.uniformMtxSlot = perVertMtx ? sg.uniformSlot : 0xFFu;
+        compute_verts_bounding_sphere(srcVerts, finalCount, b.boundCx, b.boundCy, b.boundCz, b.boundR);
+        packOff = alignedOff + segBytes;
     }
 
-    if (outCount < 3u) {
+    if (builtCount == 0 || packOff == 0) {
         return false;
     }
 
-    const PspVertex* srcVerts = g_wholeDlScratch;
-    u16 finalCount = static_cast<u16>(outCount);
-    u8 finalPrim = allStrips ? static_cast<u8>(GU_TRIANGLE_STRIP) : static_cast<u8>(GU_TRIANGLES);
-    const PspVertex* subPtr = nullptr;
-    u16 subCount = 0;
-    if (try_subdivide_large_tris(g_wholeDlScratch, finalCount, finalPrim, subPtr, subCount)) {
-        srcVerts = subPtr;
-        finalCount = subCount;
-        finalPrim = GU_TRIANGLES;
-    }
-
-    const uint32_t vtxByteStride = useNoClrVerts
-                                       ? static_cast<uint32_t>(sizeof(PspVertexNoClr))
-                                       : static_cast<uint32_t>(sizeof(PspVertex));
-    const uint32_t byteSize = static_cast<uint32_t>(finalCount) * vtxByteStride;
-    while (g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes && tries++ < 6) {
+    while (g_compiledDlBytesUsed + packOff > kMaxCompiledDlBytes && tries++ < 8) {
         if (!evict_some_compiled_dl()) break;
     }
-    if (g_compiledDlBytesUsed + byteSize > kMaxCompiledDlBytes) {
+    if (g_compiledDlBytesUsed + packOff > kMaxCompiledDlBytes) {
         g_dlCacheFullFrame = curFrame;
         return false;
     }
 
-    void* verts = memalign(16, byteSize);
+    void* verts = memalign(16, packOff);
     if (!verts) {
         g_dlCacheFullFrame = curFrame;
         return false;
     }
-    if (useNoClrVerts) {
-        auto* dstNC = static_cast<PspVertexNoClr*>(verts);
-        for (u16 i = 0; i < finalCount; ++i) {
-            dstNC[i].u = srcVerts[i].u;
-            dstNC[i].v = srcVerts[i].v;
-            dstNC[i].x = srcVerts[i].x;
-            dstNC[i].y = srcVerts[i].y;
-            dstNC[i].z = srcVerts[i].z;
-        }
-    } else {
-        tp_rust_memcpy_vfpu(verts, srcVerts, byteSize);
-    }
-    DCFlushRange(verts, static_cast<int>(byteSize));
-    g_compiledDlBytesUsed += byteSize;
+    tp_rust_memcpy_vfpu(verts, g_wholeDlPackBuf, packOff);
+    DCFlushRange(verts, static_cast<int>(packOff));
+    g_compiledDlBytesUsed += packOff;
     ++g_stats.dlCacheMisses;
 
     slot.dlPtr = list;
@@ -3938,14 +4324,14 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
     slot.sentPos0 = sentPos0;
     slot.defaultClr = keyDefaultClr;
     slot.stateHash = stateHash;
-    slot.drawVertCount = finalCount;
-    slot.drawGuPrim = finalPrim;
     slot.vtxFmt = static_cast<u8>(firstFmt);
-    slot.uniformMtxSlot = (perVertMtx && uniformSlot >= 0) ? static_cast<u8>(uniformSlot) : 0xFFu;
     slot.hasVertColor = useNoClrVerts ? 0u : 1u;
-    compute_verts_bounding_sphere(srcVerts, finalCount, slot.boundCx, slot.boundCy, slot.boundCz, slot.boundR);
+    slot.batchCount = builtCount;
+    for (u8 bi = 0; bi < builtCount; ++bi) {
+        slot.batches[bi] = builtBatches[bi];
+    }
     slot.lastUsedFrame = curFrame;
-    slot.byteSize = byteSize;
+    slot.byteSize = packOff;
     slot.verts = verts;
 
     draw_entry(slot);
@@ -4010,6 +4396,8 @@ void tp_psp_gx_begin_frame(void) {
     ScePspFMatrix4 pId{};
     gumLoadIdentity(&pId);
     sceGuSetMatrix(GU_VIEW, &pId);
+    sceGuColor(0xFFFFFFFFu);
+    g_guCache.guColor = 0xFFFFFFFFu;
     g_guCache.valid = false;
     g_gx.frameActive = true;
 }
@@ -4720,6 +5108,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
     GXVtxFmt streamFmt = GX_VTXFMT0;
     size_t streamVtxStride = 0;
     int streamMapIdx = -1;
+    int streamAlphaMapIdx = -1;
     int streamTexCoordIdx = 0;
     bool streamSkippedEfb = false;
     SecondaryTexPass streamPass2{};
@@ -4907,9 +5296,10 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                 streamVtxStride = dl_vertex_stride(fmt);
                 streamPerVertMtx = (g_gx.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT);
                 streamPass2 = SecondaryTexPass{};
+                streamAlphaMapIdx = -1;
                 streamMapIdx = select_active_tex_stage(streamTexCoordIdx, streamSkippedEfb,
-                                                       &streamPass2, streamPerVertMtx);
-                streamTev = &get_cached_tev_state(streamMapIdx);
+                                                       &streamPass2, streamPerVertMtx, &streamAlphaMapIdx);
+                streamTev = &get_cached_tev_state(streamMapIdx, streamAlphaMapIdx);
                 streamDefaultClr = transform_vertex_color(*streamTev, 0xFFFFFFFFu, false);
                 streamEnvClr = streamTev->useBlendTfx
                                    ? compute_blend_env_color(*streamTev, 0xFFFFFFFFu, false)
@@ -4945,7 +5335,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                 const size_t vtxBytes = static_cast<size_t>(vcount) * sizeof(PspVertex);
                 ensure_ge_list_space(vtxBytes + 2048u);
                 if (!apply_gu_pipeline_state(streamPerVertMtx, streamMapIdx, streamTexCoordIdx,
-                                             tev, streamEnvClr)) {
+                                             tev, streamEnvClr, -1, Pass2BlendKind::None, streamAlphaMapIdx)) {
                     p = (p + payloadBytes <= end) ? (p + payloadBytes) : end;
                     continue;
                 }
@@ -5003,7 +5393,7 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                     const u16 parsed = decode_dl_vertices_batch(p, end, chunk, streamVcache, g_immVerts);
                     if (parsed == 0) break;
                     flush_psp_vertices(prim, g_immVerts, parsed, streamPerVertMtx,
-                                       streamMapIdx, streamTexCoordIdx, tev, streamEnvClr);
+                                       streamMapIdx, streamTexCoordIdx, tev, streamEnvClr, streamAlphaMapIdx);
                     remaining = static_cast<u16>(remaining - parsed);
                     if (prim != GX_TRIANGLES && prim != GX_QUADS && prim != GX_LINES && prim != GX_POINTS) {
                         const size_t remBytes = static_cast<size_t>(remaining) * streamVtxStride;
@@ -5116,9 +5506,21 @@ u32 GXGetTexBufferSize(u16 width, u16 height, u32 format, GXBool /*mipmap*/, u8 
 }
 
 /* --- TEV, Indirect, Blend, Depth, Alpha, Cull, Lighting, Fog --- */
-void GXSetNumTevStages(u8 nStages) { g_gx.numTevStages = nStages; g_gx.tevDirty = true; }
-void GXSetNumTexGens(u8 nTexGens) { g_gx.numTexGens = nTexGens; }
-void GXSetNumChans(u8 nChans) { g_gx.numChans = nChans; g_gx.tevDirty = true; }
+void GXSetNumTevStages(u8 nStages) {
+    g_gx.numTevStages = nStages;
+    const u32 tevsM1 = (nStages > 0) ? (static_cast<u32>(nStages - 1u) & 0x0Fu) : 0u;
+    g_gx.bpGenModeRaw = (g_gx.bpGenModeRaw & ~0x003C00u) | (tevsM1 << 10);
+    g_gx.tevDirty = true;
+}
+void GXSetNumTexGens(u8 nTexGens) {
+    g_gx.numTexGens = nTexGens;
+    g_gx.bpGenModeRaw = (g_gx.bpGenModeRaw & ~0x00000Fu) | (static_cast<u32>(nTexGens) & 0x0Fu);
+}
+void GXSetNumChans(u8 nChans) {
+    g_gx.numChans = nChans;
+    g_gx.bpGenModeRaw = (g_gx.bpGenModeRaw & ~0x000070u) | ((static_cast<u32>(nChans) & 7u) << 4);
+    g_gx.tevDirty = true;
+}
 void GXSetNumIndStages(u8 /*nIndStages*/) {}
 void GXSetTevOp(GXTevStageID id, GXTevMode mode) {
     if (id < 16) {
@@ -5285,7 +5687,11 @@ void GXSetAlphaCompare(GXCompare comp0, u8 ref0, GXAlphaOp op, GXCompare comp1, 
     g_gx.alphaComp1 = comp1;
     g_gx.alphaRef1 = ref1;
 }
-void GXSetCullMode(GXCullMode mode) { g_gx.cullMode = mode; }
+void GXSetCullMode(GXCullMode mode) {
+    g_gx.cullMode = mode;
+    static const u32 cm2hw[4] = {0, 2, 1, 3};
+    g_gx.bpGenModeRaw = (g_gx.bpGenModeRaw & ~0x00C000u) | (cm2hw[static_cast<u32>(mode) & 3u] << 14);
+}
 void GXSetClipMode(GXClipMode /*mode*/) {}
 void GXSetCoPlanar(GXBool /*enable*/) {}
 void GXSetLineWidth(u8 /*width*/, GXTexOffset /*texOffsets*/) {}

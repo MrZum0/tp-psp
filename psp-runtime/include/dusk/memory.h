@@ -6,10 +6,9 @@
  * 52-56 MiB user RAM (MEMSIZE=1).
  */
 #if defined(__PSP__) || defined(TARGET_PSP)
-// Use midpoint between 32-bit GameCube retail and 64-bit desktop Dusklight budgets
-// so Dusklight's extra TARGET_PC C++ fields (e.g. dMeter2_c, d_s_name, d_s_play)
-// never exhaust sub-heaps while still fitting comfortably in 64 MiB PSP RAM.
-#define HEAP_SIZE(original, dusk) ((original) + (((dusk) - (original)) / 2))
+// Sony PSP is 32-bit just like GameCube; add a lean +12.5% safety cushion above retail
+// GameCube budgets (reclaims ~440 KiB of GameHeap from Scene2DHeap/dMeter2_c/SceneMsgHeap).
+#define HEAP_SIZE(original, dusk) ((original) + (((dusk) - (original)) / 8))
 #elif TARGET_PC
 #define HEAP_SIZE(original, dusk) (dusk)
 #else

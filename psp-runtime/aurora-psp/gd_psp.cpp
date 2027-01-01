@@ -269,12 +269,24 @@ void GDSetBlendMode(GXBlendMode type, GXBlendFactor src_factor, GXBlendFactor ds
     val |= (static_cast<u32>(dst_factor) & 7u) << 5;
     val |= (static_cast<u32>(src_factor) & 7u) << 8;
     val |= (static_cast<u32>(logic_op) & 0xFu) << 12;
+    // Preserve dither (bit 2), colorUpdate (bit 3), and alphaUpdate (bit 4) just like hardware GD!
+    write_bp(0xFE, 0x00FFE3u);
     write_bp(0x41, val);
 }
 
 void GDSetBlendModeEtc(GXBlendMode type, GXBlendFactor src_factor, GXBlendFactor dst_factor,
-                       GXLogicOp logic_op, u8 /*color_update*/, u8 /*alpha_update*/, u8 /*dither*/) {
-    GDSetBlendMode(type, src_factor, dst_factor, logic_op);
+                       GXLogicOp logic_op, u8 color_update, u8 alpha_update, u8 dither) {
+    u32 val = 0;
+    if (type == GX_BM_BLEND || type == GX_BM_SUBTRACT) val |= (1u << 0);
+    if (type == GX_BM_LOGIC) val |= (1u << 1);
+    if (dither) val |= (1u << 2);
+    if (color_update) val |= (1u << 3);
+    if (alpha_update) val |= (1u << 4);
+    if (type == GX_BM_SUBTRACT) val |= (1u << 11);
+    val |= (static_cast<u32>(dst_factor) & 7u) << 5;
+    val |= (static_cast<u32>(src_factor) & 7u) << 8;
+    val |= (static_cast<u32>(logic_op) & 0xFu) << 12;
+    write_bp(0x41, val);
 }
 
 void GDSetZMode(u8 compare_enable, GXCompare func, u8 update_enable) {
