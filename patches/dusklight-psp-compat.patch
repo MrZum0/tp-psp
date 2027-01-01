@@ -989,10 +989,30 @@ index 752389d..b3b8cc6 100644
                  if (!open) {
                      GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
 diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
-index c47cd17..a7f8ea7 100644
+index c47cd17..72fcb65 100644
 --- a/src/d/actor/d_grass.inc
 +++ b/src/d/actor/d_grass.inc
-@@ -854,6 +854,10 @@ void dGrass_packet_c::draw() {
+@@ -694,14 +694,18 @@ static GXColor blade_amb_color(const dGrass_data_c* blade, const dKy_tevstr_c* t
+ }
+ 
+ static void blade_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos,
+-                             const GXColor* colors, GXColor amb) {
++                             const GXColor* colors, const f32* texCoords, GXColor amb) {
+     for (u32 i = 0; i < tpl.vtxCount; i++) {
+         const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
+         const Vec& p = xformedPos[v.pos];
+         GXPosition3f32(p.x, p.y, p.z);
+         GXNormal1x8(v.nrm);
+         GXColor4u8(amb.r, amb.g, amb.b, colors[v.clr].a);
++#if defined(TARGET_PSP) || defined(__PSP__)
++        GXTexCoord2f32(texCoords[v.tex * 2], texCoords[v.tex * 2 + 1]);
++#else
+         GXTexCoord1x8(v.tex);
++#endif
+     }
+ }
+ 
+@@ -854,6 +858,10 @@ void dGrass_packet_c::draw() {
  
              bool open = false;
              u32 emitted = 0;
@@ -1003,17 +1023,17 @@ index c47cd17..a7f8ea7 100644
              for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
                  if (!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(blade->field_0x01, 2)) {
                      continue;  // clipped
-@@ -866,6 +870,20 @@ void dGrass_packet_c::draw() {
+@@ -866,6 +874,20 @@ void dGrass_packet_c::draw() {
                  if (bladeKusaTex != kusaTex || (blade->field_0x02 < 0) != cut) {
                      continue;
                  }
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Distance-cull distant grass (>920u, sub-2px on PSP 480x272) & thin tufts 2-of-3
++                // Distance-cull distant grass (>820u, sub-2px on PSP 480x272) & thin tufts 2-of-3
 +                // to slash outdoor CPU/GE foliage load while keeping lush grass near Link!
 +                if (pspCamEye != NULL) {
 +                    const f32 dx = blade->m_pos.x - pspCamEye->x;
 +                    const f32 dz = blade->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (920.0f * 920.0f)) {
++                    if (dx * dx + dz * dz > (820.0f * 820.0f)) {
 +                        continue;
 +                    }
 +                }
@@ -1024,6 +1044,16 @@ index c47cd17..a7f8ea7 100644
  
                  if (!open) {
                      if (kusaTex) {
+@@ -898,7 +920,8 @@ void dGrass_packet_c::draw() {
+                 Mtx interpMtx;
+                 MtxP mtx = get_model_mtx(blade->m_modelMtx, interpMtx);
+                 transform_positions(tpl, mp_pos, mtx, xfPos);
+-                blade_emit(tpl, xfPos, mp_colors, blade_amb_color(blade, tevstr));
++                blade_emit(tpl, xfPos, mp_colors, reinterpret_cast<const f32*>(mp_texCoords),
++                           blade_amb_color(blade, tevstr));
+             }
+             if (open) {
+                 GXEnd();
 diff --git a/src/d/d_drawlist.cpp b/src/d/d_drawlist.cpp
 index d50c050..4a805ab 100644
 --- a/src/d/d_drawlist.cpp

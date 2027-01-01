@@ -322,7 +322,7 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.77"
+        VERSION "00.78"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX

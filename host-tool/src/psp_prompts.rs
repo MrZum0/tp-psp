@@ -126,11 +126,12 @@ pub fn match_bti_prompt(file_name: &str) -> Option<PspPromptKind> {
         | "font_08_2.bti"
         | "font_08_up.bti" => Some(PspPromptKind::StartBadge),
 
-        // GC C-Stick (Camera) & GC D-Pad -> ONE unified sculpted D-Pad
+        // GC C-Stick (Camera) & inline D-Pad prompts -> sculpted D-Pad
+        // Note: `cross_key_00.bti` (the permanent HUD D-Pad) is intentionally NOT replaced here
+        // so it preserves the exact original GameCube D-Pad artwork (pre-mirrored 2x2 in gx_tex.rs).
         "font_09.bti"
         | "font_09_2.bti"
         | "font_09_02.bti"
-        | "cross_key_00.bti"
         | "tt_zelda_button_c.bti"
         | "im_c_button_00.bti"
         | "tt_c_stick_00.bti"
@@ -650,6 +651,7 @@ pub fn maybe_replace_button_bti(
         psp_psm: GU_PSM_4444,
         swizzled: can_swizzle,
         is_psp_prompt: true,
+        is_premirrored: false,
         bytes,
     })
 }
@@ -683,7 +685,8 @@ mod tests {
         );
         assert_eq!(
             match_bti_prompt("cross_key_00.bti"),
-            Some(PspPromptKind::DPadBadge)
+            None,
+            "HUD cross_key_00.bti must keep the original game D-Pad artwork"
         );
         assert_eq!(
             match_bti_prompt("im_zelda_button_z_text.bti"),

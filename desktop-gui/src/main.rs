@@ -845,7 +845,7 @@ impl PorterApp {
                 } else {
                     self.rebuild_from_source = false;
                     ui.label(
-                        RichText::new("✓ Bundled v0.7.7 PSP Runtime Ready (Twilight×PS5 prompts & single D-pad, batched GU_SEND, hardware rigid-bone skinning, VFPU + single-precision & contiguous fast loading)")
+                        RichText::new("✓ Bundled v0.7.8 PSP Runtime Ready (Fixed Link's eyes, ground clipping & stutters, original HUD D-pad, zero-syscall DCFlush & faster VFPU/cache)")
                             .small()
                             .color(GREEN_OK),
                     );
@@ -1610,7 +1610,7 @@ impl PorterApp {
                 .color(Color32::WHITE),
         );
         ui.label(
-            RichText::new("v0.7.7 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
+            RichText::new("v0.7.8 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
                 .color(GOLD),
         );
         ui.add_space(14.0);

@@ -34,7 +34,11 @@ void C_MTXIdentity(Mtx m) {
 
 void C_MTXCopy(const Mtx src, Mtx dst) {
     if (src == dst) return;
-    std::memcpy(dst, src, sizeof(Mtx));
+    const u32* s = reinterpret_cast<const u32*>(&src[0][0]);
+    u32* d = reinterpret_cast<u32*>(&dst[0][0]);
+    d[0] = s[0];  d[1] = s[1];  d[2] = s[2];  d[3] = s[3];
+    d[4] = s[4];  d[5] = s[5];  d[6] = s[6];  d[7] = s[7];
+    d[8] = s[8];  d[9] = s[9];  d[10] = s[10]; d[11] = s[11];
 }
 
 void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
@@ -152,18 +156,41 @@ void C_MTXMultVecArray(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count)
 }
 
 void C_MTXMultVecSR(const Mtx m, const Vec* src, Vec* dst) {
-    const f32 x = src->x, y = src->y, z = src->z;
-    dst->x = m[0][0] * x + m[0][1] * y + m[0][2] * z;
-    dst->y = m[1][0] * x + m[1][1] * y + m[1][2] * z;
-    dst->z = m[2][0] * x + m[2][1] * y + m[2][2] * z;
+    __asm__ volatile(
+        "lv.s S000,  0(%[m])\n" "lv.s S001,  4(%[m])\n" "lv.s S002,  8(%[m])\n"
+        "lv.s S010, 16(%[m])\n" "lv.s S011, 20(%[m])\n" "lv.s S012, 24(%[m])\n"
+        "lv.s S020, 32(%[m])\n" "lv.s S021, 36(%[m])\n" "lv.s S022, 40(%[m])\n"
+        "lv.s S100,  0(%[s])\n" "lv.s S101,  4(%[s])\n" "lv.s S102,  8(%[s])\n"
+        "vdot.t S200, C000, C100\n"
+        "vdot.t S201, C010, C100\n"
+        "vdot.t S202, C020, C100\n"
+        "sv.s S200,  0(%[d])\n" "sv.s S201,  4(%[d])\n" "sv.s S202,  8(%[d])\n"
+        :
+        : [m] "r"(m), [s] "r"(src), [d] "r"(dst)
+        : "memory");
 }
 
 void C_MTXMultVecArraySR(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
+    if (count == 0) return;
+    __asm__ volatile(
+        "lv.s S000,  0(%[m])\n" "lv.s S001,  4(%[m])\n" "lv.s S002,  8(%[m])\n"
+        "lv.s S010, 16(%[m])\n" "lv.s S011, 20(%[m])\n" "lv.s S012, 24(%[m])\n"
+        "lv.s S020, 32(%[m])\n" "lv.s S021, 36(%[m])\n" "lv.s S022, 40(%[m])\n"
+        :
+        : [m] "r"(m)
+        : "memory");
     for (u32 i = 0; i < count; ++i) {
-        const f32 x = srcBase[i].x, y = srcBase[i].y, z = srcBase[i].z;
-        dstBase[i].x = m[0][0] * x + m[0][1] * y + m[0][2] * z;
-        dstBase[i].y = m[1][0] * x + m[1][1] * y + m[1][2] * z;
-        dstBase[i].z = m[2][0] * x + m[2][1] * y + m[2][2] * z;
+        const Vec* sp = &srcBase[i];
+        Vec* dp = &dstBase[i];
+        __asm__ volatile(
+            "lv.s S100, 0(%[s])\n" "lv.s S101, 4(%[s])\n" "lv.s S102, 8(%[s])\n"
+            "vdot.t S200, C000, C100\n"
+            "vdot.t S201, C010, C100\n"
+            "vdot.t S202, C020, C100\n"
+            "sv.s S200, 0(%[d])\n" "sv.s S201, 4(%[d])\n" "sv.s S202, 8(%[d])\n"
+            :
+            : [s] "r"(sp), [d] "r"(dp)
+            : "memory");
     }
 }
 
@@ -511,11 +538,24 @@ f32 C_QUATDotProduct(const Quaternion* p, const Quaternion* q) {
 }
 
 void C_QUATNormalize(const Quaternion* src, Quaternion* unit) {
-    const f32 mag = sqrtf(C_QUATDotProduct(src, src));
-    if (mag >= 0.00001f) {
-        const f32 inv = 1.0f / mag;
-        unit->x = src->x * inv; unit->y = src->y * inv;
-        unit->z = src->z * inv; unit->w = src->w * inv;
+    const f32 m2 = src->x * src->x + src->y * src->y + src->z * src->z + src->w * src->w;
+    if (m2 > 1e-10f) {
+        const uint32_t m2Bits = f32_to_bits(m2);
+        __asm__ volatile(
+            "lv.s S000,  0(%[s])\n"
+            "lv.s S001,  4(%[s])\n"
+            "lv.s S002,  8(%[s])\n"
+            "lv.s S003, 12(%[s])\n"
+            "mtv %[m2], S010\n"
+            "vrsq.s S010, S010\n"
+            "vscl.q C000, C000, S010\n"
+            "sv.s S000,  0(%[d])\n"
+            "sv.s S001,  4(%[d])\n"
+            "sv.s S002,  8(%[d])\n"
+            "sv.s S003, 12(%[d])\n"
+            :
+            : [s] "r"(src), [d] "r"(unit), [m2] "r"(m2Bits)
+            : "memory");
     } else {
         unit->x = unit->y = unit->z = unit->w = 0.0f;
     }

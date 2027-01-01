@@ -17,7 +17,10 @@ use anyhow::{Context, Result, bail};
 use audio_thp::{MediaIndex, parse_ast_header, parse_thp_header};
 use builder::{VerificationReport, build_psp_runtime, locate_repo_root, verify_port_directory};
 use gcm::DiscReader;
-use gx_tex::{ConvertedPspTexture, extract_and_convert_bmd_textures, parse_and_convert_bti};
+use gx_tex::{
+    ConvertedPspTexture, extract_and_convert_bmd_textures, parse_and_convert_bti,
+    parse_and_convert_bti_premirrored,
+};
 use psp_prompts::maybe_replace_button_bti;
 use pak::{
     ControlsConfig, PakPayload, TPPK_COMP_RAW, TPPK_COMP_YAZ0, TPPK_FLAG_AUDIO_INDEX,
@@ -292,7 +295,12 @@ where
                     for rf in rarc_files {
                         let rname = rf.file_name.to_ascii_lowercase();
                         if rname.ends_with(".bti") {
-                            if let Some(conv) = maybe_replace_button_bti(&rf.file_name, rf.data, max_tex) {
+                            let base_bti = rname.rsplit(['/', '\\']).next().unwrap_or(rname.as_str());
+                            if base_bti == "cross_key_00.bti" {
+                                if let Some(conv) = parse_and_convert_bti_premirrored(rf.data, max_tex) {
+                                    textures.push((conv, true));
+                                }
+                            } else if let Some(conv) = maybe_replace_button_bti(&rf.file_name, rf.data, max_tex) {
                                 textures.push((conv, true));
                             } else if let Some(conv) = parse_and_convert_bti(rf.data, max_tex) {
                                 textures.push((conv, false));
@@ -306,7 +314,12 @@ where
                     }
                 }
             } else if lower.ends_with(".bti") {
-                if let Some(conv) = maybe_replace_button_bti(&entry.path, inspect_slice, max_tex) {
+                let base_bti = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+                if base_bti == "cross_key_00.bti" {
+                    if let Some(conv) = parse_and_convert_bti_premirrored(inspect_slice, max_tex) {
+                        textures.push((conv, true));
+                    }
+                } else if let Some(conv) = maybe_replace_button_bti(&entry.path, inspect_slice, max_tex) {
                     textures.push((conv, true));
                 } else if let Some(conv) = parse_and_convert_bti(inspect_slice, max_tex) {
                     textures.push((conv, false));

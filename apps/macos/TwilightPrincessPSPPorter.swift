@@ -654,7 +654,7 @@ struct RootContentView: View {
                         Text("TP-PSP Porter")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text("Apple Silicon • v0.7.7")
+                        Text("Apple Silicon • v0.7.8")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1036,7 +1036,7 @@ struct InstallerConverterView: View {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                Text("Bundled v0.7.7 PSP Runtime Ready (Twilight×PS5 prompts & single D-pad, batched GU_SEND, hardware rigid-bone skinning, VFPU + single-precision & contiguous fast loading)")
+                Text("Bundled v0.7.8 PSP Runtime Ready (Fixed Link's eyes, ground clipping & stutters, original HUD D-pad, zero-syscall DCFlush & faster VFPU/cache)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

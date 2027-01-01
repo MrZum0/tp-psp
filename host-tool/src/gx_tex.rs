@@ -32,6 +32,7 @@ pub struct ConvertedPspTexture {
     pub psp_psm: u8,
     pub swizzled: bool,
     pub is_psp_prompt: bool,
+    pub is_premirrored: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -833,6 +834,7 @@ pub fn convert_gx_texture_ex(
             psp_psm: GU_PSM_DXT1,
             swizzled: false,
             is_psp_prompt: false,
+            is_premirrored: false,
             bytes: dxt1,
         });
     }
@@ -869,6 +871,7 @@ pub fn convert_gx_texture_ex(
             psp_psm: GU_PSM_DXT1,
             swizzled: false,
             is_psp_prompt: false,
+            is_premirrored: false,
             bytes: dxt1,
         });
     }
@@ -884,6 +887,7 @@ pub fn convert_gx_texture_ex(
             psp_psm: GU_PSM_DXT3,
             swizzled: false,
             is_psp_prompt: false,
+            is_premirrored: false,
             bytes: dxt3,
         });
     }
@@ -938,6 +942,137 @@ pub fn convert_gx_texture_ex(
         psp_psm,
         swizzled: can_swizzle,
         is_psp_prompt: false,
+        is_premirrored: false,
+        bytes,
+    })
+}
+
+/// Convert a GameCube `GX_MIRROR` quarter-symmetry HUD `.bti` (such as the original
+/// `cross_key_00.bti` HUD D-Pad) by pre-mirroring the authentic GameCube pixels 2x2
+/// into a single full-symmetry PSP texture, since PSP GE hardware lacks `GX_MIRROR`.
+/// Tagged `is_premirrored = true` (`swizzled |= 0x40` in `TPTX`) so `gx_psp.cpp`
+/// clamps and normalizes the `[0..2, 0..2]` quad UVs into `[0..1, 0..1]` while
+/// preserving 100% of the original GameCube artwork and TEV tinting.
+pub fn parse_and_convert_bti_premirrored(bti: &[u8], max_dim: u16) -> Option<ConvertedPspTexture> {
+    if bti.len() < 32 {
+        return None;
+    }
+    let fmt = bti[0];
+    let w = u16::from_be_bytes([bti[2], bti[3]]);
+    let h = u16::from_be_bytes([bti[4], bti[5]]);
+    let pal_enabled = bti[8] != 0;
+    let pal_fmt = bti[9];
+    let pal_count = u16::from_be_bytes([bti[10], bti[11]]) as usize;
+    let pal_off = u32::from_be_bytes([bti[12], bti[13], bti[14], bti[15]]) as usize;
+    let img_off = u32::from_be_bytes([bti[28], bti[29], bti[30], bti[31]]) as usize;
+
+    if w == 0 || h == 0 || w > 512 || h > 512 || img_off >= bti.len() {
+        return None;
+    }
+    let tex_size = gx_tex_byte_size(fmt, w, h);
+    let tex_end = img_off.saturating_add(tex_size).min(bti.len());
+    let tex_data = &bti[img_off..tex_end];
+    if tex_data.is_empty() {
+        return None;
+    }
+
+    let tlut = if pal_enabled && pal_off < bti.len() {
+        let pal_end = pal_off.saturating_add(pal_count * 2).min(bti.len());
+        &bti[pal_off..pal_end]
+    } else {
+        &[]
+    };
+
+    let gx_hash = compute_gx_tex_hash(tex_data, w, h, fmt);
+    let q_rgba = decode_gx_to_rgba(tex_data, w, h, fmt, tlut, pal_fmt);
+    let qw = w as usize;
+    let qh = h as usize;
+    let fw = qw * 2;
+    let fh = qh * 2;
+    let mut full_rgba = vec![0u8; fw * fh * 4];
+    for y in 0..qh {
+        for x in 0..qw {
+            let s = (y * qw + x) * 4;
+            let px = &q_rgba[s..s + 4];
+            let coords = [
+                (x, y),
+                (fw - 1 - x, y),
+                (x, fh - 1 - y),
+                (fw - 1 - x, fh - 1 - y),
+            ];
+            for (dx, dy) in coords {
+                let d = (dy * fw + dx) * 4;
+                full_rgba[d..d + 4].copy_from_slice(px);
+            }
+        }
+    }
+
+    let pw = clamp_pow2((fw as u16).min(max_dim), max_dim);
+    let ph = clamp_pow2((fh as u16).min(max_dim), max_dim);
+    let rgba = resample_rgba_hq(&full_rgba, fw, fh, pw as usize, ph as usize);
+
+    let mut has_transparent = false;
+    let mut has_semi_alpha = false;
+    for px in rgba.chunks_exact(4) {
+        if px[3] < 250 {
+            has_transparent = true;
+            if px[3] > 16 {
+                has_semi_alpha = true;
+                break;
+            }
+        }
+    }
+    let psp_psm = if !has_transparent {
+        GU_PSM_5650
+    } else if !has_semi_alpha {
+        GU_PSM_5551
+    } else {
+        GU_PSM_4444
+    };
+
+    let mut linear = Vec::with_capacity(pw as usize * ph as usize * 2);
+    for px in rgba.chunks_exact(4) {
+        let val: u16 = match psp_psm {
+            GU_PSM_5650 => {
+                ((px[0] as u16) >> 3)
+                    | (((px[1] as u16) >> 2) << 5)
+                    | (((px[2] as u16) >> 3) << 11)
+            }
+            GU_PSM_5551 => {
+                ((px[0] as u16) >> 3)
+                    | (((px[1] as u16) >> 3) << 5)
+                    | (((px[2] as u16) >> 3) << 10)
+                    | if px[3] >= 128 { 0x8000 } else { 0 }
+            }
+            _ => {
+                ((px[0] as u16) >> 4)
+                    | (((px[1] as u16) >> 4) << 4)
+                    | (((px[2] as u16) >> 4) << 8)
+                    | (((px[3] as u16) >> 4) << 12)
+            }
+        };
+        linear.extend_from_slice(&val.to_le_bytes());
+    }
+
+    let row_bytes = pw as usize * 2;
+    let can_swizzle = row_bytes >= 16 && ph >= 8 && (row_bytes & 15) == 0 && (ph & 7) == 0;
+    let bytes = if can_swizzle {
+        swizzle_psp_16x8(&linear, row_bytes, ph as usize)
+    } else {
+        linear
+    };
+
+    Some(ConvertedPspTexture {
+        gx_hash,
+        orig_width: w,
+        orig_height: h,
+        width: pw,
+        height: ph,
+        orig_gx_fmt: fmt,
+        psp_psm,
+        swizzled: can_swizzle,
+        is_psp_prompt: false,
+        is_premirrored: true,
         bytes,
     })
 }
@@ -1075,5 +1210,26 @@ mod tests {
         let hq = convert_gx_texture_ex(&src, 128, 128, GX_TF_CMPR, &[], 0, 256, true).unwrap();
         assert_eq!((hq.width, hq.height), (128, 128));
         assert_eq!(hq.psp_psm, GU_PSM_DXT1);
+    }
+
+    #[test]
+    fn test_premirrored_original_hud_dpad_bti() {
+        // Synthetic 16x16 IA8 quarter-symmetry BTI (mirrors GameCube cross_key_00.bti)
+        let mut bti = vec![0u8; 32 + gx_tex_byte_size(GX_TF_IA8, 16, 16)];
+        bti[0] = GX_TF_IA8;
+        bti[2..4].copy_from_slice(&16u16.to_be_bytes());
+        bti[4..6].copy_from_slice(&16u16.to_be_bytes());
+        bti[28..32].copy_from_slice(&32u32.to_be_bytes());
+        // Put a distinct bright marker at pixel (0,0) of tile (0,0)
+        bti[32] = 0xFF;
+        bti[33] = 0xF0;
+
+        let expected_hash = compute_gx_tex_hash(&bti[32..], 16, 16, GX_TF_IA8);
+        let conv = parse_and_convert_bti_premirrored(&bti, 256).unwrap();
+        assert_eq!(conv.gx_hash, expected_hash);
+        assert_eq!((conv.width, conv.height), (32, 32));
+        assert!(conv.is_premirrored);
+        assert!(!conv.is_psp_prompt);
+        assert!(conv.bytes.iter().any(|&b| b != 0));
     }
 }

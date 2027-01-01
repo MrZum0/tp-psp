@@ -2,7 +2,7 @@
 ; Compiled automatically by scripts/package-windows.ps1 when ISCC.exe is installed.
 
 #define MyAppName "Twilight Princess PSP Porter"
-#define MyAppVersion "0.7.7"
+#define MyAppVersion "0.7.8"
 #define MyAppPublisher "tp-psp contributors"
 #define MyAppURL "https://github.com/MrZum0/tp-psp"
 #define MyAppExeName "tp-psp-gui.exe"

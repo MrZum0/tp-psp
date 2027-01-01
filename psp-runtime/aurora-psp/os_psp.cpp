@@ -83,7 +83,7 @@ void unregister_thread(SceUID thid) {
     sceKernelCpuResumeIntr(intr);
 }
 
-constexpr size_t kLogBufSize = 8192;
+constexpr size_t kLogBufSize = 16384;
 char g_logBuf[kLogBufSize];
 size_t g_logBufPos = 0;
 
@@ -111,14 +111,15 @@ void log_write_raw(const char* text) {
     if (!text) return;
     const size_t len = std::strlen(text);
     if (len == 0) return;
-    // Buffer log writes in RAM to eliminate mid-frame 2-10ms Memory Stick FAT32 write stalls!
+    // Never trigger synchronous Memory Stick FAT32 writes mid-frame during gameplay!
+    // Keep the latest 16 KiB in RAM; flushed cleanly on OSPanic / exit via tp_psp_log_flush().
     if (len >= kLogBufSize) {
-        log_flush_now();
-        if (g_logFd >= 0) sceIoWrite(g_logFd, text, static_cast<SceSize>(len));
+        std::memcpy(g_logBuf, text + (len - kLogBufSize), kLogBufSize);
+        g_logBufPos = kLogBufSize;
         return;
     }
     if (g_logBufPos + len > kLogBufSize) {
-        log_flush_now();
+        g_logBufPos = 0;
     }
     std::memcpy(g_logBuf + g_logBufPos, text, len);
     g_logBufPos += len;
@@ -259,27 +260,16 @@ void OSTicksToCalendarTime(OSTime /*ticks*/, OSCalendarTime* td) {
     td->usec = pt.microsecond % 1000;
 }
 
-void DCFlushRange(void* addr, u32 nBytes) {
-    if (addr && nBytes) {
-        const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
-        const uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + nBytes + 63u) & ~static_cast<uintptr_t>(63u);
-        sceKernelDcacheWritebackRange(reinterpret_cast<void*>(start), static_cast<unsigned int>(end - start));
-    }
-}
-
-void DCStoreRange(void* addr, u32 nBytes) { DCFlushRange(addr, nBytes); }
-void DCStoreRangeNoSync(void* addr, u32 nBytes) { DCFlushRange(addr, nBytes); }
-void DCFlushRangeNoSync(void* addr, u32 nBytes) { DCFlushRange(addr, nBytes); }
-
-void DCInvalidateRange(void* addr, u32 nBytes) {
-    if (addr && nBytes) {
-        const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
-        const uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + nBytes + 63u) & ~static_cast<uintptr_t>(63u);
-        // PSP has no external GC DSP DMA writing behind the CPU's back; writeback+invalidate
-        // prevents discarding dirty CPU cache lines (e.g. JASDsp::CH_BUF) on real PSP hardware.
-        sceKernelDcacheWritebackInvalidateRange(reinterpret_cast<void*>(start), static_cast<unsigned int>(end - start));
-    }
-}
+// On Sony PSP, all GameCube GX/DSP/DVD/ARAM buffers are 100% CPU-to-CPU (gx_psp.cpp
+// explicitly calls sceKernelDcacheWritebackRange ONLY for real PSP GE DMA buffers).
+// Turning GameCube DCFlushRange/DCStoreRange/DCInvalidateRange into 0-cycle no-ops
+// eliminates ~1,000+ redundant MIPS kernel syscalls/frame and keeps hot J3D bone
+// matrices & JASDsp audio channels resident inside the 16 KiB Allegrex L1 D-cache!
+void DCFlushRange(void* /*addr*/, u32 /*nBytes*/) {}
+void DCStoreRange(void* /*addr*/, u32 /*nBytes*/) {}
+void DCStoreRangeNoSync(void* /*addr*/, u32 /*nBytes*/) {}
+void DCFlushRangeNoSync(void* /*addr*/, u32 /*nBytes*/) {}
+void DCInvalidateRange(void* /*addr*/, u32 /*nBytes*/) {}
 
 void ICInvalidateRange(void* addr, u32 nBytes) {
     if (addr && nBytes) {

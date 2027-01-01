@@ -160,7 +160,7 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
 
     pspDebugScreenSetTextColor(0x0060D8FFu);
     pspDebugScreenSetXY(1, 0);
-    pspDebugScreenPrintf("TP-PSP v0.7.7 [%s | %s | %uM] %.1f/30 FPS (%.1fms A:%.1fms)",
+    pspDebugScreenPrintf("TP-PSP v0.7.8 [%s | %s | %uM] %.1f/30 FPS (%.1fms A:%.1fms)",
                          gameId, stageName ? stageName : "BOOT",
                          tp_psp_hw_get_edram_size() / (1024u * 1024u),
                          s_measuredFps, workMs, audMs);

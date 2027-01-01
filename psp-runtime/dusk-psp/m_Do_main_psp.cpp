@@ -62,12 +62,13 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 7, 7);
+PSP_MODULE_INFO("TP_PSP", 0, 7, 8);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
 extern "C" {
 void tp_psp_hud_show_boot_banner(const char* statusLine);
+bool tp_psp_hud_is_visible(void);
 void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stickY,
                                   int8_t cstickX, int8_t cstickY);
 bool tp_psp_dvd_is_ready(void);
@@ -357,15 +358,18 @@ int main(int argc, char* argv[]) {
             perfWindowStartUs = nowUs;
         }
 
-        // Finish PSP GE 3D rasterization, optionally draw Start+Select RGB565 telemetry HUD, then swap
-        tp_psp_gx_finish_draw();
-        const auto& pad0 = mDoCPd_c::getCpadInfo(PAD_1);
-        tp_psp_hud_render_on_drawbuf(
-            static_cast<uint16_t>(pad0.mButtonFlags),
-            static_cast<int8_t>(pad0.mMainStickPosX * 100.0f),
-            static_cast<int8_t>(pad0.mMainStickPosY * 100.0f),
-            static_cast<int8_t>(pad0.mCStickPosX * 96.0f),
-            static_cast<int8_t>(pad0.mCStickPosY * 96.0f));
+        // Sync GE early only when the Start+Select debug HUD is toggled on; otherwise
+        // tp_psp_gx_present_frame() performs a single sceGuSync right before buffer swap!
+        if (tp_psp_hud_is_visible()) {
+            tp_psp_gx_finish_draw();
+            const auto& pad0 = mDoCPd_c::getCpadInfo(PAD_1);
+            tp_psp_hud_render_on_drawbuf(
+                static_cast<uint16_t>(pad0.mButtonFlags),
+                static_cast<int8_t>(pad0.mMainStickPosX * 100.0f),
+                static_cast<int8_t>(pad0.mMainStickPosY * 100.0f),
+                static_cast<int8_t>(pad0.mCStickPosX * 96.0f),
+                static_cast<int8_t>(pad0.mCStickPosY * 96.0f));
+        }
         tp_psp_gx_present_frame();
     }
 

@@ -46,7 +46,7 @@ namespace dusk::audio {
 
 namespace {
 
-constexpr int kPspChunkFrames = 1024; // 16 * 64 = strict 64-sample Sony PSP alignment @ 32 kHz (32.0 ms, ~1 game frame!)
+constexpr int kPspChunkFrames = 512;  // 8 * 64 = strict 64-sample Sony PSP alignment @ 32 kHz (16.0 ms -> steady 1 GC frame/chunk, zero double-burst stutter!)
 constexpr int kRingFrames = 4096;     // 128 ms stereo ring buffer headroom (zero underruns across loads)
 std::atomic<uint32_t> g_lastAudioWorkUs{0};
 
@@ -91,12 +91,18 @@ void push_stereo_subframe(const f32* left, const f32* right, const s16* extS16) 
 }
 
 void render_one_audio_frame() {
-    JASCriticalSection section;
-    const u32 countSubframes = JASDriver::getSubFrames();
-    if (countSubframes == 0 || countSubframes > 32 || !JASDsp::CH_BUF) return;
-
-    JASAudioThread::setDSPSyncCount(countSubframes);
+    u32 countSubframes = 0;
+    {
+        JASCriticalSection section;
+        countSubframes = JASDriver::getSubFrames();
+        if (countSubframes == 0 || countSubframes > 32 || !JASDsp::CH_BUF) return;
+        JASAudioThread::setDSPSyncCount(countSubframes);
+    }
+    // Lock JASCriticalSection per-subframe (~0.25 ms) instead of across all 7 subframes (2-5 ms)
+    // so main-thread mDoAud_Execute() never stalls waiting on audio synthesis!
     for (u32 i = 0; i < countSubframes; ++i) {
+        JASCriticalSection section;
+        if (!JASDsp::CH_BUF) return;
         // Only clear active stereo channels (0..1) instead of all 8 surround channels
         g_subframeBuf.channels[0].fill(0.0f);
         g_subframeBuf.channels[1].fill(0.0f);
@@ -184,8 +190,8 @@ void Initialize() {
 
     if (!g_audioRunning.load()) {
         g_audioRunning.store(true);
-        // Priority 0x1E (just above user_main 0x20) keeps 32 ms chunks smooth without starving gameplay
-        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x1E, 0x14000,
+        // Priority 0x1F (just above user_main 0x20) with 16 ms steady chunks keeps audio crisp without bursts
+        g_audioThread = sceKernelCreateThread("tp_audio", psp_audio_thread, 0x1F, 0x14000,
                                               PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, nullptr);
         if (g_audioThread >= 0) {
             sceKernelStartThread(g_audioThread, 0, nullptr);
