@@ -662,6 +662,79 @@ index 33f1fee..4a9382c 100644
  #endif
          JKRHeap* parent = mDoExt_getGameHeap();
  
+diff --git a/src/d/actor/d_a_movie_player.cpp b/src/d/actor/d_a_movie_player.cpp
+index aabe220..d1362ab 100644
+--- a/src/d/actor/d_a_movie_player.cpp
++++ b/src/d/actor/d_a_movie_player.cpp
+@@ -4341,9 +4341,35 @@ int daMP_c::daMP_c_Get_arg_movieNo() {
+     return fopAcM_GetParam(this) & 0x7F;
+ }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++static bool s_pspMoviePlayRequested = false;
++static bool s_pspMovieResetSent = false;
++static u32 daMP_psp_GetRestFrame() { return 0; }
++static void daMP_psp_SetPercentVol(f32) {}
++static u32 daMP_psp_GetTotalFrame() { return 1; }
++static int daMP_psp_Play() { s_pspMoviePlayRequested = true; return 1; }
++static void daMP_psp_Stop() { s_pspMoviePlayRequested = false; }
++static int daMP_psp_Pause() { return 0; }
++#endif
++
+ int daMP_c::daMP_c_Init() {
+     JUT_ASSERT(9469, m_myObj == NULL);
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP skips software MJPEG/THP decode (prevents uninitialized YUV garbage & S_MV000 softlock)
++    // and cleanly completes the movie event once started so the game returns smoothly to the title screen.
++    daMP_Fail_alloc = TRUE;
++    s_pspMoviePlayRequested = false;
++    s_pspMovieResetSent = false;
++    mpGetMovieRestFrame = daMP_psp_GetRestFrame;
++    mpSetPercentMovieVol = daMP_psp_SetPercentVol;
++    mpTHPGetTotalFrame = daMP_psp_GetTotalFrame;
++    mpTHPPlay = daMP_psp_Play;
++    mpTHPStop = daMP_psp_Stop;
++    mpTHPPause = daMP_psp_Pause;
++    m_myObj = this;
++    return cPhs_COMPLEATE_e;
++#else
+ #if !TARGET_PC // We don't properly simulate retrace interval so this doesn't work.
+     mDoGph_gInf_c::setFrameRate(1);
+ #endif
+@@ -4371,10 +4397,16 @@ int daMP_c::daMP_c_Init() {
+ 
+     m_myObj = this;
+     return cPhs_COMPLEATE_e;
++#endif
+ }
+ 
+ int daMP_c::daMP_c_Finish() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    s_pspMoviePlayRequested = false;
++    s_pspMovieResetSent = false;
++#else
+     daMP_ActivePlayer_Finish();
++#endif
+     m_myObj = NULL;
+     return 1;
+ }
+@@ -4409,6 +4441,15 @@ int daMP_c::daMP_c_Callback_Main(daMP_c* i_this) {
+     mDoGph_gInf_c::resetDimming();
+     #endif
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (!s_pspMovieResetSent && !fopOvlpM_IsPeek() &&
++        (s_pspMoviePlayRequested || cAPICPad_ANY_BUTTON(0))) {
++        s_pspMovieResetSent = true;
++        dComIfGp_event_reset();
++    }
++    return 1;
++#endif
++
+     if (daMP_Fail_alloc) {
+         return 1;
+     }
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
 index 752389d..82d094e 100644
 --- a/src/d/actor/d_flower.inc
@@ -1851,10 +1924,44 @@ index f2f4216..afb3c37 100644
      JKRHeap* result = JKRSetCurrentHeap(heap);
      if (mDoExt::CurrentHeapAdjustVerbose) {
 diff --git a/src/m_Do/m_Do_graphic.cpp b/src/m_Do/m_Do_graphic.cpp
-index 6bc98b2..78df340 100644
+index 6bc98b2..6280a46 100644
 --- a/src/m_Do/m_Do_graphic.cpp
 +++ b/src/m_Do/m_Do_graphic.cpp
-@@ -2449,6 +2449,7 @@ int mDoGph_Painter() {
+@@ -323,6 +323,25 @@ void mDoGph_gInf_c::create() {
+     JUTProcBar::getManager()->setVisible(false);
+     JUTDbPrint::getManager()->setVisible(false);
+ 
++    #if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP disables bloom, DoF, water refraction, and mirror mode, and skips CPU EFB copies.
++    // Allocate valid 8x8 dummy ResTIMG stubs (reclaiming ~1.46 MiB of ZeldaHeap for dDemo/scenes!)
++    // and pre-register their pixel pointers via GXCopyTex so gx_psp.cpp always skips sampling them.
++    m_fullFrameBufferTimg = createTimg(8, 8, GX_TF_RGBA8);
++    JUT_ASSERT(366, m_fullFrameBufferTimg != NULL);
++    m_fullFrameBufferTex = (char*)m_fullFrameBufferTimg + sizeof(ResTIMG);
++    GXCopyTex(m_fullFrameBufferTex, GX_FALSE);
++
++    mFrameBufferTimg = createTimg(8, 8, GX_TF_RGBA8);
++    JUT_ASSERT(374, mFrameBufferTimg != NULL);
++    mFrameBufferTex = (char*)mFrameBufferTimg + sizeof(ResTIMG);
++    GXCopyTex(mFrameBufferTex, GX_FALSE);
++
++    mZbufferTimg = createTimg(8, 8, GX_TF_IA8);
++    JUT_ASSERT(381, mZbufferTimg != NULL);
++    mZbufferTex = (char*)mZbufferTimg + sizeof(ResTIMG);
++    GXCopyTex(mZbufferTex, GX_FALSE);
++    #else
+     #if PLATFORM_WII || PLATFORM_SHIELD || TARGET_PC
+     m_fullFrameBufferTimg = createTimg(FB_WIDTH, FB_HEIGHT, 6);
+     JUT_ASSERT(366, m_fullFrameBufferTimg != NULL);
+@@ -336,6 +355,7 @@ void mDoGph_gInf_c::create() {
+     mZbufferTimg = createTimg(FB_WIDTH / 2, FB_HEIGHT / 2, GX_TF_IA8);
+     JUT_ASSERT(381, mZbufferTimg != NULL);
+     mZbufferTex = (char*)mZbufferTimg + sizeof(ResTIMG);
++    #endif
+ 
+     J2DPrint::setBuffer(0x400);
+     mBlureFlag = false;
+@@ -2449,6 +2469,7 @@ int mDoGph_Painter() {
                  fapGm_HIO_c::startCpuTimer();
                  #endif
  
@@ -1862,7 +1969,7 @@ index 6bc98b2..78df340 100644
                  GX_DEBUG_GROUP(motionBlure, &camera_p->view);
  
                  #if DEBUG
-@@ -2460,6 +2461,9 @@ int mDoGph_Painter() {
+@@ -2460,6 +2481,9 @@ int mDoGph_Painter() {
  
                  GX_DEBUG_GROUP(drawDepth2, &camera_p->view, view_port, dComIfGp_getCameraZoomForcus(camera_id));
                  GXInvalidateTexAll();
@@ -1872,7 +1979,7 @@ index 6bc98b2..78df340 100644
                  GXSetClipMode(GX_CLIP_ENABLE);
  
                  #if DEBUG
-@@ -2542,7 +2546,9 @@ int mDoGph_Painter() {
+@@ -2542,7 +2566,9 @@ int mDoGph_Painter() {
                  fapGm_HIO_c::startCpuTimer();
                  #endif
  
@@ -1882,7 +1989,7 @@ index 6bc98b2..78df340 100644
  
                  #if DEBUG
                  // "Frame Buffer capture 2nd time (Rendering)"
-@@ -2576,10 +2582,12 @@ int mDoGph_Painter() {
+@@ -2576,10 +2602,12 @@ int mDoGph_Painter() {
  
                  GX_DEBUG_GROUP(dComIfGd_drawIndScreen);
  
@@ -1895,7 +2002,7 @@ index 6bc98b2..78df340 100644
  
                  GXSetViewport(0.0f, 0.0f, FB_WIDTH, FB_HEIGHT, 0.0f, 1.0f);
  
-@@ -2612,6 +2620,7 @@ int mDoGph_Painter() {
+@@ -2612,6 +2640,7 @@ int mDoGph_Painter() {
  
                  j3dSys.reinitGX();
  
@@ -1903,7 +2010,7 @@ index 6bc98b2..78df340 100644
                  if ((g_env_light.camera_water_in_status || !strcmp(dComIfGp_getStartStageName(), "D_MN08")))
                  {
                      u8 enable = mDoGph_gInf_c::getBloom()->getEnable();
-@@ -2632,6 +2641,7 @@ int mDoGph_Painter() {
+@@ -2632,6 +2661,7 @@ int mDoGph_Painter() {
                  GX_DEBUG_GROUP(mDoGph_gInf_c::getBloom()->draw);
                  j3dSys.setViewMtx(camera_p->view.viewMtx);
                  GXSetProjection(camera_p->view.projMtx, GX_PERSPECTIVE);
@@ -1912,7 +2019,7 @@ index 6bc98b2..78df340 100644
                  #if DEBUG
                  if (g_kankyoHIO.navy.field_0x30d != 0 && dKy_darkworld_check() == TRUE) {
 diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
-index 3d0acca..7cb7d2e 100644
+index 3d0acca..7629d75 100644
 --- a/src/m_Do/m_Do_machine.cpp
 +++ b/src/m_Do/m_Do_machine.cpp
 @@ -853,7 +853,7 @@ int mDoMch_Create() {
@@ -1924,18 +2031,19 @@ index 3d0acca..7cb7d2e 100644
      // Change heap sizes to account for 64bit pointers & extra memory available.
      arenaSize = 32 * 1024 * 1024;
      commandHeapSize *= 2;
-@@ -863,6 +863,19 @@ int mDoMch_Create() {
+@@ -863,6 +863,20 @@ int mDoMch_Create() {
      archiveHeapSize *= 2;
      j2dHeapSize *= 2;
      gameHeapSize *= 20; // NOTE: increased from 2 to 20 to try to solve heap alloc crashes. maybe do a better fix later
 +#elif TARGET_PSP
-+    // Sony PSP is 32-bit like GameCube: use retail 32-bit heap sizes with extra
-+    // headroom for GameHeap/ArchiveHeap on 64 MiB PSP (MEMSIZE=1).
++    // Sony PSP is 32-bit like GameCube: keep balanced retail 32-bit heap sizes so ZeldaHeap
++    // has ~5.1 MiB total (~3.1 MiB free after mDoGph + audio + particle heaps) for dDemo
++    // title/cutscene parsing and stage actors without starving ArchiveHeap or GameHeap!
 +    {
 +        const u32 totalArena = ((uintptr_t)OSGetArenaHi() - (uintptr_t)OSGetArenaLo()) - 0x100;
 +        if (totalArena >= 18 * 1024 * 1024) {
-+            gameHeapSize += 0x100000;    // 5.30 MiB (plenty with Alink 1.25x heap fix!)
-+            archiveHeapSize += 0x100000; // 9.68 MiB (vs 8.68 MiB GC retail)
++            gameHeapSize += 0x40000;    // 4.55 MiB (plenty with Alink 1.25x heap fix!)
++            archiveHeapSize += 0x40000; // 9.12 MiB (+256 KiB over GC retail)
 +        }
 +        const u32 fixedHeaps = archiveHeapSize + j2dHeapSize + gameHeapSize +
 +                               commandHeapSize + dbPrintHeapSize + 0x40000;
@@ -1944,7 +2052,7 @@ index 3d0acca..7cb7d2e 100644
  #endif
  
      JFWSystem::setSysHeapSize(arenaSize);
-@@ -872,12 +885,23 @@ int mDoMch_Create() {
+@@ -872,12 +886,23 @@ int mDoMch_Create() {
          // Fakematch to force arenaSize into a register for debug.
      }
  

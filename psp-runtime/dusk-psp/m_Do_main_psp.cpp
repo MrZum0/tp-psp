@@ -62,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 7, 3);
+PSP_MODULE_INFO("TP_PSP", 0, 7, 4);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -80,6 +80,7 @@ void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* sta
                              uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
 void tp_psp_gx_get_perf_counters(uint32_t* flushes, uint32_t* evictions,
                                  uint32_t* dlHits, uint32_t* dlMisses);
+uint32_t tp_psp_gx_get_culled_draws(void);
 uint32_t tp_psp_gx_get_last_work_us(void);
 uint32_t tp_psp_audio_get_last_work_us(void);
 }
@@ -340,11 +341,12 @@ int main(int argc, char* argv[]) {
             uint32_t flushes = 0, evictions = 0, dlHits = 0, dlMisses = 0;
             tp_psp_gx_get_telemetry(&draws, &verts, &skips, &texHits, &texMisses, &tptxHits);
             tp_psp_gx_get_perf_counters(&flushes, &evictions, &dlHits, &dlMisses);
-            OSReport("[PERF] stg=%s fps=%.1f work=%.1fms aud=%.1fms drw=%u vtx=%u fl=%u ev=%u tex=%u/%u dl=%u/%u\n",
+            OSReport("[PERF] stg=%s fps=%.1f work=%.1fms aud=%.1fms drw=%u cull=%u vtx=%u fl=%u ev=%u tex=%u/%u dl=%u/%u\n",
                      lastStage, avgFps,
                      static_cast<float>(tp_psp_gx_get_last_work_us()) * 0.001f,
                      static_cast<float>(tp_psp_audio_get_last_work_us()) * 0.001f,
-                     draws, verts, flushes, evictions, texHits, texMisses, dlHits, dlMisses);
+                     draws, tp_psp_gx_get_culled_draws(), verts, flushes, evictions,
+                     texHits, texMisses, dlHits, dlMisses);
             perfWindowFrames = 0;
             perfWindowStartUs = nowUs;
         }
