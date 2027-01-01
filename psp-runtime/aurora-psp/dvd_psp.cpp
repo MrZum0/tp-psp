@@ -37,6 +37,7 @@ constexpr const char* kLooseRoot = "data/files";
 SceUID g_pakFd = -1;
 SceUID g_dolFd = -1;
 SceUID g_dvdSema = -1;
+SceUID g_yaz0Sema = -1;
 TppkHeader g_pakHeader{};
 TpdlHeader g_dolHeader{};
 std::vector<TppkEntry> g_entries;
@@ -48,12 +49,17 @@ bool g_dvdReady = false;
 bool g_dolReady = false;
 int32_t g_currentDir = 0;
 
-// 128 KiB sequential read-ahead buffer for `tp_data.pak`: cuts small Memory Stick
-// seek+read syscalls dramatically during room transitions, RARC headers, and AST streaming!
-constexpr uint32_t kPakReadBufSize = 128u * 1024u;
+// 256 KiB sequential read-ahead buffer for `tp_data.pak`: halves UMD/CSO/Memory Stick
+// seek+read syscalls during room transitions, RARC headers, and AST audio streaming!
+constexpr uint32_t kPakReadBufSize = 256u * 1024u;
 alignas(64) uint8_t g_pakReadBuf[kPakReadBufSize];
 uint32_t g_pakBufStart = 0;
 uint32_t g_pakBufLen = 0;
+
+// Transient 1-entry Yaz0 cache so header peeks (offset=0, len=32) followed by full reads
+// never double-read or double-decompress compressed TPPK entries; released once consumed!
+int32_t g_yaz0CacheEntry = -1;
+std::vector<uint8_t> g_yaz0CacheData;
 
 bool read_exact(SceUID fd, uint32_t offset, void* dst, uint32_t size) {
     if (fd < 0) return false;
@@ -150,6 +156,9 @@ void DVDInit(void) {
     if (g_dvdReady) return;
     if (g_dvdSema < 0) {
         g_dvdSema = sceKernelCreateSema("tp_dvd", 0, 1, 1, nullptr);
+    }
+    if (g_yaz0Sema < 0) {
+        g_yaz0Sema = sceKernelCreateSema("tp_yaz0", 0, 1, 1, nullptr);
     }
 
     std::memset(&g_diskId, 0, sizeof(g_diskId));
@@ -285,12 +294,37 @@ s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 /
             return -1;
         }
     } else if (e.compression == TPPK_COMP_YAZ0) {
-        std::vector<uint8_t> comp(e.data_size);
-        if (!read_exact(g_pakFd, e.data_offset, comp.data(), e.data_size)) return -1;
-        std::vector<uint8_t> dec(e.orig_size);
-        const int32_t rc = tp_rust_yaz0_decode(comp.data(), e.data_size, dec.data(), e.orig_size);
-        if (rc < 0) return -1;
-        std::memcpy(addr, dec.data() + offset, toRead);
+        const int32_t entryIdx = static_cast<int32_t>(h - 1);
+        if (g_yaz0Sema >= 0) sceKernelWaitSema(g_yaz0Sema, 1, nullptr);
+        if (g_yaz0CacheEntry == entryIdx && g_yaz0CacheData.size() == e.orig_size) {
+            std::memcpy(addr, g_yaz0CacheData.data() + offset, toRead);
+            if (static_cast<uint32_t>(offset) + toRead >= e.orig_size) {
+                g_yaz0CacheEntry = -1;
+                std::vector<uint8_t>().swap(g_yaz0CacheData);
+            }
+            if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
+        } else if (offset == 0 && toRead == e.orig_size) {
+            if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
+            std::vector<uint8_t> comp(e.data_size);
+            if (!read_exact(g_pakFd, e.data_offset, comp.data(), e.data_size)) return -1;
+            const int32_t rc = tp_rust_yaz0_decode(comp.data(), e.data_size,
+                                                   static_cast<uint8_t*>(addr), e.orig_size);
+            if (rc < 0) return -1;
+        } else {
+            if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
+            std::vector<uint8_t> comp(e.data_size);
+            if (!read_exact(g_pakFd, e.data_offset, comp.data(), e.data_size)) return -1;
+            std::vector<uint8_t> dec(e.orig_size);
+            const int32_t rc = tp_rust_yaz0_decode(comp.data(), e.data_size, dec.data(), e.orig_size);
+            if (rc < 0) return -1;
+            std::memcpy(addr, dec.data() + offset, toRead);
+            if (e.orig_size <= 2u * 1024u * 1024u && static_cast<uint32_t>(offset) + toRead < e.orig_size) {
+                if (g_yaz0Sema >= 0) sceKernelWaitSema(g_yaz0Sema, 1, nullptr);
+                g_yaz0CacheEntry = entryIdx;
+                g_yaz0CacheData = std::move(dec);
+                if (g_yaz0Sema >= 0) sceKernelSignalSema(g_yaz0Sema, 1);
+            }
+        }
     }
 
     fileInfo->cb.transferredSize = toRead;

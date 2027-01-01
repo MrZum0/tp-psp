@@ -353,6 +353,64 @@ index 6f7222e..e640fe5 100644
  
          JASKernel::getCommandHeap()->free(callstack);
      } while (true);
+diff --git a/libs/JSystem/src/JKernel/JKRDecomp.cpp b/libs/JSystem/src/JKernel/JKRDecomp.cpp
+index 2f8b9a6..b78407e 100644
+--- a/libs/JSystem/src/JKernel/JKRDecomp.cpp
++++ b/libs/JSystem/src/JKernel/JKRDecomp.cpp
+@@ -3,6 +3,9 @@
+ #include "JSystem/JKernel/JKRDecomp.h"
+ #include "JSystem/JKernel/JKRAramPiece.h"
+ #include "global.h"
++#if defined(TARGET_PSP) || defined(__PSP__)
++#include <tp_psp_accel.h>
++#endif
+ 
+ #if PLATFORM_GCN
+ const u32 stack_size = 0x800;
+@@ -224,11 +227,25 @@ void JKRDecomp::decodeSZS(u8* src_buffer, u8* dst_buffer, u32 srcSize, u32 dstSi
+     s32 chunkBitsLeft = 0;
+     s32 chunkBits;
+ 
+-    decompEnd = dst_buffer + JKRDecompExpandSize(src_buffer) - dstSize;
+-
+     if (srcSize == 0) {
+         return;
+     }
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (dstSize == 0 && src_buffer != NULL && dst_buffer != NULL) {
++        const u32 expandSz = JKRDecompExpandSize(src_buffer);
++        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src_buffer);
++        if (expandSz > 0 && srcSize >= expandSz &&
++            srcAddr >= 0x08800000u && srcAddr < 0x0c000000u) {
++            const u32 maxAvail = static_cast<u32>(0x0c000000u - srcAddr);
++            const u32 estBound = expandSz + (expandSz >> 3) + 64u;
++            const u32 safeSrcLen = estBound < maxAvail ? estBound : maxAvail;
++            if (tp_rust_yaz0_decode(src_buffer, safeSrcLen, dst_buffer, expandSz) >= 0) {
++                return;
++            }
++        }
++    }
++#endif
++    decompEnd = dst_buffer + JKRDecompExpandSize(src_buffer) - dstSize;
+     if (dstSize > *(u32*)src_buffer) {
+         return;
+     }
+diff --git a/libs/JSystem/src/JKernel/JKRDvdRipper.cpp b/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
+index 2c2d521..19dba2d 100644
+--- a/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
++++ b/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
+@@ -240,7 +240,11 @@ DUSK_GAME_DATA JSUList<JKRDMCommand> JKRDvdRipper::sDvdAsyncList;
+ 
+ static OSMutex decompMutex;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++DUSK_GAME_DATA u32 JKRDvdRipper::sSZSBufferSize = 0x00010000;
++#else
+ DUSK_GAME_DATA u32 JKRDvdRipper::sSZSBufferSize = 0x00000400;
++#endif
+ 
+ DUSK_GAME_DATA JKRHeap* JKRDvdRipper::sHeap = NULL;
+ 
 diff --git a/libs/JSystem/src/JKernel/JKRExpHeap.cpp b/libs/JSystem/src/JKernel/JKRExpHeap.cpp
 index dc88090..415642f 100644
 --- a/libs/JSystem/src/JKernel/JKRExpHeap.cpp
@@ -568,7 +626,7 @@ index 3015130..33a52d6 100644
  typedef struct ModMeta {
      uint32_t struct_size;
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
-index 752389d..8cbae06 100644
+index 752389d..82d094e 100644
 --- a/src/d/actor/d_flower.inc
 +++ b/src/d/actor/d_flower.inc
 @@ -950,6 +950,10 @@ void dFlower_packet_c::draw() {
@@ -591,7 +649,7 @@ index 752389d..8cbae06 100644
 +                if (pspCamEye != NULL) {
 +                    const f32 dx = flower->m_pos.x - pspCamEye->x;
 +                    const f32 dz = flower->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (1800.0f * 1800.0f)) {
++                    if (dx * dx + dz * dz > (1150.0f * 1150.0f)) {
 +                        continue;
 +                    }
 +                }
@@ -621,7 +679,7 @@ index 752389d..8cbae06 100644
 +                if (pspCamEye != NULL) {
 +                    const f32 dx = flower->m_pos.x - pspCamEye->x;
 +                    const f32 dz = flower->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (1800.0f * 1800.0f)) {
++                    if (dx * dx + dz * dz > (1150.0f * 1150.0f)) {
 +                        continue;
 +                    }
 +                }
@@ -633,7 +691,7 @@ index 752389d..8cbae06 100644
                  if (!open) {
                      GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
 diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
-index c47cd17..08256ed 100644
+index c47cd17..3a2c5de 100644
 --- a/src/d/actor/d_grass.inc
 +++ b/src/d/actor/d_grass.inc
 @@ -854,6 +854,10 @@ void dGrass_packet_c::draw() {
@@ -657,7 +715,7 @@ index c47cd17..08256ed 100644
 +                if (pspCamEye != NULL) {
 +                    const f32 dx = blade->m_pos.x - pspCamEye->x;
 +                    const f32 dz = blade->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (1800.0f * 1800.0f)) {
++                    if (dx * dx + dz * dz > (1150.0f * 1150.0f)) {
 +                        continue;
 +                    }
 +                }
@@ -669,10 +727,62 @@ index c47cd17..08256ed 100644
                  if (!open) {
                      if (kusaTex) {
 diff --git a/src/d/d_drawlist.cpp b/src/d/d_drawlist.cpp
-index d50c050..8ea73b8 100644
+index d50c050..c60ec6c 100644
 --- a/src/d/d_drawlist.cpp
 +++ b/src/d/d_drawlist.cpp
-@@ -1564,6 +1564,13 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+@@ -1377,6 +1377,51 @@ static MtxP get_simple_shadow_mtx(Mtx worldMtx, const void* key, Mtx storage) {
+ #endif
+ 
+ void dDlst_shadowSimple_c::draw() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP RGB565 lacks GameCube EFB destination-alpha stencil math used by the 4-pass
++    // l_shadowVolumeDL cuboid. Render a 1-pass soft radial ground contact shadow disc
++    // aligned to the exact terrain normal & scale in mMtx (4x fewer draws, 0 black boxes!).
++    if (mAlpha == 0) {
++        return;
++    }
++    Mtx pspShadowMtx;
++    GXLoadPosMtxImm(get_simple_shadow_mtx(mMtx, mMtxKey, pspShadowMtx), GX_PNMTX0);
++    GXSetCurrentMtx(GX_PNMTX0);
++    GXSetNumChans(1);
++    GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
++    GXSetNumTexGens(0);
++    GXSetNumTevStages(1);
++    GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
++    GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
++    GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
++    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
++    GXSetCullMode(GX_CULL_NONE);
++    GXSetColorUpdate(GX_TRUE);
++    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
++    GXClearVtxDesc();
++    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
++    GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
++
++    const u8 centerA = static_cast<u8>((static_cast<u32>(mAlpha) * 140u) >> 8);
++    if (centerA == 0) {
++        return;
++    }
++    static constexpr f32 kRing[9][2] = {
++        { 0.85f,  0.00f}, { 0.601f,  0.601f}, { 0.00f,  0.85f}, {-0.601f,  0.601f},
++        {-0.85f,  0.00f}, {-0.601f, -0.601f}, { 0.00f, -0.85f}, { 0.601f, -0.601f},
++        { 0.85f,  0.00f},
++    };
++    GXBegin(GX_TRIANGLEFAN, GX_VTXFMT0, 10);
++    GXPosition3f32(0.0f, 2.5f, 0.0f);
++    GXColor4u8(0, 0, 0, centerA);
++    for (int k = 0; k < 9; ++k) {
++        GXPosition3f32(kRing[k][0], 2.5f, kRing[k][1]);
++        GXColor4u8(0, 0, 0, 0);
++    }
++    GXEnd();
++    return;
++#endif
+     static GXColor l_color = {0, 0, 0, 64};
+     l_color.a = mAlpha;
+ 
+@@ -1564,6 +1609,13 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
          {0, 0, 0, 255},
      };
  
@@ -686,7 +796,19 @@ index d50c050..8ea73b8 100644
  
      GXCallDisplayList(l_matDL, 0x60);
      GXSetZMode(GX_DISABLE, GX_LEQUAL, GX_DISABLE);
-@@ -1702,6 +1709,13 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
+@@ -1632,6 +1684,11 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+ 
+ void dDlst_shadowControl_c::draw(Mtx param_0) {
+     ZoneScoped;
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (mSimpleNum == 0) {
++        return;
++    }
++#endif
+     static GXTevColorChan l_tevColorChan[4] = {
+         GX_CH_RED,
+         GX_CH_GREEN,
+@@ -1702,6 +1759,13 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
  
  int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, cXyz* param_4,
                                         f32 param_5, f32 param_6, dKy_tevstr_c* param_7) {

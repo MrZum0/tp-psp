@@ -116,7 +116,7 @@ DUSK_GAME_DATA s8 mDoMain::developmentMode = 0;
 DUSK_GAME_DATA OSTime mDoMain::sPowerOnTime = 0;
 DUSK_GAME_DATA OSTime mDoMain::sHungUpTime = 0;
 DUSK_GAME_DATA u32 mDoMain::memMargin = 0xFFFFFFFFu;
-DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.7.0    ";
+DUSK_GAME_DATA char mDoMain::COPYDATE_STRING[18] = "TP-PSP v0.7.1    ";
 
 namespace dusk {
 
@@ -559,6 +559,8 @@ namespace flow {
 namespace {
 struct PspBmgFlowResource {
     const uint8_t* bmg = nullptr;
+    uint32_t hdrSize = 0;
+    uint32_t hdrSecCount = 0;
     const uint8_t* entries = nullptr;
     uint16_t entryCount = 0;
     uint16_t entrySize = 0;
@@ -581,46 +583,54 @@ std::unordered_map<const void*, PspBmgFlowResource> g_bmgFlows;
 
 const PspBmgFlowResource* parse_or_get_bmg(const void* bmgData) {
     if (!bmgData) return nullptr;
+    const auto* bmg = static_cast<const uint8_t*>(bmgData);
+    if (std::memcmp(bmg, "MESGbmg1", 8) != 0) return nullptr;
+    // NOTE: Per JMessage.h, bmg+8 `size` EXCLUDES trailing FLW1/FLI1 flow sections!
+    // Never bound section iteration by `hdrSize` — iterate all `secCount` sections just like
+    // upstream `dusk::flow::detail::find_section()` and `dMsgFlow_c::getMsgDataBlock()`.
+    const uint32_t hdrSize = bmg_be32(bmg + 8);
+    const uint32_t secCount = bmg_be32(bmg + 12);
+
     auto it = g_bmgFlows.find(bmgData);
-    if (it != g_bmgFlows.end()) {
+    if (it != g_bmgFlows.end() &&
+        it->second.hdrSize == hdrSize && it->second.hdrSecCount == secCount) {
         return it->second.valid ? &it->second : nullptr;
     }
-    const auto* bmg = static_cast<const uint8_t*>(bmgData);
+
     PspBmgFlowResource res{};
     res.bmg = bmg;
-    if (std::memcmp(bmg, "MESGbmg1", 8) == 0) {
-        const uint32_t fileSize = bmg_be32(bmg + 8);
-        const uint32_t secCount = bmg_be32(bmg + 12);
-        if (fileSize >= 0x20) {
-            size_t off = 0x20;
-            for (uint32_t s = 0; s < secCount && off + 8 <= fileSize; ++s) {
-                const uint8_t* sec = bmg + off;
-                const uint32_t secSz = bmg_be32(sec + 4);
-                if (secSz < 8 || off + secSz > fileSize) break;
-                if (std::memcmp(sec, "INF1", 4) == 0 && secSz >= 16) {
-                    res.entryCount = bmg_be16(sec + 8);
-                    res.entrySize = bmg_be16(sec + 10);
-                    if (res.entrySize >= sizeof(MessageEntryData) &&
-                        static_cast<size_t>(res.entryCount) * res.entrySize <= secSz - 16) {
-                        res.entries = sec + 16;
-                    }
-                } else if (std::memcmp(sec, "FLW1", 4) == 0 && secSz >= 16) {
-                    res.nodeCount = bmg_be16(sec + 8);
-                    res.edgeCount = bmg_be16(sec + 10);
-                    const size_t nBytes = static_cast<size_t>(res.nodeCount) * 8u;
-                    const size_t eBytes = static_cast<size_t>(res.edgeCount) * 2u;
-                    if (nBytes + eBytes <= secSz - 16) {
-                        res.nodes = sec + 16;
-                        res.edges = res.nodes + nBytes;
-                    }
+    res.hdrSize = hdrSize;
+    res.hdrSecCount = secCount;
+    if (hdrSize >= 0x20u && secCount <= 64u) {
+        size_t off = 0x20;
+        for (uint32_t s = 0; s < secCount; ++s) {
+            const uint8_t* sec = bmg + off;
+            const uint32_t secSz = bmg_be32(sec + 4);
+            if (secSz < 8u || secSz > 16u * 1024u * 1024u) break;
+            if (std::memcmp(sec, "INF1", 4) == 0 && secSz >= 16u) {
+                res.entryCount = bmg_be16(sec + 8);
+                res.entrySize = bmg_be16(sec + 10);
+                if (res.entrySize >= sizeof(MessageEntryData) &&
+                    static_cast<size_t>(res.entryCount) * res.entrySize <= secSz - 16u) {
+                    res.entries = sec + 16;
                 }
-                off += secSz;
+            } else if (std::memcmp(sec, "FLW1", 4) == 0 && secSz >= 16u) {
+                res.nodeCount = bmg_be16(sec + 8);
+                res.edgeCount = bmg_be16(sec + 10);
+                const size_t nBytes = static_cast<size_t>(res.nodeCount) * 8u;
+                const size_t eBytes = static_cast<size_t>(res.edgeCount) * 2u;
+                if (nBytes + eBytes <= secSz - 16u) {
+                    res.nodes = sec + 16;
+                    res.edges = res.nodes + nBytes;
+                }
             }
-            res.valid = true;
+            off += secSz;
         }
+        res.valid = true;
     }
-    auto [ins, _] = g_bmgFlows.emplace(bmgData, res);
-    return ins->second.valid ? &ins->second : nullptr;
+    auto& slot = g_bmgFlows[bmgData];
+    slot = res;
+    return slot.valid ? &slot : nullptr;
 }
 } // namespace
 

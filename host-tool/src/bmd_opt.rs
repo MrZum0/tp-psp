@@ -709,7 +709,9 @@ fn simplify_mesh(
     if diag_sq <= 1e-8 {
         return tris;
     }
-    let max_edge_sq = diag_sq * (0.14 * 0.14);
+    // Cap collapsed edge length at <= 130 world units so large stage floor/cliff quads
+    // never merge into giant triangles that overflow Sony PSP GE's 12-bit guard band!
+    let max_edge_sq = (diag_sq * (0.14 * 0.14)).min(130.0 * 130.0);
 
     // Count undirected position-edge incidence to lock open boundaries & seams
     let mut edge_use: HashMap<(usize, usize), u32> = HashMap::with_capacity(tris.len() * 2);

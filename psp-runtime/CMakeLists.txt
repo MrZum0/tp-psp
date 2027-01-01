@@ -215,7 +215,7 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
     )
     set(TP_PSP_HOT_JSYSTEM_FILES "")
     foreach(_f ${DUSKLIGHT_JSYSTEM_SOURCES} ${DUSKLIGHT_SSYSTEM_SOURCES})
-        if(_f MATCHES "/J3DGraphBase/|/J3DGraphAnimator/|/J2DGraph/|/JParticle/|/JMath/|/SComponent/c_m3d|/JKernel/JKRHeap\\.cpp$|/JKernel/JKRExpHeap\\.cpp$|/JKernel/JKRSolidHeap\\.cpp$|/JUtility/JUTResFont\\.cpp$")
+        if(_f MATCHES "/J3DGraphBase/|/J3DGraphAnimator/|/J2DGraph/|/JParticle/|/JMath/|/SComponent/c_m3d|/SComponent/c_bg_s|/JAudio2/JAS|/JAudio2/JAI|/JKernel/JKRHeap\\.cpp$|/JKernel/JKRExpHeap\\.cpp$|/JKernel/JKRSolidHeap\\.cpp$|/JKernel/JKRDecomp\\.cpp$|/JKernel/JKRDvdRipper\\.cpp$|/JUtility/JUTResFont\\.cpp$")
             list(APPEND TP_PSP_HOT_JSYSTEM_FILES "${_f}")
         endif()
     endforeach()
@@ -243,8 +243,8 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
         $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
     )
     set(TP_PSP_HOT_DOLZEL_FILES "")
-    foreach(_f ${DUSKLIGHT_DOLZEL_SOURCES})
-        if(_f MATCHES "/m_Do_mtx\\.cpp$|/d_drawlist\\.cpp$|/d_kankyo\\.cpp$|/d_bg_s|/d_cc_s\\.cpp$|/d_cam_param|/d_s_play\\.cpp$|/f_pc/")
+    foreach(_f ${DUSKLIGHT_DOLZEL_SOURCES} ${DUSKLIGHT_Z2AUDIO_SOURCES} "${DUSKLIGHT_ROOT}/src/d/actor/d_a_alink_dusk.cpp")
+        if(_f MATCHES "/m_Do_mtx\\.cpp$|/d_drawlist\\.cpp$|/d_kankyo\\.cpp$|/d_bg_s|/d_cc_s\\.cpp$|/d_cam_param|/d_camera\\.cpp$|/d_s_play\\.cpp$|/d_stage\\.cpp$|/d_a_alink|/d_a_npc\\.cpp$|/d_meter2_draw\\.cpp$|/d_msg_object\\.cpp$|/d_particle\\.cpp$|/f_pc/|/Z2AudioLib/")
             list(APPEND TP_PSP_HOT_DOLZEL_FILES "${_f}")
         endif()
     endforeach()
@@ -263,6 +263,16 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
     target_compile_options(dusklight_rels PRIVATE
         ${TP_PSP_COMMON_FLAGS}
         $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include tp_psp_preinclude.h>
+    )
+    set(TP_PSP_HOT_REL_FILES "")
+    foreach(_f ${TP_PSP_SELECTED_RELS})
+        if(_f MATCHES "/d_a_grass\\.cpp$|/d_a_bg\\.cpp$|/d_a_bg_obj\\.cpp$|/d_a_horse\\.cpp$|/d_a_midna\\.cpp$")
+            list(APPEND TP_PSP_HOT_REL_FILES "${_f}")
+        endif()
+    endforeach()
+    set_source_files_properties(
+        ${TP_PSP_HOT_REL_FILES}
+        PROPERTIES COMPILE_OPTIONS "-O2;-fno-math-errno;-fno-trapping-math;-fomit-frame-pointer"
     )
 endif ()
 
@@ -311,7 +321,7 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.70"
+        VERSION "00.71"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX
