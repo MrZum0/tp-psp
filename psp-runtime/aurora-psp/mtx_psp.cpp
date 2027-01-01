@@ -38,43 +38,54 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
 }
 
 void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
-    // Direct Allegrex hardware FPU (aliasing-safe via local temp): eliminates
-    // EABI32->O32 trampoline and 4x stack AlignedMat4 copies on every bone/scene call!
-    Mtx tmp;
-    MtxPtr dst = (ab == a || ab == b) ? tmp : ab;
-    for (int r = 0; r < 3; ++r) {
-        const f32 a0 = a[r][0], a1 = a[r][1], a2 = a[r][2], a3 = a[r][3];
-        dst[r][0] = a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0];
-        dst[r][1] = a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1];
-        dst[r][2] = a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2];
-        dst[r][3] = a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3] + a3;
-    }
-    if (dst == tmp) {
-        std::memcpy(ab, tmp, sizeof(Mtx));
-    }
+    // Inline Allegrex VFPU 3x4 affine matrix multiply (zero trampoline, zero stack copy,
+    // 4-byte-alignment safe via lv.s/sv.s, naturally aliasing-safe when ab == a or ab == b!).
+    // Loading rows of row-major A into C000..C020 stores A^T in M000; B into M100 -> B^T.
+    // Single hardware `vmmul.q M200, M100, M000` computes B^T * A^T = (A * B)^T!
+    __asm__ volatile(
+        "lv.s S000,  0(%[a])\n"  "lv.s S001,  4(%[a])\n"  "lv.s S002,  8(%[a])\n"  "lv.s S003, 12(%[a])\n"
+        "lv.s S010, 16(%[a])\n"  "lv.s S011, 20(%[a])\n"  "lv.s S012, 24(%[a])\n"  "lv.s S013, 28(%[a])\n"
+        "lv.s S020, 32(%[a])\n"  "lv.s S021, 36(%[a])\n"  "lv.s S022, 40(%[a])\n"  "lv.s S023, 44(%[a])\n"
+        "vzero.q C030\n"         "vone.s S033\n"
+        "lv.s S100,  0(%[b])\n"  "lv.s S101,  4(%[b])\n"  "lv.s S102,  8(%[b])\n"  "lv.s S103, 12(%[b])\n"
+        "lv.s S110, 16(%[b])\n"  "lv.s S111, 20(%[b])\n"  "lv.s S112, 24(%[b])\n"  "lv.s S113, 28(%[b])\n"
+        "lv.s S120, 32(%[b])\n"  "lv.s S121, 36(%[b])\n"  "lv.s S122, 40(%[b])\n"  "lv.s S123, 44(%[b])\n"
+        "vzero.q C130\n"         "vone.s S133\n"
+        "vmmul.q M200, M100, M000\n"
+        "sv.s S200,  0(%[d])\n"  "sv.s S201,  4(%[d])\n"  "sv.s S202,  8(%[d])\n"  "sv.s S203, 12(%[d])\n"
+        "sv.s S210, 16(%[d])\n"  "sv.s S211, 20(%[d])\n"  "sv.s S212, 24(%[d])\n"  "sv.s S213, 28(%[d])\n"
+        "sv.s S220, 32(%[d])\n"  "sv.s S221, 36(%[d])\n"  "sv.s S222, 40(%[d])\n"  "sv.s S223, 44(%[d])\n"
+        :
+        : [a] "r"(a), [b] "r"(b), [d] "r"(ab)
+        : "memory");
 }
 
 void C_MTXConcatArray(const Mtx a, const Mtx* srcBase, Mtx* dstBase, u32 count) {
-    const f32 a00 = a[0][0], a01 = a[0][1], a02 = a[0][2], a03 = a[0][3];
-    const f32 a10 = a[1][0], a11 = a[1][1], a12 = a[1][2], a13 = a[1][3];
-    const f32 a20 = a[2][0], a21 = a[2][1], a22 = a[2][2], a23 = a[2][3];
+    if (count == 0) return;
+    // Load matrix A into VFPU M000 ONCE for the entire bone/instance array!
+    __asm__ volatile(
+        "lv.s S000,  0(%[a])\n"  "lv.s S001,  4(%[a])\n"  "lv.s S002,  8(%[a])\n"  "lv.s S003, 12(%[a])\n"
+        "lv.s S010, 16(%[a])\n"  "lv.s S011, 20(%[a])\n"  "lv.s S012, 24(%[a])\n"  "lv.s S013, 28(%[a])\n"
+        "lv.s S020, 32(%[a])\n"  "lv.s S021, 36(%[a])\n"  "lv.s S022, 40(%[a])\n"  "lv.s S023, 44(%[a])\n"
+        "vzero.q C030\n"         "vone.s S033\n"
+        "vzero.q C130\n"         "vone.s S133\n"
+        :
+        : [a] "r"(a)
+        : "memory");
     for (u32 i = 0; i < count; ++i) {
-        const Mtx& b = srcBase[i];
-        Mtx tmp;
-        MtxPtr dst = (&dstBase[i][0][0] == &b[0][0]) ? tmp : dstBase[i];
-        dst[0][0] = a00 * b[0][0] + a01 * b[1][0] + a02 * b[2][0];
-        dst[0][1] = a00 * b[0][1] + a01 * b[1][1] + a02 * b[2][1];
-        dst[0][2] = a00 * b[0][2] + a01 * b[1][2] + a02 * b[2][2];
-        dst[0][3] = a00 * b[0][3] + a01 * b[1][3] + a02 * b[2][3] + a03;
-        dst[1][0] = a10 * b[0][0] + a11 * b[1][0] + a12 * b[2][0];
-        dst[1][1] = a10 * b[0][1] + a11 * b[1][1] + a12 * b[2][1];
-        dst[1][2] = a10 * b[0][2] + a11 * b[1][2] + a12 * b[2][2];
-        dst[1][3] = a10 * b[0][3] + a11 * b[1][3] + a12 * b[2][3] + a13;
-        dst[2][0] = a20 * b[0][0] + a21 * b[1][0] + a22 * b[2][0];
-        dst[2][1] = a20 * b[0][1] + a21 * b[1][1] + a22 * b[2][1];
-        dst[2][2] = a20 * b[0][2] + a21 * b[1][2] + a22 * b[2][2];
-        dst[2][3] = a20 * b[0][3] + a21 * b[1][3] + a22 * b[2][3] + a23;
-        if (dst == tmp) std::memcpy(dstBase[i], tmp, sizeof(Mtx));
+        const Mtx* bp = &srcBase[i];
+        Mtx* dp = &dstBase[i];
+        __asm__ volatile(
+            "lv.s S100,  0(%[b])\n"  "lv.s S101,  4(%[b])\n"  "lv.s S102,  8(%[b])\n"  "lv.s S103, 12(%[b])\n"
+            "lv.s S110, 16(%[b])\n"  "lv.s S111, 20(%[b])\n"  "lv.s S112, 24(%[b])\n"  "lv.s S113, 28(%[b])\n"
+            "lv.s S120, 32(%[b])\n"  "lv.s S121, 36(%[b])\n"  "lv.s S122, 40(%[b])\n"  "lv.s S123, 44(%[b])\n"
+            "vmmul.q M200, M100, M000\n"
+            "sv.s S200,  0(%[d])\n"  "sv.s S201,  4(%[d])\n"  "sv.s S202,  8(%[d])\n"  "sv.s S203, 12(%[d])\n"
+            "sv.s S210, 16(%[d])\n"  "sv.s S211, 20(%[d])\n"  "sv.s S212, 24(%[d])\n"  "sv.s S213, 28(%[d])\n"
+            "sv.s S220, 32(%[d])\n"  "sv.s S221, 36(%[d])\n"  "sv.s S222, 40(%[d])\n"  "sv.s S223, 44(%[d])\n"
+            :
+            : [b] "r"(bp), [d] "r"(dp)
+            : "memory");
     }
 }
 
@@ -101,22 +112,42 @@ u32 C_MTXInvXpose(const Mtx src, Mtx invX) {
 }
 
 void C_MTXMultVec(const Mtx m, const Vec* src, Vec* dst) {
-    const f32 x = src->x, y = src->y, z = src->z;
-    dst->x = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3];
-    dst->y = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3];
-    dst->z = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
+    __asm__ volatile(
+        "lv.s S000,  0(%[m])\n" "lv.s S001,  4(%[m])\n" "lv.s S002,  8(%[m])\n" "lv.s S003, 12(%[m])\n"
+        "lv.s S010, 16(%[m])\n" "lv.s S011, 20(%[m])\n" "lv.s S012, 24(%[m])\n" "lv.s S013, 28(%[m])\n"
+        "lv.s S020, 32(%[m])\n" "lv.s S021, 36(%[m])\n" "lv.s S022, 40(%[m])\n" "lv.s S023, 44(%[m])\n"
+        "lv.s S100,  0(%[s])\n" "lv.s S101,  4(%[s])\n" "lv.s S102,  8(%[s])\n" "vone.s S103\n"
+        "vdot.q S200, C000, C100\n"
+        "vdot.q S201, C010, C100\n"
+        "vdot.q S202, C020, C100\n"
+        "sv.s S200,  0(%[d])\n" "sv.s S201,  4(%[d])\n" "sv.s S202,  8(%[d])\n"
+        :
+        : [m] "r"(m), [s] "r"(src), [d] "r"(dst)
+        : "memory");
 }
 
 void C_MTXMultVecArray(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
-    if (count >= 8) {
-        tp_rust_mtx_mult_vec_array(&m[0][0], &srcBase[0].x, &dstBase[0].x, count);
-        return;
-    }
+    if (count == 0) return;
+    __asm__ volatile(
+        "lv.s S000,  0(%[m])\n" "lv.s S001,  4(%[m])\n" "lv.s S002,  8(%[m])\n" "lv.s S003, 12(%[m])\n"
+        "lv.s S010, 16(%[m])\n" "lv.s S011, 20(%[m])\n" "lv.s S012, 24(%[m])\n" "lv.s S013, 28(%[m])\n"
+        "lv.s S020, 32(%[m])\n" "lv.s S021, 36(%[m])\n" "lv.s S022, 40(%[m])\n" "lv.s S023, 44(%[m])\n"
+        "vone.s S103\n"
+        :
+        : [m] "r"(m)
+        : "memory");
     for (u32 i = 0; i < count; ++i) {
-        const f32 x = srcBase[i].x, y = srcBase[i].y, z = srcBase[i].z;
-        dstBase[i].x = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3];
-        dstBase[i].y = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3];
-        dstBase[i].z = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
+        const Vec* sp = &srcBase[i];
+        Vec* dp = &dstBase[i];
+        __asm__ volatile(
+            "lv.s S100, 0(%[s])\n" "lv.s S101, 4(%[s])\n" "lv.s S102, 8(%[s])\n"
+            "vdot.q S200, C000, C100\n"
+            "vdot.q S201, C010, C100\n"
+            "vdot.q S202, C020, C100\n"
+            "sv.s S200, 0(%[d])\n" "sv.s S201, 4(%[d])\n" "sv.s S202, 8(%[d])\n"
+            :
+            : [s] "r"(sp), [d] "r"(dp)
+            : "memory");
     }
 }
 
@@ -201,8 +232,24 @@ void C_MTXScaleApply(const Mtx src, Mtx dst, f32 xS, f32 yS, f32 zS) {
     }
 }
 
+static inline void vfpu_sincos(f32 rad, f32* sinOut, f32* cosOut) {
+    const uint32_t bits = f32_to_bits(rad);
+    __asm__ volatile(
+        "mtv %[rad], S002\n"
+        "vcst.s S003, VFPU_2_PI\n"
+        "vmul.s S002, S002, S003\n"
+        "vrot.p C000, S002, [s, c]\n"
+        "sv.s S000, 0(%[s])\n"
+        "sv.s S001, 0(%[c])\n"
+        :
+        : [rad] "r"(bits), [s] "r"(sinOut), [c] "r"(cosOut)
+        : "memory");
+}
+
 void C_MTXRotRad(Mtx m, char axis, f32 rad) {
-    C_MTXRotTrig(m, axis, sinf(rad), cosf(rad));
+    f32 s, c;
+    vfpu_sincos(rad, &s, &c);
+    C_MTXRotTrig(m, axis, s, c);
 }
 
 void C_MTXRotTrig(Mtx m, char axis, f32 sinA, f32 cosA) {
@@ -229,8 +276,8 @@ void C_MTXRotTrig(Mtx m, char axis, f32 sinA, f32 cosA) {
 void C_MTXRotAxisRad(Mtx m, const Vec* axis, f32 rad) {
     Vec v;
     C_VECNormalize(axis, &v);
-    const f32 s = sinf(rad);
-    const f32 c = cosf(rad);
+    f32 s, c;
+    vfpu_sincos(rad, &s, &c);
     const f32 t = 1.0f - c;
     const f32 x = v.x, y = v.y, z = v.z;
 
@@ -350,10 +397,20 @@ void C_VECScale(const Vec* src, Vec* dst, f32 scale) {
 void C_VECNormalize(const Vec* src, Vec* unit) {
     const f32 m2 = src->x * src->x + src->y * src->y + src->z * src->z;
     if (m2 > 1e-12f) {
-        const f32 inv = 1.0f / sqrtf(m2);
-        unit->x = src->x * inv;
-        unit->y = src->y * inv;
-        unit->z = src->z * inv;
+        const uint32_t m2Bits = f32_to_bits(m2);
+        __asm__ volatile(
+            "lv.s S000, 0(%[s])\n"
+            "lv.s S001, 4(%[s])\n"
+            "lv.s S002, 8(%[s])\n"
+            "mtv %[m2], S010\n"
+            "vrsq.s S010, S010\n"
+            "vscl.t C000, C000, S010\n"
+            "sv.s S000, 0(%[d])\n"
+            "sv.s S001, 4(%[d])\n"
+            "sv.s S002, 8(%[d])\n"
+            :
+            : [s] "r"(src), [d] "r"(unit), [m2] "r"(m2Bits)
+            : "memory");
     } else {
         unit->x = 0.0f;
         unit->y = 0.0f;
@@ -366,7 +423,18 @@ f32 C_VECSquareMag(const Vec* v) {
 }
 
 f32 C_VECMag(const Vec* v) {
-    return sqrtf(v->x * v->x + v->y * v->y + v->z * v->z);
+    f32 out = 0.0f;
+    __asm__ volatile(
+        "lv.s S000, 0(%[v])\n"
+        "lv.s S001, 4(%[v])\n"
+        "lv.s S002, 8(%[v])\n"
+        "vdot.t S010, C000, C000\n"
+        "vsqrt.s S010, S010\n"
+        "sv.s S010, 0(%[o])\n"
+        :
+        : [v] "r"(v), [o] "r"(&out)
+        : "memory");
+    return out;
 }
 
 f32 C_VECDotProduct(const Vec* a, const Vec* b) {

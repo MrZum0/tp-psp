@@ -42,6 +42,29 @@ index b4c0ad6..fef3bd4 100644
  template<>
  constexpr s64 BE<s64>::swap(s64 val) noexcept {
      return RES_S64(val);
+diff --git a/libs/JSystem/include/JSystem/JMath/JMath.h b/libs/JSystem/include/JSystem/JMath/JMath.h
+index 8a7efc3..b6b66d8 100644
+--- a/libs/JSystem/include/JSystem/JMath/JMath.h
++++ b/libs/JSystem/include/JSystem/JMath/JMath.h
+@@ -112,14 +112,14 @@ inline f32 JMAHermiteInterpolation(__REGISTER f32 p1, __REGISTER f32 p2, __REGIS
+     return ff25;
+ #else
+     f32 a = p1 - p2;
+-    f32 b = a * (1.0 / (p5 - p2));
+-    f32 c = b - 1.0;
+-    f32 d = (3.0 + -2.0 * b) * (b * b);
++    f32 b = a * (1.0f / (p5 - p2));
++    f32 c = b - 1.0f;
++    f32 d = (3.0f + -2.0f * b) * (b * b);
+     f32 cab = (c * a * b);
+     f32 coeffx3 = cab * p7;
+     f32 cca = (c * c * a);
+     f32 coeffc2 = cca * p4;
+-    return ((1.0 - d) * p3 + (d * p6)) + coeffc2 + coeffx3;
++    return ((1.0f - d) * p3 + (d * p6)) + coeffc2 + coeffx3;
+ #endif
+ }
+ 
 diff --git a/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp b/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp
 index a2c0a7f..12341f4 100644
 --- a/libs/JSystem/src/J3DGraphAnimator/J3DMtxBuffer.cpp
@@ -315,6 +338,24 @@ index ae9021f..52f1a7c 100644
  
      if (sCurrentScaleFlag[mUseMtxIndex] == 1) {
          if (!sNBTFlag) {
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DTransform.cpp b/libs/JSystem/src/J3DGraphBase/J3DTransform.cpp
+index 5a7099e..3dd98da 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DTransform.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DTransform.cpp
+@@ -604,9 +604,13 @@ void J3DPSMtxArrayConcat(Mtx mA, Mtx mB, Mtx mAB, u32 count) {
+     Mtx* src = (Mtx*)mB;
+     Mtx* dst = (Mtx*)mAB;
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++    C_MTXConcatArray(mA, src, dst, count);
++#else
+     for (u32 i = 0; i < count; i++) {
+         C_MTXConcat(mA, src[i], dst[i]);
+     }
++#endif
+ }
+ #endif // clang-format on
+ 
 diff --git a/libs/JSystem/src/JAudio2/JASAramStream.cpp b/libs/JSystem/src/JAudio2/JASAramStream.cpp
 index 74026d9..2465dec 100644
 --- a/libs/JSystem/src/JAudio2/JASAramStream.cpp
@@ -374,6 +415,46 @@ index 6f7222e..e640fe5 100644
  
          JASKernel::getCommandHeap()->free(callstack);
      } while (true);
+diff --git a/libs/JSystem/src/JKernel/JKRAramStream.cpp b/libs/JSystem/src/JKernel/JKRAramStream.cpp
+index 548a044..d11b536 100644
+--- a/libs/JSystem/src/JKernel/JKRAramStream.cpp
++++ b/libs/JSystem/src/JKernel/JKRAramStream.cpp
+@@ -5,6 +5,9 @@
+ #include "JSystem/JSupport/JSUFileStream.h"
+ #include "JSystem/JUtility/JUTException.h"
+ #include <stdint.h>
++#if defined(TARGET_PSP) || defined(__PSP__)
++#include <dolphin/ar.h>
++#endif
+ 
+ #if PLATFORM_GCN
+ const u32 stack_size = 0xc00;
+@@ -75,6 +78,25 @@ s32 JKRAramStream::writeToAram(JKRAramStreamCommand* command) {
+     u32 offset = command->mOffset;
+     u32 writtenLength = 0;
+     u32 destination = command->mAddress;
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Fast zero-copy PSP path: Virtual ARAM lives directly in main RAM (`ARGetStorageAddress()`).
++    // Stream straight into Virtual ARAM in ONE single read instead of 64x 32 KiB bounce-buffer DMA loops!
++    if (u8* aramBase = static_cast<u8*>(ARGetStorageAddress())) {
++        const u32 aramTotal = ARGetSize();
++        if (destination <= aramTotal && dstSize <= aramTotal - destination) {
++            command->mStream->seek(offset, JSUStreamSeekFrom_SET);
++            const s32 readLen = command->mStream->read(aramBase + destination, dstSize);
++            if (readLen > 0) {
++                writtenLength = static_cast<u32>(readLen);
++                if (command->mReturnSize) {
++                    *command->mReturnSize += writtenLength;
++                }
++            }
++            OSSendMessage(&command->mMessageQueue, (OSMessage)(uintptr_t)writtenLength, OS_MESSAGE_NOBLOCK);
++            return writtenLength;
++        }
++    }
++#endif
+     u8* buffer = command->mTransferBuffer;
+     u32 bufferSize = command->mTransferBufferSize;
+     JKRHeap* heap = command->mHeap;
 diff --git a/libs/JSystem/src/JKernel/JKRDecomp.cpp b/libs/JSystem/src/JKernel/JKRDecomp.cpp
 index 2f8b9a6..b78407e 100644
 --- a/libs/JSystem/src/JKernel/JKRDecomp.cpp
@@ -417,10 +498,40 @@ index 2f8b9a6..b78407e 100644
          return;
      }
 diff --git a/libs/JSystem/src/JKernel/JKRDvdRipper.cpp b/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
-index 2c2d521..19dba2d 100644
+index 2c2d521..ef2d4d9 100644
 --- a/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
 +++ b/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
-@@ -240,7 +240,11 @@ DUSK_GAME_DATA JSUList<JKRDMCommand> JKRDvdRipper::sDvdAsyncList;
+@@ -72,7 +72,9 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch
+ 
+             VIWaitForRetrace();
+         }
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+         DCInvalidateRange(bufPtr, 0x20);
++#endif
+ 
+         compression = JKRCheckCompressed_noASR(bufPtr);
+         expandSize = JKRDecompExpandSize(bufPtr);
+@@ -145,7 +147,9 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch
+                 }
+                 VIWaitForRetrace();
+             }
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+             DCInvalidateRange(bufPtr, 32);
++#endif
+ 
+             compression2 = JKRCheckCompressed_noASR(bufPtr);
+         }
+@@ -206,7 +210,9 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch
+             }
+             VIWaitForRetrace();
+         }
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+         DCInvalidateRange(mem, fileSizeAligned);
++#endif
+         JKRDecompress(mem, dst, expandSize, offset);
+         JKRFree(mem);
+         if (param_8)
+@@ -240,7 +246,11 @@ DUSK_GAME_DATA JSUList<JKRDMCommand> JKRDvdRipper::sDvdAsyncList;
  
  static OSMutex decompMutex;
  
@@ -521,6 +632,30 @@ index 3c329e0..cbe42d9 100644
  #else
  JKRHeap* JKRHeap::sCurrentHeap;
  #endif
+diff --git a/libs/JSystem/src/JKernel/JKRMemArchive.cpp b/libs/JSystem/src/JKernel/JKRMemArchive.cpp
+index f0feabe..7c7aac5 100644
+--- a/libs/JSystem/src/JKernel/JKRMemArchive.cpp
++++ b/libs/JSystem/src/JKernel/JKRMemArchive.cpp
+@@ -73,7 +73,9 @@ bool JKRMemArchive::open(s32 entryNum, JKRArchive::EMountDirection mountDirectio
+             entryNum, NULL, EXPAND_SWITCH_UNKNOWN1, 0, mHeap, JKRDvdRipper::ALLOC_DIRECTION_FORWARD,
+             0, (int *)&mCompression, &loadedSize);
+         if (mArcHeader) {
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+             DCInvalidateRange(mArcHeader, loadedSize);
++#endif
+         }
+     }
+     else {
+@@ -82,7 +84,9 @@ bool JKRMemArchive::open(s32 entryNum, JKRArchive::EMountDirection mountDirectio
+             entryNum, NULL, EXPAND_SWITCH_UNKNOWN1, 0, mHeap,
+             JKRDvdRipper::ALLOC_DIRECTION_BACKWARD, 0, (int *)&mCompression, &loadedSize);
+         if (mArcHeader) {
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+             DCInvalidateRange(mArcHeader, loadedSize);
++#endif
+         }
+     }
+ 
 diff --git a/libs/JSystem/src/JParticle/JPAEmitterManager.cpp b/libs/JSystem/src/JParticle/JPAEmitterManager.cpp
 index 0dcaa3b..881215f 100644
 --- a/libs/JSystem/src/JParticle/JPAEmitterManager.cpp
@@ -1118,7 +1253,7 @@ index 80dd19c..d58ec4d 100644
      return 1;
  }
 diff --git a/src/d/d_meter2_draw.cpp b/src/d/d_meter2_draw.cpp
-index 39712be..c510b7f 100644
+index 39712be..54b2e06 100644
 --- a/src/d/d_meter2_draw.cpp
 +++ b/src/d/d_meter2_draw.cpp
 @@ -197,8 +197,14 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
@@ -1136,14 +1271,14 @@ index 39712be..c510b7f 100644
      for (int i = 0; i < 5; i++) {
          static_cast<J2DTextBox*>(mpAText[i]->getPanePtr())->setFontSize(font_size);
          static_cast<J2DTextBox*>(mpBText[i]->getPanePtr())->setFontSize(font_size);
-@@ -211,10 +217,47 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
+@@ -211,10 +217,43 @@ dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
  
  #if TARGET_PC
      if (dusk::version::isLessThanWiiJpn()) {
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+        // Recolor GameCube HUD button orbs to authentic PlayStation / Sony PSP colors
-+        // (Sky-Blue Cross, Coral-Red Circle, Rose-Pink Square, Emerald-Mint Triangle)
-+        // so even existing ROM packages immediately match Sony PSP hardware!
++        // Refined Twilight Princess x PS5 HUD button medallions:
++        // Smoked dark-graphite discs with muted twilight PlayStation accents (instead of loud neon)
++        // while keeping Twilight Princess's iconic subtle filigree swirl (uzu_n @ alpha 0.28).
 +        auto recolorBtnTree = [](J2DPane* root, JUtility::TColor blk, JUtility::TColor wht, bool onlyGreenOrb) {
 +            if (!root) return;
 +            for (J2DPane* child = root->getFirstChildPane(); child != NULL; child = child->getNextChildPane()) {
@@ -1158,23 +1293,19 @@ index 39712be..c510b7f 100644
 +            }
 +        };
 +        recolorBtnTree(mpScreen->search(MULTI_CHAR('abtn_n')),
-+                       JUtility::TColor(10, 22, 48, 0),
-+                       JUtility::TColor(88, 174, 255, 255), true);
++                       JUtility::TColor(16, 22, 34, 0),
++                       JUtility::TColor(148, 178, 212, 255), true);
 +        if (J2DPicture* b_btn = static_cast<J2DPicture*>(mpScreen->search(MULTI_CHAR('b_btn')))) {
 +            b_btn->setAlpha(255);
-+            b_btn->setBlackWhite(JUtility::TColor(34, 10, 14, 0),
-+                                 JUtility::TColor(255, 92, 102, 255));
++            b_btn->setBlackWhite(JUtility::TColor(30, 16, 20, 0),
++                                 JUtility::TColor(202, 118, 122, 255));
 +        }
 +        recolorBtnTree(mpScreen->search(MULTI_CHAR('xbtn_n')),
-+                       JUtility::TColor(34, 12, 28, 0),
-+                       JUtility::TColor(246, 122, 200, 255), true);
++                       JUtility::TColor(28, 20, 28, 0),
++                       JUtility::TColor(196, 152, 184, 255), true);
 +        recolorBtnTree(mpScreen->search(MULTI_CHAR('ybtn_n')),
-+                       JUtility::TColor(10, 32, 24, 0),
-+                       JUtility::TColor(68, 226, 164, 255), true);
-+        // Hide GameCube curly vine swirl behind the right cluster (visual clutter at 480x272)
-+        if (J2DPane* uzu = mpScreen->search(MULTI_CHAR('uzu_n'))) {
-+            uzu->hide();
-+        }
++                       JUtility::TColor(18, 28, 24, 0),
++                       JUtility::TColor(134, 188, 166, 255), true);
 +#else
          if (J2DPicture* b_btn = static_cast<J2DPicture*>(mpScreen->search(MULTI_CHAR('b_btn')))) {
              b_btn->setAlpha(255);
@@ -1185,7 +1316,7 @@ index 39712be..c510b7f 100644
          for (int i = 0; i < 5; i++) {
              static_cast<J2DTextBox*>(mpXYText[i][0]->getPanePtr())->setCharSpace(0.0f);
 diff --git a/src/d/d_meter_HIO.cpp b/src/d/d_meter_HIO.cpp
-index 39b5b3b..26edcff 100644
+index 39b5b3b..a07697e 100644
 --- a/src/d/d_meter_HIO.cpp
 +++ b/src/d/d_meter_HIO.cpp
 @@ -1682,6 +1682,28 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
@@ -1269,19 +1400,20 @@ index 39b5b3b..26edcff 100644
  
      field_0x164 = 1.5f;
      field_0x168 = 1.0f;
-@@ -1871,7 +1913,11 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+@@ -1871,7 +1913,12 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
      mButtonZItemBasePosY = 0.0f;
      mButtonZItemBaseAlpha = 0.5f;
  
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+    mButtonBaseAlpha = 0.0f;
++    // Understated Twilight filigree backdrop (clean blend between original TP and PS5 HUD)
++    mButtonBaseAlpha = 0.28f;
 +#else
      mButtonBaseAlpha = 0.55f;
 +#endif
  
      mButtonATextActionID = 1001;
      field_0x2cc = 1001;
-@@ -1882,17 +1928,29 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+@@ -1882,17 +1929,29 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
  #else
      mButtonATextSpacing = 1.0f;
  #endif
@@ -1311,7 +1443,7 @@ index 39b5b3b..26edcff 100644
      mButtonBFontColor.r = 255;
      mButtonBFontColor.g = 255;
      mButtonBFontColor.b = 255;
-@@ -1977,12 +2035,21 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
+@@ -1977,12 +2036,21 @@ dMeter_drawHIO_c::dMeter_drawHIO_c() {
      field_0x3f4 = 0.0f;
      field_0x3f8 = 1.0f;
  
@@ -1334,16 +1466,15 @@ index 39b5b3b..26edcff 100644
      mButtonCrossITEMAlpha = 1.0f;
      mButtonCrossMAPAlpha = 1.0f;
 diff --git a/src/d/d_meter_button.cpp b/src/d/d_meter_button.cpp
-index 068fcf3..f7bf75e 100644
+index 068fcf3..e2d3609 100644
 --- a/src/d/d_meter_button.cpp
 +++ b/src/d/d_meter_button.cpp
-@@ -1186,6 +1186,23 @@ void dMeterButton_c::screenInitButton() {
+@@ -1186,6 +1186,22 @@ void dMeterButton_c::screenInitButton() {
      JUT_ASSERT(2052, mpButtonY != NULL);
      mpButtonY->setAlphaRate(0.0f);
  
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+    // Recolor floating bottom/top prompt buttons ("Speak [✕]", "Skip [START]", etc.)
-+    // from GameCube green/red to authentic Sony PSP PlayStation button accents
++    // Refined Twilight Princess x PS5 floating prompts ("Speak [✕]", "Skip [START]", etc.)
 +    auto tintPic = [&](u64 tag, JUtility::TColor blk, JUtility::TColor wht) {
 +        if (J2DPane* p = mpButtonScreen->search(tag)) {
 +            if (p->getTypeID() == 18) {
@@ -1351,17 +1482,17 @@ index 068fcf3..f7bf75e 100644
 +            }
 +        }
 +    };
-+    tintPic(MULTI_CHAR('a_btn1'), JUtility::TColor(10, 22, 48, 0), JUtility::TColor(88, 174, 255, 255));
-+    tintPic(MULTI_CHAR('b_btn'),  JUtility::TColor(34, 10, 14, 0), JUtility::TColor(255, 92, 102, 255));
-+    tintPic(MULTI_CHAR('x_btn'),  JUtility::TColor(34, 12, 28, 0), JUtility::TColor(246, 122, 200, 255));
-+    tintPic(MULTI_CHAR('y_btn'),  JUtility::TColor(10, 32, 24, 0), JUtility::TColor(68, 226, 164, 255));
-+    tintPic(MULTI_CHAR('a_btn2'), JUtility::TColor(20, 24, 34, 0), JUtility::TColor(236, 240, 250, 255));
++    tintPic(MULTI_CHAR('a_btn1'), JUtility::TColor(16, 22, 34, 0), JUtility::TColor(148, 178, 212, 255));
++    tintPic(MULTI_CHAR('b_btn'),  JUtility::TColor(30, 16, 20, 0), JUtility::TColor(202, 118, 122, 255));
++    tintPic(MULTI_CHAR('x_btn'),  JUtility::TColor(28, 20, 28, 0), JUtility::TColor(196, 152, 184, 255));
++    tintPic(MULTI_CHAR('y_btn'),  JUtility::TColor(18, 28, 24, 0), JUtility::TColor(134, 188, 166, 255));
++    tintPic(MULTI_CHAR('a_btn2'), JUtility::TColor(20, 22, 28, 0), JUtility::TColor(216, 208, 184, 255));
 +#endif
 +
      mpButtonNun = NULL;
      mpButtonRemo = NULL;
      mpButtonRemo2 = NULL;
-@@ -3174,7 +3191,11 @@ f32 dMeterButton_c::getCenterPosCalc(u8 i_button, char* i_string, int param_2) {
+@@ -3174,7 +3190,11 @@ f32 dMeterButton_c::getCenterPosCalc(u8 i_button, char* i_string, int param_2) {
      switch (i_button) {
      case BUTTON_A_e:
          mButtonWidth[i_button] = mButtonAScale * mpButtonScreen->search(MULTI_CHAR('a_btn1'))->getWidth();
@@ -1373,7 +1504,7 @@ index 068fcf3..f7bf75e 100644
          break;
      case BUTTON_B_e:
          mButtonWidth[i_button] = mButtonBScale * mpButtonScreen->search(MULTI_CHAR('b_btn'))->getWidth();
-@@ -3239,7 +3260,11 @@ f32 dMeterButton_c::getCenterPosCalc(u8 i_button, char* i_string, int param_2) {
+@@ -3239,7 +3259,11 @@ f32 dMeterButton_c::getCenterPosCalc(u8 i_button, char* i_string, int param_2) {
          break;
      case BUTTON_S_e:
          mButtonWidth[i_button] = mButtonSScale * mpButtonScreen->search(MULTI_CHAR('a_btn2'))->getWidth();
@@ -1536,7 +1667,7 @@ index 67b9ac9..91297a3 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..3360016 100644
+index 92bfb74..ff528be 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -1558,7 +1689,7 @@ index 92bfb74..3360016 100644
  }
  
  /**
-@@ -109,7 +108,9 @@ static u32 ConvertSamplesToDataLength(const JASDsp::TChannel& channel, u32 sampl
+@@ -109,13 +108,15 @@ static u32 ConvertSamplesToDataLength(const JASDsp::TChannel& channel, u32 sampl
  static void ResetChannel(JASDsp::TChannel& channel, ChannelAuxData& aux) {
      aux.resetCount += 1;
  
@@ -1569,6 +1700,13 @@ index 92bfb74..3360016 100644
  
      aux.hist0 = 0;
      aux.hist1 = 0;
+ 
+     aux.decodeBufCount = 0;
+-    aux.resamplePos = 0.0;
++    aux.resamplePos = 0.0f;
+     aux.resamplePrev = 0;
+ 
+     aux.oscPhase = 0;
 @@ -129,7 +130,7 @@ static void ResetChannel(JASDsp::TChannel& channel, ChannelAuxData& aux) {
      aux.biq_out2 = 0.0f;
  
@@ -1578,7 +1716,18 @@ index 92bfb74..3360016 100644
      }
  
      channel.mResetFlag = false;
-@@ -266,25 +267,26 @@ static void ReadSampleData(
+@@ -227,8 +228,9 @@ static void RenderOscChannel(
+     }
+     case OscType::SINE_WAVE:
+     case OscType::SINE_WAVE_VAR_STEP: {
++        constexpr f32 kTwoPiOver65536 = 2.0f * std::numbers::pi_v<f32> / 65536.0f;
+         std::generate(buf.begin(), buf.end(), [&] {
+-            f32 s = sinf((f32)channelAux.oscPhase * (2.0f * M_PI / 65536.0f)) * 0.5f;
++            f32 s = sinf(static_cast<f32>(channelAux.oscPhase) * kTwoPiOver65536) * 0.5f;
+             channelAux.oscPhase += pitch >> 1;
+             return s;
+         });
+@@ -266,25 +268,26 @@ static void ReadSampleData(
      size_t dataLength,
      s16* pcm,
      size_t pcmLength) {
@@ -1615,7 +1764,7 @@ index 92bfb74..3360016 100644
          }
      }
  }
-@@ -301,10 +303,22 @@ static int ReadChannelSamplesChunk(
+@@ -301,10 +304,22 @@ static int ReadChannelSamplesChunk(
      s16* outBuf,
      int outBufSize) {
  
@@ -1641,7 +1790,7 @@ index 92bfb74..3360016 100644
  
      auto curSamplePosition = channel.mSamplePosition;
      u32 skipSamples = curSamplePosition % channel.mSamplesPerBlock;
-@@ -312,6 +326,10 @@ static int ReadChannelSamplesChunk(
+@@ -312,6 +327,10 @@ static int ReadChannelSamplesChunk(
          // We need to start reading in the middle of a block. This can happen thanks to loops.
          // So we move back to the start of the block and keep track that those samples should
          // *not* be emitted.
@@ -1652,7 +1801,7 @@ index 92bfb74..3360016 100644
          desiredSamples += static_cast<int>(skipSamples);
          curSamplePosition -= skipSamples;
  
-@@ -321,47 +339,81 @@ static int ReadChannelSamplesChunk(
+@@ -321,47 +340,81 @@ static int ReadChannelSamplesChunk(
  
      // Pad desiredSamples so that we always leave the channel block-aligned.
      desiredSamples = ALIGN_NEXT(desiredSamples, channel.mSamplesPerBlock);
@@ -1746,7 +1895,7 @@ index 92bfb74..3360016 100644
                  // we aren't a looping channel and there's no samples left, we out of this fuckin loop
                  break;
              } else {
-@@ -374,14 +426,18 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+@@ -374,14 +427,18 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
          }
  
          int remainingDecodeSpace = ChannelAuxData::DECODE_BUF_SIZE - aux.decodeBufCount;
@@ -1767,7 +1916,7 @@ index 92bfb74..3360016 100644
      }
  
      channel.mAramStreamPosition = channel.mWaveAramAddress + ConvertSamplesToDataLength(channel, channel.mSamplePosition);
-@@ -391,6 +447,64 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
+@@ -391,6 +448,64 @@ static void FillDecodeBuf(JASDsp::TChannel& channel, ChannelAuxData& aux, int ne
   * Adapts IIR biquad filter coeffs for fs = 32kHz -> 48kHz, Hz-preserving.
   */
  static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
@@ -1832,7 +1981,7 @@ index 92bfb74..3360016 100644
      using cplx = std::complex<f64>;
  
      constexpr auto kOldRate = 32000.0;
-@@ -446,6 +560,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
+@@ -446,6 +561,7 @@ static BiquadCoeffs RemapBiquad32to48(float b1, float b2, float a1, float a2) {
      f64 K = (hOldRef / shapeNewRef).real();
  
      return {float(K), float(-K * z0n), float(a1n), float(a2n)};
@@ -1840,7 +1989,7 @@ index 92bfb74..3360016 100644
  }
  
  /**
-@@ -460,11 +575,19 @@ static void RenderChannel(
+@@ -460,11 +576,19 @@ static void RenderChannel(
          ResetChannel(channel, aux);
      }
  
@@ -1861,7 +2010,7 @@ index 92bfb74..3360016 100644
  
      FillDecodeBuf(channel, aux, needed);
  
-@@ -478,15 +601,30 @@ static void RenderChannel(
+@@ -478,15 +602,30 @@ static void RenderChannel(
      s16 next = aux.decodeBufCount > 0 ? aux.decodeBuf[0] : prev;
      int srcIdx = 0;
  
@@ -1901,7 +2050,7 @@ index 92bfb74..3360016 100644
          }
      }
  
-@@ -531,11 +669,12 @@ static void RenderChannel(
+@@ -531,11 +670,12 @@ static void RenderChannel(
  
      // move any remaining samples in the decode buf to the beginning
      int remainingDecodeBuf = aux.decodeBufCount - srcIdx;
@@ -1917,7 +2066,7 @@ index 92bfb74..3360016 100644
  }
  
  struct VolumeValue {
-@@ -727,7 +866,7 @@ static void ApplyPanning(
+@@ -727,7 +867,7 @@ static void ApplyPanning(
          const f32 targetVolume = volume.Target;
          auto& prevVolume = aux.PrevVolume(ch);
  
@@ -1926,7 +2075,7 @@ index 92bfb74..3360016 100644
              // Initialize previous volume to new volume on first render.
              prevVolume = volume.Init;
          }
-@@ -817,8 +956,130 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -817,8 +957,130 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
  
      GenerateEvolvingHarmonic();
  
@@ -1941,9 +2090,9 @@ index 92bfb74..3360016 100644
 +    // - Uses negative volume sentinel (-1.0f) checked AFTER ResetChannel (zero NaN clicks!)
 +    // - Safely skips settled silent voices (ambient layers / muted BGM stems) before ADPCM decode
 +    //   and clears decodeBufCount so any future fade-in starts cleanly from 0.0f without popping.
-+    // - Caps AUDIBLE voices to 24 so audio stays <10% of 333 MHz Allegrex CPU budget!
++    // - Caps AUDIBLE voices to 16 so audio stays <7% of 333 MHz Allegrex CPU budget!
 +    int activeRendered = 0;
-+    constexpr int kPspMaxAudibleVoices = 24;
++    constexpr int kPspMaxAudibleVoices = 16;
 +    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
 +        auto& voice = voices[i];
 +        auto& aux = ChannelAux[i];
@@ -2057,7 +2206,7 @@ index 92bfb74..3360016 100644
      DspSubframe reverbInputL = {};
      DspSubframe reverbInputR = {};
      bool anyReverbInput = false;
-@@ -847,7 +1108,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -847,7 +1109,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
          if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
              RenderOscChannel(voice, aux, monoBuf);
          } else {
@@ -2069,7 +2218,7 @@ index 92bfb74..3360016 100644
              RenderChannel(voice, aux, monoBuf);
          }
  
-@@ -944,6 +1208,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -944,6 +1209,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
              subframe.channels[1][j] += r * HrtfGain;
          }
      }

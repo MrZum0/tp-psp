@@ -21,6 +21,7 @@ set(TP_PSP_COMMON_FLAGS
     -Os
     -G0
     -fsigned-char
+    -fsingle-precision-constant
     -fno-math-errno
     -fno-trapping-math
     -ffunction-sections
@@ -266,7 +267,7 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
     )
     set(TP_PSP_HOT_REL_FILES "")
     foreach(_f ${TP_PSP_SELECTED_RELS})
-        if(_f MATCHES "/d_a_grass\\.cpp$|/d_a_bg\\.cpp$|/d_a_bg_obj\\.cpp$|/d_a_horse\\.cpp$|/d_a_midna\\.cpp$")
+        if(_f MATCHES "/d_a_grass\\.cpp$|/d_a_bg\\.cpp$|/d_a_bg_obj\\.cpp$|/d_a_horse\\.cpp$|/d_a_midna\\.cpp$|/d_a_npc")
             list(APPEND TP_PSP_HOT_REL_FILES "${_f}")
         endif()
     endforeach()
@@ -321,7 +322,7 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.76"
+        VERSION "00.77"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX

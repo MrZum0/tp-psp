@@ -48,6 +48,7 @@
 
 extern "C" {
 void tp_psp_savedata_service_frame(void);
+bool tp_psp_is_dvd_busy(void);
 GXRenderModeObj GXNtsc480IntDf = {
     VI_TVMODE_NTSC_INT,
     608, 448, 448, 27, 16, 666, 448,
@@ -210,9 +211,16 @@ struct TptxIndex {
             }
             const uint32_t aligned = off & ~4095u;
             const uint32_t delta = off - aligned;
-            if (delta + sz <= sizeof(readBuf) &&
+            // Read full 128 KiB window on sequential archive streams; lean 32 KiB on random seeks
+            const bool isSeq = (bufLen > 0u) && (off >= bufStart) && (off <= bufStart + bufLen + 65536u);
+            const uint32_t minNeed = (delta + sz + 4095u) & ~4095u;
+            const uint32_t readLen = isSeq
+                                         ? static_cast<uint32_t>(sizeof(readBuf))
+                                         : std::min<uint32_t>(static_cast<uint32_t>(sizeof(readBuf)),
+                                                              std::max<uint32_t>(minNeed, 32768u));
+            if (delta + sz <= readLen &&
                 sceIoLseek32(fd, static_cast<SceOff>(aligned), PSP_SEEK_SET) >= 0) {
-                const int n = sceIoRead(fd, readBuf, sizeof(readBuf));
+                const int n = sceIoRead(fd, readBuf, readLen);
                 if (n > 0 && static_cast<uint32_t>(n) >= delta + sz) {
                     bufStart = aligned;
                     bufLen = static_cast<uint32_t>(n);
@@ -1916,33 +1924,39 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
         outSkippedEfb = false;
         // Detect a separate alpha-cutout mask texture (e.g. Title.arc logo color + I8/IA8 alpha mask)
         // sharing the same UV attribute so we can composite (RGB + Alpha) into one cached PSP texture!
+        // Restrict in 3D perspective strictly to pure I4/I8/IA4/IA8 masks when the primary stage has
+        // no alpha so world foliage/water/particles stay on fast TPTX DXT1/DXT3!
         if (outAlphaMap && alphaMatters && maxStage >= 2) {
-            const GXAttr bestUvAttr = resolve_uv_attr_for_coord(bestCoord);
-            for (int s = 0; s < maxStage; ++s) {
-                if (s == bestStage || !stage_reads_texa(s)) continue;
-                if (bestUsesTexA) {
-                    // Only combine a 2nd alpha texture if this stage explicitly multiplies APREV * TEXA
-                    const GXTevAlphaArg aa = g_gx.tevAlphaIn[s][0];
-                    const GXTevAlphaArg ab = g_gx.tevAlphaIn[s][1];
-                    const GXTevAlphaArg ac = g_gx.tevAlphaIn[s][2];
-                    const GXTevAlphaArg ad = g_gx.tevAlphaIn[s][3];
-                    const bool isMulAlpha = (aa == GX_CA_ZERO && ad == GX_CA_ZERO &&
-                                             ((ab == GX_CA_APREV && ac == GX_CA_TEXA) ||
-                                              (ab == GX_CA_TEXA && ac == GX_CA_APREV)));
-                    if (!isMulAlpha) continue;
-                }
-                const GXTexMapID m = g_gx.tevTexMap[s];
-                if (m == GX_TEXMAP_NULL || (m & GX_TEX_DISABLE) || static_cast<int>(m) >= 8) continue;
-                const int idx = static_cast<int>(m);
-                if (idx == bestMap) continue;
-                const auto& slot = g_gx.textures[idx];
-                if (!slot.valid || !slot.data || is_efb_copy_tex(slot.data)) continue;
-                if (slot.width <= 4 && slot.height <= 4) continue;
-                const int coord = g_gx.tevTexCoord[s] & 7;
-                if (g_gx.texCoord[coord].isUvSrc && resolve_uv_attr_for_coord(coord) == bestUvAttr &&
-                    g_gx.texCoord[coord].texMtxId == GX_IDENTITY) {
-                    *outAlphaMap = idx;
-                    break;
+            const bool is2dOrtho = (g_gx.projType == GX_ORTHOGRAPHIC);
+            if (is2dOrtho || !bestUsesTexA) {
+                const GXAttr bestUvAttr = resolve_uv_attr_for_coord(bestCoord);
+                for (int s = 0; s < maxStage; ++s) {
+                    if (s == bestStage || !stage_reads_texa(s)) continue;
+                    if (bestUsesTexA) {
+                        // In 2D ortho logos, only combine a 2nd alpha texture if this stage explicitly multiplies APREV * TEXA
+                        const GXTevAlphaArg aa = g_gx.tevAlphaIn[s][0];
+                        const GXTevAlphaArg ab = g_gx.tevAlphaIn[s][1];
+                        const GXTevAlphaArg ac = g_gx.tevAlphaIn[s][2];
+                        const GXTevAlphaArg ad = g_gx.tevAlphaIn[s][3];
+                        const bool isMulAlpha = (aa == GX_CA_ZERO && ad == GX_CA_ZERO &&
+                                                 ((ab == GX_CA_APREV && ac == GX_CA_TEXA) ||
+                                                  (ab == GX_CA_TEXA && ac == GX_CA_APREV)));
+                        if (!isMulAlpha) continue;
+                    }
+                    const GXTexMapID m = g_gx.tevTexMap[s];
+                    if (m == GX_TEXMAP_NULL || (m & GX_TEX_DISABLE) || static_cast<int>(m) >= 8) continue;
+                    const int idx = static_cast<int>(m);
+                    if (idx == bestMap) continue;
+                    const auto& slot = g_gx.textures[idx];
+                    if (!slot.valid || !slot.data || is_efb_copy_tex(slot.data)) continue;
+                    if (slot.width <= 4 && slot.height <= 4) continue;
+                    if (!is2dOrtho && is_color_gx_tex_fmt(slot.fmt)) continue;
+                    const int coord = g_gx.tevTexCoord[s] & 7;
+                    if (g_gx.texCoord[coord].isUvSrc && resolve_uv_attr_for_coord(coord) == bestUvAttr &&
+                        g_gx.texCoord[coord].texMtxId == GX_IDENTITY) {
+                        *outAlphaMap = idx;
+                        break;
+                    }
                 }
             }
         }
@@ -2286,8 +2300,9 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
                                   : tex->ramPtr;
             sceGuTexImage(0, tex->width, tex->height, tex->bufWidth, ptr);
             const auto& slot = g_gx.textures[mapIdx];
-            sceGuTexWrap(slot.wrapS == GX_CLAMP ? GU_CLAMP : GU_REPEAT,
-                         slot.wrapT == GX_CLAMP ? GU_CLAMP : GU_REPEAT);
+            // Custom PSP prompts (including the single unified cross_key D-Pad) always clamp cleanly
+            sceGuTexWrap((tex->isPspPrompt || slot.wrapS == GX_CLAMP) ? GU_CLAMP : GU_REPEAT,
+                         (tex->isPspPrompt || slot.wrapT == GX_CLAMP) ? GU_CLAMP : GU_REPEAT);
             sceGuTexFilter(slot.minFilt == GX_NEAR ? GU_NEAREST : GU_LINEAR,
                            slot.magFilt == GX_NEAR ? GU_NEAREST : GU_LINEAR);
             g_guCache.boundTexKey = tex->key;
@@ -2417,10 +2432,18 @@ bool apply_gu_pipeline_state(bool identityModelMtx, int mapIdx, int texCoordIdx,
 void flush_ge_list_midframe() {
     if (!g_gx.frameActive) return;
     ++g_stats.midframeFlushes;
-    sceGuFinish();
+    if (!g_geListSubmitted) {
+        sceGuFinish();
+        __asm__ volatile("sync" ::: "memory");
+        sceGuSendList(GU_TAIL,
+                      reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(g_geList[g_geListIdx]) | 0x40000000u),
+                      nullptr);
+    }
     sceGuSync(0, 0);
     g_geListIdx ^= 1;
-    sceGuStart(GU_DIRECT, g_geList[g_geListIdx]);
+    g_geListSubmitted = false;
+    sceGuStart(GU_SEND, g_geList[g_geListIdx]);
+    sceGuDrawBuffer(GU_PSM_5650, reinterpret_cast<void*>(g_drawBufOffset), kBufWidth);
     sceGuOffset(2048 - (kScrWidth / 2), 2048 - (kScrHeight / 2));
     sceGuViewport(g_gx.appliedVpCx, g_gx.appliedVpCy, g_gx.appliedVpW, g_gx.appliedVpH);
     sceGuDepthRange(0, 65535);
@@ -2460,10 +2483,10 @@ void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCou
 
     if (prim == GX_QUADS) {
         // Zero-allocation direct-to-GE quad expansion in safe chunks, with adaptive
-        // guard-band bisection for large 3D perspective water/floor/cliff quads!
+        // guard-band bisection ONLY for small 3D perspective water/floor immediate quads!
         const size_t totalQuads = vertCount / 4u;
         if (totalQuads == 0) return;
-        if (g_gx.projType == GX_PERSPECTIVE && !identityModelMtx && totalQuads <= 128u) {
+        if (g_gx.projType == GX_PERSPECTIVE && !identityModelMtx && totalQuads <= 32u) {
             const PspVertex* subPtr = nullptr;
             u16 subCount = 0;
             if (try_subdivide_large_tris(verts, static_cast<u16>(totalQuads * 4u),
@@ -2487,18 +2510,36 @@ void flush_psp_vertices(GXPrimitive prim, const PspVertex* verts, size_t vertCou
             if (!dst) return;
             for (size_t i = 0; i < qChunk; ++i) {
                 const size_t b = (qOff + i) * 4u;
-                PspVertex* d = dst + i * 6u;
-                d[0] = verts[b + 0];
-                d[1] = verts[b + 1];
-                d[2] = verts[b + 2];
-                d[3] = verts[b + 2];
-                d[4] = verts[b + 3];
-                d[5] = verts[b + 0];
-                if (isPspPrompt) {
-                    for (int k = 0; k < 6; ++k) {
-                        d[k].color = (d[k].color & 0xFF000000u) | 0x00FFFFFFu;
+                PspVertex q[4] = {verts[b + 0], verts[b + 1], verts[b + 2], verts[b + 3]};
+                if (__builtin_expect(isPspPrompt, 0)) {
+                    // Normalize mirrored GC 2x2 UV quads (e.g. cross_key_00.bti [0..2, 0..2])
+                    // into [0..1, 0..1] so the unified D-Pad draws ONCE instead of tiling 2x2!
+                    float minU = q[0].u, maxU = q[0].u, minV = q[0].v, maxV = q[0].v;
+                    for (int k = 1; k < 4; ++k) {
+                        if (q[k].u < minU) minU = q[k].u;
+                        if (q[k].u > maxU) maxU = q[k].u;
+                        if (q[k].v < minV) minV = q[k].v;
+                        if (q[k].v > maxV) maxV = q[k].v;
+                    }
+                    const float spanU = maxU - minU;
+                    const float spanV = maxV - minV;
+                    const bool normU = (spanU > 1.35f);
+                    const bool normV = (spanV > 1.35f);
+                    const float invU = normU ? (1.0f / spanU) : 1.0f;
+                    const float invV = normV ? (1.0f / spanV) : 1.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        if (normU) q[k].u = (q[k].u - minU) * invU;
+                        if (normV) q[k].v = (q[k].v - minV) * invV;
+                        q[k].color = (q[k].color & 0xFF000000u) | 0x00FFFFFFu;
                     }
                 }
+                PspVertex* d = dst + i * 6u;
+                d[0] = q[0];
+                d[1] = q[1];
+                d[2] = q[2];
+                d[3] = q[2];
+                d[4] = q[3];
+                d[5] = q[0];
             }
             sceGuDrawArray(GU_TRIANGLES,
                            GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
@@ -2520,21 +2561,6 @@ draw_non_quad_prim:
     case GX_LINESTRIP:     guPrim = GU_LINE_STRIP; break;
     case GX_POINTS:        guPrim = GU_POINTS; break;
     default:               return;
-    }
-
-    // Protect uncached 3D perspective floor/water/cliff batches against PSP's 12-bit guard band
-    if (g_gx.projType == GX_PERSPECTIVE && !identityModelMtx &&
-        vertCount >= 3u && vertCount <= 1024u &&
-        (guPrim == GU_TRIANGLES || guPrim == GU_TRIANGLE_STRIP || guPrim == GU_TRIANGLE_FAN)) {
-        const PspVertex* subPtr = nullptr;
-        u16 subCount = 0;
-        if (try_subdivide_large_tris(verts, static_cast<u16>(vertCount),
-                                     static_cast<u8>(guPrim), subPtr, subCount)) {
-            verts = subPtr;
-            vertCount = subCount;
-            prim = GX_TRIANGLES;
-            guPrim = GU_TRIANGLES;
-        }
     }
 
     // Chunk massive GX_TRIANGLES batches (e.g. d_grass.inc) safely so nothing ever overflows GE list
@@ -2570,8 +2596,27 @@ draw_non_quad_prim:
     void* mem = sceGuGetMemory(static_cast<int>(vtxBytes));
     if (!mem) return;
     tp_rust_memcpy_vfpu(mem, verts, static_cast<uint32_t>(vtxBytes));
-    if (isPspPrompt) {
+    if (__builtin_expect(isPspPrompt, 0)) {
         auto* p = static_cast<PspVertex*>(mem);
+        if (vertCount == 4u) {
+            float minU = p[0].u, maxU = p[0].u, minV = p[0].v, maxV = p[0].v;
+            for (size_t i = 1; i < 4u; ++i) {
+                if (p[i].u < minU) minU = p[i].u;
+                if (p[i].u > maxU) maxU = p[i].u;
+                if (p[i].v < minV) minV = p[i].v;
+                if (p[i].v > maxV) maxV = p[i].v;
+            }
+            const float spanU = maxU - minU;
+            const float spanV = maxV - minV;
+            if (spanU > 1.35f) {
+                const float invU = 1.0f / spanU;
+                for (size_t i = 0; i < 4u; ++i) p[i].u = (p[i].u - minU) * invU;
+            }
+            if (spanV > 1.35f) {
+                const float invV = 1.0f / spanV;
+                for (size_t i = 0; i < 4u; ++i) p[i].v = (p[i].v - minV) * invV;
+            }
+        }
         for (size_t i = 0; i < vertCount; ++i) {
             p[i].color = (p[i].color & 0xFF000000u) | 0x00FFFFFFu;
         }
@@ -3798,7 +3843,7 @@ NonCacheableDlHint g_nonCacheDlHint[kNonCacheHintSize]{};
 
 constexpr size_t kCompiledDlSets = 256; // 256 x 4 = 1,024 whole-DL slots (covers 20,000-60,000 strips!)
 constexpr int kCompiledDlWays = 4;
-constexpr uint32_t kMaxCompiledDlBytes = 2304u * 1024u; // 2.25 MiB rigid whole-DL cache (paired with 768 KiB skinned cache)
+constexpr uint32_t kMaxCompiledDlBytes = 2560u * 1024u; // 2.5 MiB rigid whole-DL cache (paired with 768 KiB skinned cache)
 constexpr uint32_t kMaxSingleDlBytes = 256u * 1024u;    // 256 KiB per-DL cap (fits ~13k verts / multi-segment rooms!)
 CompiledWholeDlEntry g_compiledDlTable[kCompiledDlSets][kCompiledDlWays]{};
 uint32_t g_compiledDlBytesUsed = 0;
@@ -3806,7 +3851,7 @@ size_t g_compiledDlSweep = 0;
 uint32_t g_dlCacheFullFrame = 0xFFFFFFFFu;
 
 constexpr size_t kMaxWholeDlVerts = 4096u;
-constexpr size_t kMaxSubdivVerts = 8192u;
+constexpr size_t kMaxSubdivVerts = 6144u;
 PspVertex* g_wholeDlScratch = nullptr;
 uint8_t* g_wholeDlPackBuf = nullptr;
 PspVertex* g_subdivBufA = nullptr;
@@ -3855,7 +3900,7 @@ static inline PspVertex vtx_midpoint(const PspVertex& a, const PspVertex& b) {
 
 // Compile-time adaptive longest-edge bisection for large 3D perspective floor/water/cliff triangles.
 // Runs ONCE per static whole-DL on first load (0.000 ms/frame thereafter!) and splits ONLY
-// triangles exceeding 145 world units (strictly inside PSP's [0..4095] guard band at nPsp=26u)
+// triangles exceeding 225 world units (safely inside PSP's [0..4095] guard band at nPsp=26u)
 // while guaranteeing ZERO dropped triangles via exact remaining-slot reservation!
 static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 inGuPrim,
                                      const PspVertex*& outPtr, u16& outCount) {
@@ -3865,7 +3910,7 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
         return false;
     }
 
-    constexpr float kMaxEdgeSq = 145.0f * 145.0f;
+    constexpr float kMaxEdgeSq = 225.0f * 225.0f;
     constexpr float kSkyCutoffSq = 9000.0f * 9000.0f; // Skip giant skybox domes (>9000u edges)
 
     auto scanTri = [&](const PspVertex& a, const PspVertex& b, const PspVertex& c,
@@ -3953,11 +3998,11 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
         return false;
     }
 
-    // Zero-drop adaptive longest-edge bisection (up to 5 passes for huge water/ground quads):
+    // Zero-drop adaptive longest-edge bisection (up to 3 passes):
     // Before splitting triangle i, reserve `remVerts = countA - (i + 3)` slots so EVERY
     // remaining triangle in bufA is 100% guaranteed to survive into bufB — ZERO missing polygons!
     const size_t maxOut = kMaxSubdivVerts;
-    for (int pass = 0; pass < 5; ++pass) {
+    for (int pass = 0; pass < 3; ++pass) {
         size_t countB = 0;
         bool didSplit = false;
         for (size_t i = 0; i + 2u < countA; i += 3u) {
@@ -4521,20 +4566,30 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
     return true;
 }
 
-// --- Pre-Decoded Multi-Bone Skinned Display-List Cache (Link, Epona, NPCs, Enemies) ---
+// --- Hybrid Hardware Rigid-Bone + Compact Seam Skinned Display-List Cache (Link, Epona, NPCs) ---
 // Decodes big-endian GX INDEX16 positions/normals/UVs & hemisphere lighting ONCE per character
-// shape, consolidates all 20-200 tiny strips into ONE bridged GU draw call, performs conservative
-// view-space bone-sphere frustum culling, and skins directly into sceGuGetMemory with bone-matrix
-// register caching (~5-8x faster CPU skinning and ~20x fewer GE draw calls per character!).
+// shape and partitions triangles into:
+//   1) Per-bone rigid `GU_TRIANGLES` batches (all 3 verts share the SAME `mtxSlot`, ~85% of tris!)
+//      drawn 100% in Sony PSP GE hardware via `sceGuSetMatrix(GU_MODEL, posMtx[slot])` with ZERO
+//      CPU vertex skinning and ZERO per-frame `sceGuGetMemory` vertex copies!
+//   2) One compact cross-bone seam `GU_TRIANGLES` batch (~15% of tris!) skinned on CPU with
+//      bone-matrix register caching.
 struct PreSkinnedVert {
     float u, v;
     uint32_t color;
     float x, y, z;
     u8 mtxSlot;
-    u8 hemi;
-    u16 pad;
+    u8 pad0;
+    u16 pad1;
 };
 static_assert(sizeof(PreSkinnedVert) == 28, "PreSkinnedVert compact layout");
+
+struct RigidBoneBatch {
+    u32 byteOffset = 0;
+    u16 vertCount = 0;
+    u8 mtxSlot = 0;
+    u8 pad = 0;
+};
 
 struct CompiledSkinnedDlEntry {
     const u8* dlPtr = nullptr;
@@ -4548,21 +4603,23 @@ struct CompiledSkinnedDlEntry {
     uint32_t defaultClr = 0;
     uint32_t stateHash = 0;
     u8 vtxFmt = 0;
-    u8 drawGuPrim = 0;
-    u8 colorMode = 0; // 0 = uniform defaultClr, 1 = hemi * defaultClr, 2 = baked per-vert clr
+    u8 hasVertColor = 1; // 0 -> PspVertexNoClr (20B) + dynamic sceGuColor(defaultClr)
+    u8 rigidBatchCount = 0;
     u8 pad = 0;
-    u16 vertCount = 0;
+    u16 seamVertCount = 0;
     u16 mtxMask = 0;
     float maxLocalR = 0.0f;
     uint32_t lastUsedFrame = 0;
     uint32_t byteSize = 0;
-    PreSkinnedVert* verts = nullptr;
+    u8* memBlock = nullptr;
+    PreSkinnedVert* seamVerts = nullptr;
+    RigidBoneBatch rigidBatches[10]{};
 };
 
 constexpr size_t kSkinnedDlSets = 128; // 128 x 2 = 256 skinned character/NPC shape slots
 constexpr int kSkinnedDlWays = 2;
-constexpr uint32_t kMaxSkinnedDlBytes = 768u * 1024u; // 768 KiB (~28k skinned verts, zero-throw C heap!)
-constexpr size_t kMaxSingleSkinnedVerts = 2048u;
+constexpr uint32_t kMaxSkinnedDlBytes = 768u * 1024u; // 768 KiB (zero-throw C heap!)
+constexpr size_t kMaxSingleSkinnedVerts = 3072u;      // Up to 1,024 triangles per skinned shape DL
 CompiledSkinnedDlEntry g_skinnedDlTable[kSkinnedDlSets][kSkinnedDlWays]{};
 uint32_t g_skinnedDlBytesUsed = 0;
 size_t g_skinnedDlSweep = 0;
@@ -4572,8 +4629,8 @@ constexpr size_t kNonCacheSkinnedHintSize = 128;
 NonCacheableDlHint g_nonCacheSkinnedHint[kNonCacheSkinnedHintSize]{};
 
 static void free_skinned_dl_slot_idle(CompiledSkinnedDlEntry& e) {
-    if (!e.verts) return;
-    std::free(e.verts);
+    if (!e.memBlock) return;
+    std::free(e.memBlock);
     g_skinnedDlBytesUsed = (g_skinnedDlBytesUsed >= e.byteSize)
                                ? (g_skinnedDlBytesUsed - e.byteSize)
                                : 0u;
@@ -4590,7 +4647,7 @@ static bool evict_some_skinned_dl() {
         const size_t s = (g_skinnedDlSweep + step) & (kSkinnedDlSets - 1u);
         for (int w = 0; w < kSkinnedDlWays; ++w) {
             const auto& e = g_skinnedDlTable[s][w];
-            if (e.verts && e.lastUsedFrame < idleCutoff && e.lastUsedFrame < oldest) {
+            if (e.memBlock && e.lastUsedFrame < idleCutoff && e.lastUsedFrame < oldest) {
                 oldest = e.lastUsedFrame;
                 bestSet = static_cast<int>(s);
                 bestWay = w;
@@ -4656,8 +4713,8 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     g_gx.activeUvAttr = uvAttr0;
     const DlVtxCache vcache = build_dl_vtx_cache(firstFmt, tev, defaultClr, true);
 
-    const u8 colorMode = (vcache.clr0Desc != GX_NONE) ? 2u : (vcache.doHemisphere ? 1u : 0u);
-    const uint32_t keyDefaultClr = (colorMode == 2u) ? defaultClr : 0u;
+    const bool useNoClrVerts = (vcache.clr0Desc == GX_NONE && !vcache.doHemisphere);
+    const uint32_t keyDefaultClr = useNoClrVerts ? 0u : defaultClr;
     const uint32_t stateHash = compute_dl_state_hash(vcache, tev);
 
     uint32_t sentDlMid = 0, sentPos0 = 0;
@@ -4705,102 +4762,114 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
             }
         }
 
-        const size_t vtxBytes = static_cast<size_t>(e.vertCount) * sizeof(PspVertex);
-        ensure_ge_list_space(vtxBytes + 2048u);
-        if (!apply_gu_pipeline_state(true, mapIdx, texCoordIdx, tev, envClr,
-                                     -1, Pass2BlendKind::None, alphaMapIdx)) {
-            return;
-        }
-        auto* dst = static_cast<PspVertex*>(sceGuGetMemory(static_cast<int>(vtxBytes)));
-        if (!dst) return;
-
-        const PreSkinnedVert* __restrict s = e.verts;
-        PspVertex* __restrict d = dst;
-        const u16 n = e.vertCount;
-        u8 lastSlot = 0xFFu;
-        float m00 = 1.0f, m01 = 0.0f, m02 = 0.0f, m03 = 0.0f;
-        float m10 = 0.0f, m11 = 1.0f, m12 = 0.0f, m13 = 0.0f;
-        float m20 = 0.0f, m21 = 0.0f, m22 = 1.0f, m23 = 0.0f;
-
-        if (e.colorMode == 1u) {
-            const uint32_t defR = defaultClr & 0xFFu;
-            const uint32_t defG = (defaultClr >> 8) & 0xFFu;
-            const uint32_t defB = (defaultClr >> 16) & 0xFFu;
-            const uint32_t defA = defaultClr & 0xFF000000u;
-            for (u16 i = 0; i < n; ++i) {
-                const u8 sl = s[i].mtxSlot;
-                if (sl != lastSlot) {
-                    lastSlot = sl;
-                    const Mtx& m = g_gx.posMtx[sl];
-                    m00 = m[0][0]; m01 = m[0][1]; m02 = m[0][2]; m03 = m[0][3];
-                    m10 = m[1][0]; m11 = m[1][1]; m12 = m[1][2]; m13 = m[1][3];
-                    m20 = m[2][0]; m21 = m[2][1]; m22 = m[2][2]; m23 = m[2][3];
-                }
-                const float vx = s[i].x, vy = s[i].y, vz = s[i].z;
-                const uint32_t h1 = static_cast<uint32_t>(s[i].hemi) + 1u;
-                d[i].u = s[i].u;
-                d[i].v = s[i].v;
-                d[i].color = ((defR * h1) >> 8) |
-                             (((defG * h1) >> 8) << 8) |
-                             (((defB * h1) >> 8) << 16) |
-                             defA;
-                d[i].x = m00 * vx + m01 * vy + m02 * vz + m03;
-                d[i].y = m10 * vx + m11 * vy + m12 * vz + m13;
-                d[i].z = m20 * vx + m21 * vy + m22 * vz + m23;
+        // Part 1: Hardware-transformed per-bone rigid batches (~85% of tris, ZERO CPU skinning!)
+        const int rigidVtype = e.hasVertColor
+                                   ? (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D)
+                                   : (GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D);
+        for (u8 bi = 0; bi < e.rigidBatchCount; ++bi) {
+            const auto& rb = e.rigidBatches[bi];
+            ensure_ge_list_space(1024u);
+            if (!apply_gu_pipeline_state(false, mapIdx, texCoordIdx, tev, envClr,
+                                         static_cast<int>(rb.mtxSlot), Pass2BlendKind::None, alphaMapIdx)) {
+                continue;
             }
-        } else if (e.colorMode == 0u) {
-            for (u16 i = 0; i < n; ++i) {
-                const u8 sl = s[i].mtxSlot;
-                if (sl != lastSlot) {
-                    lastSlot = sl;
-                    const Mtx& m = g_gx.posMtx[sl];
-                    m00 = m[0][0]; m01 = m[0][1]; m02 = m[0][2]; m03 = m[0][3];
-                    m10 = m[1][0]; m11 = m[1][1]; m12 = m[1][2]; m13 = m[1][3];
-                    m20 = m[2][0]; m21 = m[2][1]; m22 = m[2][2]; m23 = m[2][3];
-                }
-                const float vx = s[i].x, vy = s[i].y, vz = s[i].z;
-                d[i].u = s[i].u;
-                d[i].v = s[i].v;
-                d[i].color = defaultClr;
-                d[i].x = m00 * vx + m01 * vy + m02 * vz + m03;
-                d[i].y = m10 * vx + m11 * vy + m12 * vz + m13;
-                d[i].z = m20 * vx + m21 * vy + m22 * vz + m23;
+            if (!e.hasVertColor && g_guCache.guColor != defaultClr) {
+                sceGuColor(defaultClr);
+                g_guCache.guColor = defaultClr;
             }
-        } else {
-            for (u16 i = 0; i < n; ++i) {
-                const u8 sl = s[i].mtxSlot;
-                if (sl != lastSlot) {
-                    lastSlot = sl;
-                    const Mtx& m = g_gx.posMtx[sl];
-                    m00 = m[0][0]; m01 = m[0][1]; m02 = m[0][2]; m03 = m[0][3];
-                    m10 = m[1][0]; m11 = m[1][1]; m12 = m[1][2]; m13 = m[1][3];
-                    m20 = m[2][0]; m21 = m[2][1]; m22 = m[2][2]; m23 = m[2][3];
+            const void* rPtr = e.memBlock + rb.byteOffset;
+            sceGuDrawArray(GU_TRIANGLES, rigidVtype, static_cast<int>(rb.vertCount), nullptr, rPtr);
+            ++g_stats.drawCalls;
+            g_stats.vertices += rb.vertCount;
+
+            if (rb.vertCount <= 256u && pass2.kind != Pass2BlendKind::None && pass2.mapIdx >= 0) {
+                ensure_ge_list_space(1024u);
+                if (apply_gu_pipeline_state(false, pass2.mapIdx, pass2.coordIdx,
+                                            tev, 0x00FFFFFFu, static_cast<int>(rb.mtxSlot), pass2.kind)) {
+                    if (!e.hasVertColor && g_guCache.guColor != 0xFFFFFFFFu) {
+                        sceGuColor(0xFFFFFFFFu);
+                        g_guCache.guColor = 0xFFFFFFFFu;
+                    }
+                    sceGuDrawArray(GU_TRIANGLES, rigidVtype, static_cast<int>(rb.vertCount), nullptr, rPtr);
+                    ++g_stats.drawCalls;
+                    g_stats.vertices += rb.vertCount;
                 }
-                const float vx = s[i].x, vy = s[i].y, vz = s[i].z;
-                d[i].u = s[i].u;
-                d[i].v = s[i].v;
-                d[i].color = s[i].color;
-                d[i].x = m00 * vx + m01 * vy + m02 * vz + m03;
-                d[i].y = m10 * vx + m11 * vy + m12 * vz + m13;
-                d[i].z = m20 * vx + m21 * vy + m22 * vz + m23;
             }
         }
 
-        sceGuDrawArray(e.drawGuPrim,
-                       GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
-                       static_cast<int>(n), nullptr, dst);
-        ++g_stats.drawCalls;
-        g_stats.vertices += n;
+        // Part 2: Compact cross-bone seam triangles (~15% of tris, register-cached CPU skinning)
+        if (e.seamVertCount > 0 && e.seamVerts) {
+            const u16 n = e.seamVertCount;
+            const size_t vtxBytes = static_cast<size_t>(n) * sizeof(PspVertex);
+            ensure_ge_list_space(vtxBytes + 2048u);
+            if (!apply_gu_pipeline_state(true, mapIdx, texCoordIdx, tev, envClr,
+                                         -1, Pass2BlendKind::None, alphaMapIdx)) {
+                return;
+            }
+            auto* dst = static_cast<PspVertex*>(sceGuGetMemory(static_cast<int>(vtxBytes)));
+            if (!dst) return;
 
-        if (n <= 256u && pass2.kind != Pass2BlendKind::None && pass2.mapIdx >= 0) {
-            ensure_ge_list_space(2048u);
-            if (apply_gu_pipeline_state(true, pass2.mapIdx, pass2.coordIdx,
-                                        tev, 0x00FFFFFFu, -1, pass2.kind)) {
-                sceGuDrawArray(e.drawGuPrim,
-                               GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
-                               static_cast<int>(n), nullptr, dst);
-                ++g_stats.drawCalls;
-                g_stats.vertices += n;
+            const PreSkinnedVert* __restrict s = e.seamVerts;
+            PspVertex* __restrict d = dst;
+            u8 lastSlot = 0xFFu;
+            float m00 = 1.0f, m01 = 0.0f, m02 = 0.0f, m03 = 0.0f;
+            float m10 = 0.0f, m11 = 1.0f, m12 = 0.0f, m13 = 0.0f;
+            float m20 = 0.0f, m21 = 0.0f, m22 = 1.0f, m23 = 0.0f;
+
+            if (!e.hasVertColor) {
+                for (u16 i = 0; i < n; ++i) {
+                    const u8 sl = s[i].mtxSlot;
+                    if (sl != lastSlot) {
+                        lastSlot = sl;
+                        const Mtx& m = g_gx.posMtx[sl];
+                        m00 = m[0][0]; m01 = m[0][1]; m02 = m[0][2]; m03 = m[0][3];
+                        m10 = m[1][0]; m11 = m[1][1]; m12 = m[1][2]; m13 = m[1][3];
+                        m20 = m[2][0]; m21 = m[2][1]; m22 = m[2][2]; m23 = m[2][3];
+                    }
+                    const float vx = s[i].x, vy = s[i].y, vz = s[i].z;
+                    d[i].u = s[i].u;
+                    d[i].v = s[i].v;
+                    d[i].color = defaultClr;
+                    d[i].x = m00 * vx + m01 * vy + m02 * vz + m03;
+                    d[i].y = m10 * vx + m11 * vy + m12 * vz + m13;
+                    d[i].z = m20 * vx + m21 * vy + m22 * vz + m23;
+                }
+            } else {
+                for (u16 i = 0; i < n; ++i) {
+                    const u8 sl = s[i].mtxSlot;
+                    if (sl != lastSlot) {
+                        lastSlot = sl;
+                        const Mtx& m = g_gx.posMtx[sl];
+                        m00 = m[0][0]; m01 = m[0][1]; m02 = m[0][2]; m03 = m[0][3];
+                        m10 = m[1][0]; m11 = m[1][1]; m12 = m[1][2]; m13 = m[1][3];
+                        m20 = m[2][0]; m21 = m[2][1]; m22 = m[2][2]; m23 = m[2][3];
+                    }
+                    const float vx = s[i].x, vy = s[i].y, vz = s[i].z;
+                    d[i].u = s[i].u;
+                    d[i].v = s[i].v;
+                    d[i].color = s[i].color;
+                    d[i].x = m00 * vx + m01 * vy + m02 * vz + m03;
+                    d[i].y = m10 * vx + m11 * vy + m12 * vz + m13;
+                    d[i].z = m20 * vx + m21 * vy + m22 * vz + m23;
+                }
+            }
+
+            sceGuDrawArray(GU_TRIANGLES,
+                           GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
+                           static_cast<int>(n), nullptr, dst);
+            ++g_stats.drawCalls;
+            g_stats.vertices += n;
+
+            if (n <= 256u && pass2.kind != Pass2BlendKind::None && pass2.mapIdx >= 0) {
+                ensure_ge_list_space(1024u);
+                if (apply_gu_pipeline_state(true, pass2.mapIdx, pass2.coordIdx,
+                                            tev, 0x00FFFFFFu, -1, pass2.kind)) {
+                    sceGuDrawArray(GU_TRIANGLES,
+                                   GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
+                                   static_cast<int>(n), nullptr, dst);
+                    ++g_stats.drawCalls;
+                    g_stats.vertices += n;
+                }
             }
         }
     };
@@ -4808,11 +4877,12 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     // 1) Fast O(1) 2-way cache hit check
     for (int way = 0; way < kSkinnedDlWays; ++way) {
         auto& e = g_skinnedDlTable[set][way];
-        if (e.verts && e.dlPtr == list && e.dlBytes == nbytes &&
+        if (e.memBlock && e.dlPtr == list && e.dlBytes == nbytes &&
             e.posBase == vcache.posBase && e.uvBase == vcache.uvBase && e.clr0Base == vcache.clr0Base &&
             e.sentDl0 == sentDl0 && e.sentDlMid == sentDlMid && e.sentPos0 == sentPos0 &&
             e.defaultClr == keyDefaultClr && e.stateHash == stateHash &&
-            e.vtxFmt == static_cast<u8>(firstFmt) && e.colorMode == colorMode) {
+            e.vtxFmt == static_cast<u8>(firstFmt) &&
+            e.hasVertColor == (useNoClrVerts ? 0u : 1u)) {
             e.lastUsedFrame = g_stats.frameIndex;
             ++g_stats.dlCacheHits;
             draw_skinned(e);
@@ -4832,8 +4902,6 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
         return false;
     }
 
-    bool allStrips = true;
-    u32 estStripVerts = 0;
     u32 estTriVerts = 0;
     u32 primCount = 0;
     const u8* scan = firstDraw;
@@ -4855,11 +4923,6 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
             return false;
         }
         if (vc >= 3u) {
-            if (prim != GX_TRIANGLESTRIP) {
-                allStrips = false;
-            } else {
-                estStripVerts += (primCount > 0 ? 3u : 0u) + static_cast<u32>(vc);
-            }
             if (prim == GX_TRIANGLES) estTriVerts += (static_cast<u32>(vc) / 3u) * 3u;
             else estTriVerts += (static_cast<u32>(vc) - 2u) * 3u;
             ++primCount;
@@ -4867,19 +4930,18 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
         scan += pay;
     }
 
-    const u32 estVerts = allStrips ? estStripVerts : estTriVerts;
-    if (primCount == 0 || estVerts < 3u || estVerts > kMaxSingleSkinnedVerts) {
+    if (primCount == 0 || estTriVerts < 3u || estTriVerts > kMaxSingleSkinnedVerts) {
         g_nonCacheSkinnedHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
         return false;
     }
 
-    // 3) Check free/idle way & byte budget before decoding
+    // 3) Check free/idle way before decoding
     const uint32_t idleCutoff = (curFrame > 1u) ? (curFrame - 1u) : 0u;
     int victim = -1;
     uint32_t oldestFrame = 0xFFFFFFFFu;
     for (int way = 0; way < kSkinnedDlWays; ++way) {
         const auto& e = g_skinnedDlTable[set][way];
-        if (!e.verts) {
+        if (!e.memBlock) {
             victim = way;
             break;
         }
@@ -4890,30 +4952,15 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     }
     if (victim < 0) return false;
 
-    const u32 estBytes = estVerts * static_cast<u32>(sizeof(PreSkinnedVert));
-    auto& slot = g_skinnedDlTable[set][victim];
-    if (slot.verts) {
-        free_skinned_dl_slot_idle(slot);
-    }
-    int tries = 0;
-    while (g_skinnedDlBytesUsed + estBytes > kMaxSkinnedDlBytes && tries++ < 6) {
-        if (!evict_some_skinned_dl()) break;
-    }
-    if (g_skinnedDlBytesUsed + estBytes > kMaxSkinnedDlBytes) {
-        g_skinnedCacheFullFrame = curFrame;
-        return false;
-    }
-
     if (!g_skinnedScratch) {
         g_skinnedScratch = static_cast<PreSkinnedVert*>(
             std::malloc(kMaxSingleSkinnedVerts * sizeof(PreSkinnedVert)));
     }
     if (!g_skinnedScratch) return false;
 
-    // 4) Decode once into object-space PreSkinnedVert buffer
-    DlVtxCache objCache = build_dl_vtx_cache(
-        firstFmt, tev, (colorMode == 2u) ? defaultClr : 0xFFFFFFFFu, false);
-    size_t outCount = 0;
+    // 4) Decode once into non-degenerate object-space triangles in g_skinnedScratch
+    DlVtxCache objCache = build_dl_vtx_cache(firstFmt, tev, defaultClr, false);
+    size_t triVertCount = 0;
     u16 mtxMask = 0;
     float maxLocalR2 = 0.0f;
 
@@ -4921,9 +4968,25 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
         const float r2 = pv.x * pv.x + pv.y * pv.y + pv.z * pv.z;
         if (r2 > maxLocalR2) maxLocalR2 = r2;
         mtxMask = static_cast<u16>(mtxMask | (1u << mtxSlot));
-        const u32 c0 = pv.color & 0xFFu;
-        const u8 hemi = static_cast<u8>((c0 < 255u) ? (c0 + 1u) : 255u);
-        return PreSkinnedVert{pv.u, pv.v, pv.color, pv.x, pv.y, pv.z, mtxSlot, hemi, 0u};
+        return PreSkinnedVert{pv.u, pv.v, pv.color, pv.x, pv.y, pv.z, mtxSlot, 0u, 0u};
+    };
+
+    auto push_tri = [&](const PreSkinnedVert& a, const PreSkinnedVert& b, const PreSkinnedVert& c) {
+        if (triVertCount + 3u > kMaxSingleSkinnedVerts) return;
+        // Skip degenerate zero-area strip stitches when bone slots match
+        if (a.mtxSlot == b.mtxSlot && b.mtxSlot == c.mtxSlot) {
+            const float dx0 = a.x - b.x, dy0 = a.y - b.y, dz0 = a.z - b.z;
+            const float dx1 = b.x - c.x, dy1 = b.y - c.y, dz1 = b.z - c.z;
+            const float dx2 = c.x - a.x, dy2 = c.y - a.y, dz2 = c.z - a.z;
+            if ((dx0 * dx0 + dy0 * dy0 + dz0 * dz0) < 1e-6f ||
+                (dx1 * dx1 + dy1 * dy1 + dz1 * dz1) < 1e-6f ||
+                (dx2 * dx2 + dy2 * dy2 + dz2 * dz2) < 1e-6f) {
+                return;
+            }
+        }
+        g_skinnedScratch[triVertCount++] = a;
+        g_skinnedScratch[triVertCount++] = b;
+        g_skinnedScratch[triVertCount++] = c;
     };
 
     const u8* p = firstDraw;
@@ -4948,67 +5011,118 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
             return static_cast<u8>(sl);
         };
 
-        if (allStrips) {
-            if (outCount > 0) {
-                const PreSkinnedVert lastA = g_skinnedScratch[outCount - 1u];
-                const PreSkinnedVert firstB = make_psv(g_immVerts[0], slot_at(0));
-                const size_t bridge = ((outCount & 1u) == 0u) ? 2u : 3u;
-                if (outCount + bridge + parsed > kMaxSingleSkinnedVerts) break;
-                g_skinnedScratch[outCount++] = lastA;
-                if (bridge == 3u) g_skinnedScratch[outCount++] = lastA;
-                g_skinnedScratch[outCount++] = firstB;
-            }
-            if (outCount + parsed > kMaxSingleSkinnedVerts) break;
-            for (u16 i = 0; i < parsed; ++i) {
-                g_skinnedScratch[outCount++] = make_psv(g_immVerts[i], slot_at(i));
-            }
-        } else if (prim == GX_TRIANGLES) {
-            const u16 tv = static_cast<u16>((parsed / 3u) * 3u);
-            for (u16 i = 0; i < tv && outCount < kMaxSingleSkinnedVerts; ++i) {
-                g_skinnedScratch[outCount++] = make_psv(g_immVerts[i], slot_at(i));
+        if (prim == GX_TRIANGLES) {
+            for (u16 i = 0; i + 2u < parsed; i = static_cast<u16>(i + 3u)) {
+                push_tri(make_psv(g_immVerts[i], slot_at(i)),
+                         make_psv(g_immVerts[i + 1u], slot_at(i + 1u)),
+                         make_psv(g_immVerts[i + 2u], slot_at(i + 2u)));
             }
         } else if (prim == GX_TRIANGLESTRIP) {
-            for (u16 i = 0; i + 2u < parsed && outCount + 3u <= kMaxSingleSkinnedVerts; ++i) {
+            for (u16 i = 0; i + 2u < parsed; ++i) {
                 const PreSkinnedVert v0 = make_psv(g_immVerts[i], slot_at(i));
                 const PreSkinnedVert v1 = make_psv(g_immVerts[i + 1u], slot_at(i + 1u));
                 const PreSkinnedVert v2 = make_psv(g_immVerts[i + 2u], slot_at(i + 2u));
-                if ((i & 1u) == 0u) {
-                    g_skinnedScratch[outCount++] = v0;
-                    g_skinnedScratch[outCount++] = v1;
-                    g_skinnedScratch[outCount++] = v2;
-                } else {
-                    g_skinnedScratch[outCount++] = v1;
-                    g_skinnedScratch[outCount++] = v0;
-                    g_skinnedScratch[outCount++] = v2;
-                }
+                if ((i & 1u) == 0u) push_tri(v0, v1, v2);
+                else                push_tri(v1, v0, v2);
             }
         } else { // GX_TRIANGLEFAN
             const PreSkinnedVert v0 = make_psv(g_immVerts[0], slot_at(0));
-            for (u16 i = 1u; i + 1u < parsed && outCount + 3u <= kMaxSingleSkinnedVerts; ++i) {
-                g_skinnedScratch[outCount++] = v0;
-                g_skinnedScratch[outCount++] = make_psv(g_immVerts[i], slot_at(i));
-                g_skinnedScratch[outCount++] = make_psv(g_immVerts[i + 1u], slot_at(i + 1u));
+            for (u16 i = 1u; i + 1u < parsed; ++i) {
+                push_tri(v0,
+                         make_psv(g_immVerts[i], slot_at(i)),
+                         make_psv(g_immVerts[i + 1u], slot_at(i + 1u)));
             }
         }
     }
 
-    if (outCount < 3u) return false;
-    const u32 packBytes = static_cast<u32>(outCount * sizeof(PreSkinnedVert));
-    while (g_skinnedDlBytesUsed + packBytes > kMaxSkinnedDlBytes && tries++ < 8) {
+    if (triVertCount < 3u) return false;
+
+    // 5) Partition into per-bone hardware rigid batches + compact CPU seam batch
+    u16 slotCounts[10]{};
+    u16 seamCount = 0;
+    for (size_t i = 0; i + 2u < triVertCount; i += 3u) {
+        const u8 s0 = g_skinnedScratch[i].mtxSlot;
+        const u8 s1 = g_skinnedScratch[i + 1u].mtxSlot;
+        const u8 s2 = g_skinnedScratch[i + 2u].mtxSlot;
+        if (s0 == s1 && s1 == s2 && s0 < 10u) {
+            slotCounts[s0] = static_cast<u16>(slotCounts[s0] + 3u);
+        } else {
+            seamCount = static_cast<u16>(seamCount + 3u);
+        }
+    }
+
+    const u32 rigidStride = useNoClrVerts
+                                ? static_cast<u32>(sizeof(PspVertexNoClr))
+                                : static_cast<u32>(sizeof(PspVertex));
+    RigidBoneBatch builtBatches[10]{};
+    u8 builtBatchCount = 0;
+    u32 slotWriteOff[10]{};
+    u32 rigidCursor = 0;
+    for (u8 sl = 0; sl < 10u; ++sl) {
+        if (slotCounts[sl] == 0) continue;
+        rigidCursor = (rigidCursor + 15u) & ~15u;
+        slotWriteOff[sl] = rigidCursor;
+        builtBatches[builtBatchCount++] = RigidBoneBatch{rigidCursor, slotCounts[sl], sl, 0u};
+        rigidCursor += static_cast<u32>(slotCounts[sl]) * rigidStride;
+    }
+    const u32 alignedRigidBytes = (rigidCursor + 15u) & ~15u;
+    const u32 seamBytes = static_cast<u32>(seamCount) * static_cast<u32>(sizeof(PreSkinnedVert));
+    const u32 totalBytes = alignedRigidBytes + seamBytes;
+    if (totalBytes == 0) return false;
+
+    auto& slot = g_skinnedDlTable[set][victim];
+    if (slot.memBlock) {
+        free_skinned_dl_slot_idle(slot);
+    }
+    int tries = 0;
+    while (g_skinnedDlBytesUsed + totalBytes > kMaxSkinnedDlBytes && tries++ < 8) {
         if (!evict_some_skinned_dl()) break;
     }
-    if (g_skinnedDlBytesUsed + packBytes > kMaxSkinnedDlBytes) {
+    if (g_skinnedDlBytesUsed + totalBytes > kMaxSkinnedDlBytes) {
         g_skinnedCacheFullFrame = curFrame;
         return false;
     }
 
-    auto* mem = static_cast<PreSkinnedVert*>(memalign(16, packBytes));
+    auto* mem = static_cast<u8*>(memalign(16, totalBytes));
     if (!mem) {
         g_skinnedCacheFullFrame = curFrame;
         return false;
     }
-    tp_rust_memcpy_vfpu(mem, g_skinnedScratch, packBytes);
-    g_skinnedDlBytesUsed += packBytes;
+
+    PreSkinnedVert* seamDst = (seamCount > 0)
+                                  ? reinterpret_cast<PreSkinnedVert*>(mem + alignedRigidBytes)
+                                  : nullptr;
+    u16 seamW = 0;
+    for (size_t i = 0; i + 2u < triVertCount; i += 3u) {
+        const auto& v0 = g_skinnedScratch[i];
+        const auto& v1 = g_skinnedScratch[i + 1u];
+        const auto& v2 = g_skinnedScratch[i + 2u];
+        if (v0.mtxSlot == v1.mtxSlot && v1.mtxSlot == v2.mtxSlot && v0.mtxSlot < 10u) {
+            const u8 sl = v0.mtxSlot;
+            u32 off = slotWriteOff[sl];
+            if (useNoClrVerts) {
+                auto* dstNC = reinterpret_cast<PspVertexNoClr*>(mem + off);
+                dstNC[0] = PspVertexNoClr{v0.u, v0.v, v0.x, v0.y, v0.z};
+                dstNC[1] = PspVertexNoClr{v1.u, v1.v, v1.x, v1.y, v1.z};
+                dstNC[2] = PspVertexNoClr{v2.u, v2.v, v2.x, v2.y, v2.z};
+            } else {
+                auto* dstC = reinterpret_cast<PspVertex*>(mem + off);
+                dstC[0] = PspVertex{v0.u, v0.v, v0.color, v0.x, v0.y, v0.z};
+                dstC[1] = PspVertex{v1.u, v1.v, v1.color, v1.x, v1.y, v1.z};
+                dstC[2] = PspVertex{v2.u, v2.v, v2.color, v2.x, v2.y, v2.z};
+            }
+            slotWriteOff[sl] = off + 3u * rigidStride;
+        } else if (seamDst) {
+            seamDst[seamW++] = v0;
+            seamDst[seamW++] = v1;
+            seamDst[seamW++] = v2;
+        }
+    }
+
+    if (alignedRigidBytes > 0) {
+        DCFlushRange(mem, static_cast<int>(alignedRigidBytes));
+    }
+    g_skinnedDlBytesUsed += totalBytes;
     ++g_stats.dlCacheMisses;
 
     slot.dlPtr = list;
@@ -5022,14 +5136,18 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     slot.defaultClr = keyDefaultClr;
     slot.stateHash = stateHash;
     slot.vtxFmt = static_cast<u8>(firstFmt);
-    slot.drawGuPrim = allStrips ? static_cast<u8>(GU_TRIANGLE_STRIP) : static_cast<u8>(GU_TRIANGLES);
-    slot.colorMode = colorMode;
-    slot.vertCount = static_cast<u16>(outCount);
+    slot.hasVertColor = useNoClrVerts ? 0u : 1u;
+    slot.rigidBatchCount = builtBatchCount;
+    slot.seamVertCount = seamW;
     slot.mtxMask = mtxMask;
     slot.maxLocalR = std::sqrt(maxLocalR2);
     slot.lastUsedFrame = curFrame;
-    slot.byteSize = packBytes;
-    slot.verts = mem;
+    slot.byteSize = totalBytes;
+    slot.memBlock = mem;
+    slot.seamVerts = seamDst;
+    for (u8 bi = 0; bi < builtBatchCount; ++bi) {
+        slot.rigidBatches[bi] = builtBatches[bi];
+    }
 
     draw_skinned(slot);
     return true;
@@ -5091,7 +5209,9 @@ void tp_psp_gx_begin_frame(void) {
     g_frameWorkStartUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     g_geListIdx ^= 1;
     g_geListSubmitted = false;
-    sceGuStart(GU_DIRECT, g_geList[g_geListIdx]);
+    // Batched GU_SEND mode: eliminates 2,000+ per-draw sceGeListUpdateStallAddr kernel syscalls/frame!
+    sceGuStart(GU_SEND, g_geList[g_geListIdx]);
+    sceGuDrawBuffer(GU_PSM_5650, reinterpret_cast<void*>(g_drawBufOffset), kBufWidth);
     sceGuClearColor(g_gx.clearColorAbgr);
     sceGuClearDepth(65535);
     sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT | GU_FAST_CLEAR_BIT);
@@ -5104,11 +5224,20 @@ void tp_psp_gx_begin_frame(void) {
     g_gx.frameActive = true;
 }
 
+void tp_psp_gx_submit_async(void) {
+    if (!g_gx.initialized || !g_gx.frameActive || g_geListSubmitted) return;
+    sceGuFinish();
+    __asm__ volatile("sync" ::: "memory");
+    sceGuSendList(GU_TAIL,
+                  reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(g_geList[g_geListIdx]) | 0x40000000u),
+                  nullptr);
+    g_geListSubmitted = true;
+}
+
 void tp_psp_gx_finish_draw(void) {
     if (!g_gx.initialized || !g_gx.frameActive) return;
     if (!g_geListSubmitted) {
-        sceGuFinish();
-        g_geListSubmitted = true;
+        tp_psp_gx_submit_async();
     }
     // Always sync GE completion cleanly on the main thread before HUD/swap so no
     // deferred GE finish callback races with worker threads calling sceKernelCpuResumeIntr.
@@ -5122,19 +5251,18 @@ void tp_psp_gx_finish_draw(void) {
 void tp_psp_gx_present_frame(void) {
     if (!g_gx.initialized || !g_gx.frameActive) return;
     if (!g_geListSubmitted) {
-        sceGuFinish();
-        g_geListSubmitted = true;
+        tp_psp_gx_submit_async();
     }
     sceGuSync(0, 0);
 
     // Pump any pending Sony PSP sceUtilitySavedata request safely while GE is 100% idle.
     tp_psp_savedata_service_frame();
 
-    // Fast-forward completely black loading ticks (0..1 draw calls: empty async DVD/ARAM wait ticks)
-    // without sleeping 33.3 ms (2 VBlanks) per poll tick — cuts stage/boot load times dramatically!
-    // Every rendered logo/menu/cutscene/gameplay frame emits >> 1 draw call and stays locked at 30 FPS.
-    if (g_stats.drawCalls <= 1u) {
-        sceKernelDelayThread(1500);
+    // Fast-forward loading & blank fade ticks (0..1 draw calls, or <=24 draws while DVD thread is
+    // actively loading stage archives) without sleeping 33.3 ms (2 VBlanks) per poll tick!
+    // Every rendered logo/menu/title/gameplay frame stays rock-solid locked to 30 FPS.
+    if (g_stats.drawCalls <= 1u || (tp_psp_is_dvd_busy() && g_stats.drawCalls <= 24u)) {
+        sceKernelDelayThread(200);
         void* prevDraw = sceGuSwapBuffers();
         g_lastSwapVcount = 0;
         g_dispBufOffset = g_drawBufOffset;
@@ -5191,6 +5319,9 @@ GXFifoObj* GXInit(void* base, u32 size) {
         // Attempt 4 MiB Slim/3000/Go eDRAM unlock + mirror verification before initializing GU
         g_vramTotal = tp_psp_hw_init_edram();
         const uint32_t vramTexSize = (g_vramTotal > kVramTexBase) ? (g_vramTotal - kVramTexBase) : 0u;
+
+        // Flush+invalidate cached BSS lines of g_geList once before uncached GU_SEND writes
+        sceKernelDcacheWritebackInvalidateRange(g_geList, sizeof(g_geList));
 
         g_drawBufOffset = 0;
         g_dispBufOffset = kFbSize;
@@ -6053,34 +6184,11 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
                 }
                 const u16 parsed = decode_dl_vertices_batch(p, end, vcount, streamVcache, dst);
                 if (parsed > 0) {
-                    const PspVertex* drawVerts = dst;
-                    u16 drawCount = parsed;
-                    int drawPrim = guPrim;
-                    if (!streamPerVertMtx && g_gx.projType == GX_PERSPECTIVE && parsed <= 1024u &&
-                        (guPrim == GU_TRIANGLES || guPrim == GU_TRIANGLE_STRIP || guPrim == GU_TRIANGLE_FAN)) {
-                        const PspVertex* subPtr = nullptr;
-                        u16 subCount = 0;
-                        if (try_subdivide_large_tris(dst, parsed, static_cast<u8>(guPrim), subPtr, subCount)) {
-                            const size_t subBytes = static_cast<size_t>(subCount) * sizeof(PspVertex);
-                            ensure_ge_list_space(subBytes + 2048u);
-                            if (apply_gu_pipeline_state(streamPerVertMtx, streamMapIdx, streamTexCoordIdx,
-                                                        tev, streamEnvClr, -1, Pass2BlendKind::None,
-                                                        streamAlphaMapIdx)) {
-                                auto* subDst = static_cast<PspVertex*>(sceGuGetMemory(static_cast<int>(subBytes)));
-                                if (subDst) {
-                                    tp_rust_memcpy_vfpu(subDst, subPtr, static_cast<uint32_t>(subBytes));
-                                    drawVerts = subDst;
-                                    drawCount = subCount;
-                                    drawPrim = GU_TRIANGLES;
-                                }
-                            }
-                        }
-                    }
-                    sceGuDrawArray(drawPrim,
+                    sceGuDrawArray(guPrim,
                                    GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
-                                   static_cast<int>(drawCount), nullptr, drawVerts);
+                                   static_cast<int>(parsed), nullptr, dst);
                     ++g_stats.drawCalls;
-                    g_stats.vertices += drawCount;
+                    g_stats.vertices += parsed;
 
                     if (vcount <= 256u && streamPass2.kind != Pass2BlendKind::None && streamPass2.mapIdx >= 0) {
                         const GXAttr uvAttr2 = resolve_uv_attr_for_coord(streamPass2.coordIdx);

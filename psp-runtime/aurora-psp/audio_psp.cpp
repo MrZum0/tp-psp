@@ -40,6 +40,8 @@
 #include <cstring>
 #include <span>
 
+extern "C" bool tp_psp_is_dvd_busy(void);
+
 namespace dusk::audio {
 
 namespace {
@@ -123,8 +125,9 @@ int psp_audio_thread(SceSize /*args*/, void* /*argp*/) {
         if (g_jasReady.load(std::memory_order_acquire) &&
             !g_audioPaused.load(std::memory_order_relaxed)) {
             const uint64_t t0 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+            const int maxSubRender = tp_psp_is_dvd_busy() ? 2 : 6;
             int safety = 0;
-            while ((g_ringWrite - g_ringRead) < kPspChunkFrames && safety++ < 8) {
+            while ((g_ringWrite - g_ringRead) < kPspChunkFrames && safety++ < maxSubRender) {
                 render_one_audio_frame();
             }
             const uint32_t avail = g_ringWrite - g_ringRead;

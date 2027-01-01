@@ -68,7 +68,7 @@ bool read_exact(SceUID fd, uint32_t offset, void* dst, uint32_t size) {
     bool ok = true;
 
     if (fd == g_pakFd && size <= kPakReadBufSize) {
-        // Serve directly from 128 KiB read-ahead cache when covered
+        // Serve directly from 256 KiB read-ahead cache when covered
         if (offset >= g_pakBufStart && offset + size <= g_pakBufStart + g_pakBufLen) {
             std::memcpy(dst, g_pakReadBuf + (offset - g_pakBufStart), size);
             if (g_dvdSema >= 0) sceKernelSignalSema(g_dvdSema, 1);
@@ -91,13 +91,30 @@ bool read_exact(SceUID fd, uint32_t offset, void* dst, uint32_t size) {
         }
     }
 
-    if (sceIoLseek32(fd, static_cast<SceOff>(offset), PSP_SEEK_SET) < 0) {
+    // For >256 KiB archive reads, reuse any overlapping prefix already in g_pakReadBuf
+    // (e.g. from JKRDvdRipper's 32-byte Yaz0 header peek) so we never double-read 256 KiB!
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    uint32_t curOff = offset;
+    uint32_t rem = size;
+    if (fd == g_pakFd && g_pakBufLen > 0 &&
+        curOff >= g_pakBufStart && curOff < g_pakBufStart + g_pakBufLen) {
+        const uint32_t avail = (g_pakBufStart + g_pakBufLen) - curOff;
+        const uint32_t take = (avail < rem) ? avail : rem;
+        std::memcpy(out, g_pakReadBuf + (curOff - g_pakBufStart), take);
+        out += take;
+        curOff += take;
+        rem -= take;
+        if (rem == 0) {
+            if (g_dvdSema >= 0) sceKernelSignalSema(g_dvdSema, 1);
+            return true;
+        }
+    }
+
+    if (sceIoLseek32(fd, static_cast<SceOff>(curOff), PSP_SEEK_SET) < 0) {
         ok = false;
     } else {
-        uint8_t* out = static_cast<uint8_t*>(dst);
-        uint32_t rem = size;
         while (rem > 0) {
-            const uint32_t chunk = rem > 0x40000u ? 0x40000u : rem;
+            const uint32_t chunk = rem > 0x80000u ? 0x80000u : rem; // 512 KiB bulk reads
             const int n = sceIoRead(fd, out, chunk);
             if (n <= 0) { ok = false; break; }
             out += n;

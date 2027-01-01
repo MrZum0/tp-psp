@@ -1,20 +1,17 @@
-//! Clean-room procedural Sony PSP button prompt icon generator (tuned for 480×272).
+//! Clean-room procedural Sony PSP button prompt icon generator (Twilight Princess × PS5 style).
 //!
-//! Replaces GameCube controller prompt `.bti` textures (`A`, `B`, `X`, `Y`, `Z`, `L`, `R`,
-//! `Start`, `C-Stick`, `Control Stick`, `D-Pad`) with high-contrast, bold, 4×4 supersampled
-//! authentic Sony PSP control scheme prompts designed specifically for readability on a 4.3"
-//! 480×272 PSP screen:
-//! - PlayStation **Sky-Blue Cross (`✕`)** for GC `A`
-//! - PlayStation **Coral-Red Circle (`○`)** for GC `B`
-//! - PlayStation **Rose-Pink Square (`□`)** for GC `X`
-//! - PlayStation **Emerald-Mint Triangle (`△`)** for GC `Y`
-//! - Frosted Silver-Glass **`L` / `R`** shoulder pills
-//! - Piano-Black & Gold-Trimmed **`START` / `SEL`** pills
-//! - High-Contrast PSP Segmented **`D-Pad`** & **`Analog Nub`**
+//! Blends original *Twilight Princess* obsidian-and-antique-gold medallion craft with modern
+//! PlayStation 5 console prompt minimalism, tuned for razor-sharp readability at 480×272:
+//! - Smoked matte obsidian-graphite circular discs with delicate champagne-gold outer hairlines
+//!   and muted twilight PlayStation inner accents (sapphire `✕`, crimson `○`, lavender-rose `□`,
+//!   forest-jade `△`) behind crisp PS5-style alabaster-white geometric symbols
+//! - Sleek PS5 curved-top dark-graphite `L` / `R` shoulder triggers & `START` / `SEL` pills
+//! - ONE unified sculpted classic-meets-PS5 4-way cross `D-Pad` (paired with `gx_psp.cpp`'s
+//!   prompt UV `[0..2] -> [0..1]` normalization so `cross_key_00.bti` renders as ONE clean
+//!   D-pad instead of 4 mirrored copies!) and matching `Analog Nub`
 //!
 //! Every replaced prompt is tagged `is_psp_prompt = true` (`swizzled |= 0x80` in `TPTX`) so
-//! `gx_psp.cpp` preserves its authentic Sony PSP colors instead of letting GameCube `.blo`
-//! `mWhite` TEV registers tint `✕` green, while still preserving smooth fade/dim alpha!
+//! `gx_psp.cpp` preserves its exact colors & clamp behavior while respecting J2D fade alpha.
 
 use crate::gx_tex::{
     ConvertedPspTexture, GU_PSM_4444, compute_gx_tex_hash, gx_tex_byte_size, swizzle_psp_16x8,
@@ -22,7 +19,7 @@ use crate::gx_tex::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PspPromptKind {
-    // Bold high-contrast glyph overlays (drawn over circular/pill bases by .blo layouts)
+    // Sleek PS5-inspired alabaster geometric glyphs (drawn over circular/pill bases by .blo layouts)
     CrossGlyph,    // GC A -> PSP Cross (✕)
     CircleGlyph,   // GC B -> PSP Circle (○)
     SquareGlyph,   // GC X -> PSP Square (□)
@@ -32,16 +29,16 @@ pub enum PspPromptKind {
     SelectGlyph,   // GC Z -> PSP SEL
     StartGlyph,    // GC S -> PSP START
 
-    // Authentic PSP full-color button bases (replacing GC green/red/kidney-bean bases)
-    CrossBase,        // Sapphire-rimmed obsidian disc
-    CircleBase,       // Coral-rimmed obsidian disc
-    SquareBase,       // Rose-rimmed obsidian disc
-    TriangleBase,     // Emerald-rimmed obsidian disc
-    RoundFaceBase,    // Neutral silver-rimmed obsidian disc
-    ShoulderPillBase, // Frosted silver PSP shoulder pill
-    SelectBase,       // Piano-black gold-rimmed pill
+    // Twilight-meets-PS5 dark smoked-obsidian discs & pills
+    CrossBase,
+    CircleBase,
+    SquareBase,
+    TriangleBase,
+    RoundFaceBase,
+    ShoulderPillBase,
+    SelectBase,
 
-    // Complete self-contained icons (inline dialogue COutFont, Name Entry, File Select, Skip)
+    // Complete self-contained icons (inline dialogue COutFont, Name Entry, File Select, Skip, D-Pad)
     CrossBadge,
     CircleBadge,
     SquareBadge,
@@ -50,12 +47,12 @@ pub enum PspPromptKind {
     RTriggerBadge,
     SelectBadge,
     StartBadge,
-    DPadBadge,      // GC C-Stick (Camera) & GC D-Pad -> PSP D-Pad
-    AnalogNubBadge, // GC 3D Control Stick -> PSP Analog Nub
+    DPadBadge,      // Unified single sculpted 4-way D-Pad
+    AnalogNubBadge, // Matching dark matte PSP Analog Nub
 }
 
 /// Match a GameCube Twilight Princess `.bti` resource filename (case-insensitive) to its
-/// corresponding Sony PSP control prompt replacement.
+/// corresponding Twilight-meets-PS5 PSP control prompt replacement.
 pub fn match_bti_prompt(file_name: &str) -> Option<PspPromptKind> {
     let base = file_name
         .rsplit(['/', '\\'])
@@ -113,7 +110,7 @@ pub fn match_bti_prompt(file_name: &str) -> Option<PspPromptKind> {
         "im_zelda_button_z_base.bti" => Some(PspPromptKind::SelectBase),
         "im_z_button_02.bti" | "font_06.bti" => Some(PspPromptKind::SelectBadge),
 
-        // GC Start -> PSP START (also fixes cutscene "Skip [S]" -> "Skip [START]")
+        // GC Start -> PSP START (fixes cutscene "Skip [S]" -> "Skip [START]")
         "tt_zelda_button_s_text.bti" | "im_zelda_button_s_text.bti" => {
             Some(PspPromptKind::StartGlyph)
         }
@@ -129,7 +126,7 @@ pub fn match_bti_prompt(file_name: &str) -> Option<PspPromptKind> {
         | "font_08_2.bti"
         | "font_08_up.bti" => Some(PspPromptKind::StartBadge),
 
-        // GC C-Stick (Camera) & GC D-Pad -> PSP D-Pad
+        // GC C-Stick (Camera) & GC D-Pad -> ONE unified sculpted D-Pad
         "font_09.bti"
         | "font_09_2.bti"
         | "font_09_02.bti"
@@ -150,8 +147,6 @@ pub fn match_bti_prompt(file_name: &str) -> Option<PspPromptKind> {
 }
 
 fn clamp_prompt_pow2(v: u16, max_dim: u16) -> u16 {
-    // At PSP 480x272, 64x64 GU_PSM_4444 (8 KiB) gives razor-sharp downsampled AA
-    // without wasting VRAM on invisible 128/256px detail.
     let cap = max_dim.min(64).max(32);
     let target = v.clamp(32, cap);
     let mut p = 32u16;
@@ -213,63 +208,63 @@ fn sdf_square_glyph(x: f32, y: f32, r: f32, half_thick: f32) -> f32 {
 #[inline]
 fn sdf_triangle_glyph(x: f32, y: f32, r: f32, half_thick: f32) -> f32 {
     let ax = 0.0;
-    let ay = -r * 1.02;
-    let bx = -r * 0.96;
-    let by = r * 0.74;
-    let cx = r * 0.96;
-    let cy = r * 0.74;
+    let ay = -r * 1.00;
+    let bx = -r * 0.94;
+    let by = r * 0.72;
+    let cx = r * 0.94;
+    let cy = r * 0.72;
     let d1 = dist_segment(x, y, ax, ay, bx, by);
     let d2 = dist_segment(x, y, bx, by, cx, cy);
     let d3 = dist_segment(x, y, cx, cy, ax, ay);
     d1.min(d2).min(d3) - half_thick
 }
 
-/// Crisp bold geometric stroke letters (`L`, `R`, `S`, `E`, `T`, `A`) tuned for 480×272 readability.
+/// Crisp geometric sans-serif letters inspired by PS5 UI typography (`L`, `R`, `S`, `E`, `T`, `A`).
 fn sdf_letter(ch: char, x: f32, y: f32, half_thick: f32) -> f32 {
     match ch {
         'L' => {
-            let v = dist_segment(x, y, -0.52, -0.82, -0.52, 0.82);
-            let h = dist_segment(x, y, -0.52, 0.82, 0.58, 0.82);
+            let v = dist_segment(x, y, -0.48, -0.80, -0.48, 0.80);
+            let h = dist_segment(x, y, -0.48, 0.80, 0.54, 0.80);
             v.min(h) - half_thick
         }
         'R' => {
-            let stem = dist_segment(x, y, -0.55, -0.82, -0.55, 0.82);
-            let top = dist_segment(x, y, -0.55, -0.82, 0.18, -0.82);
-            let mid = dist_segment(x, y, -0.55, 0.02, 0.18, 0.02);
-            let bowl = if x >= 0.15 {
-                let dx = x - 0.15;
-                let dy = y + 0.40;
-                ((dx * dx + dy * dy).sqrt() - 0.42).abs()
+            let stem = dist_segment(x, y, -0.52, -0.80, -0.52, 0.80);
+            let top = dist_segment(x, y, -0.52, -0.80, 0.16, -0.80);
+            let mid = dist_segment(x, y, -0.52, 0.02, 0.16, 0.02);
+            let bowl = if x >= 0.14 {
+                let dx = x - 0.14;
+                let dy = y + 0.39;
+                ((dx * dx + dy * dy).sqrt() - 0.41).abs()
             } else {
                 10.0
             };
-            let leg = dist_segment(x, y, 0.05, 0.02, 0.58, 0.82);
+            let leg = dist_segment(x, y, 0.06, 0.02, 0.56, 0.80);
             stem.min(top).min(mid).min(bowl).min(leg) - half_thick
         }
         'S' => {
-            let top = dist_segment(x, y, -0.45, -0.80, 0.52, -0.80);
-            let ul = dist_segment(x, y, -0.52, -0.80, -0.52, -0.02);
-            let mid = dist_segment(x, y, -0.52, -0.02, 0.52, 0.02);
-            let lr = dist_segment(x, y, 0.52, 0.02, 0.52, 0.80);
-            let bot = dist_segment(x, y, -0.52, 0.80, 0.45, 0.80);
+            let top = dist_segment(x, y, -0.44, -0.78, 0.48, -0.78);
+            let ul = dist_segment(x, y, -0.48, -0.78, -0.48, -0.02);
+            let mid = dist_segment(x, y, -0.48, -0.02, 0.48, 0.02);
+            let lr = dist_segment(x, y, 0.48, 0.02, 0.48, 0.78);
+            let bot = dist_segment(x, y, -0.48, 0.78, 0.44, 0.78);
             top.min(ul).min(mid).min(lr).min(bot) - half_thick
         }
         'E' => {
-            let v = dist_segment(x, y, -0.52, -0.80, -0.52, 0.80);
-            let t = dist_segment(x, y, -0.52, -0.80, 0.52, -0.80);
-            let m = dist_segment(x, y, -0.52, 0.0, 0.36, 0.0);
-            let b = dist_segment(x, y, -0.52, 0.80, 0.52, 0.80);
+            let v = dist_segment(x, y, -0.48, -0.78, -0.48, 0.78);
+            let t = dist_segment(x, y, -0.48, -0.78, 0.48, -0.78);
+            let m = dist_segment(x, y, -0.48, 0.0, 0.34, 0.0);
+            let b = dist_segment(x, y, -0.48, 0.78, 0.48, 0.78);
             v.min(t).min(m).min(b) - half_thick
         }
         'T' => {
-            let t = dist_segment(x, y, -0.60, -0.80, 0.60, -0.80);
-            let v = dist_segment(x, y, 0.0, -0.80, 0.0, 0.80);
+            let t = dist_segment(x, y, -0.56, -0.78, 0.56, -0.78);
+            let v = dist_segment(x, y, 0.0, -0.78, 0.0, 0.78);
             t.min(v) - half_thick
         }
         'A' => {
-            let l = dist_segment(x, y, 0.0, -0.82, -0.58, 0.82);
-            let r = dist_segment(x, y, 0.0, -0.82, 0.58, 0.82);
-            let b = dist_segment(x, y, -0.34, 0.22, 0.34, 0.22);
+            let l = dist_segment(x, y, 0.0, -0.80, -0.54, 0.80);
+            let r = dist_segment(x, y, 0.0, -0.80, 0.54, 0.80);
+            let b = dist_segment(x, y, -0.32, 0.24, 0.32, 0.24);
             l.min(r).min(b) - half_thick
         }
         _ => 10.0,
@@ -295,39 +290,53 @@ fn sdf_word(word: &str, x: f32, y: f32, scale_x: f32, scale_y: f32, half_thick: 
     best
 }
 
-fn sdf_dpad(x: f32, y: f32) -> (f32, f32, f32) {
-    // High-contrast PSP 4-wedge crystal D-Pad with crisp separation for 480x272
-    let wedge_up = |px: f32, py: f32| -> f32 {
-        let cy = py + 0.54;
-        let width = (0.27 - (cy + 0.28).max(0.0) * 0.30).clamp(0.10, 0.28);
-        sdf_rounded_box(px, cy, width, 0.28, 0.07)
-    };
-    let d_up = wedge_up(x, y);
-    let d_dn = wedge_up(x, -y);
-    let d_lt = wedge_up(y, x);
-    let d_rt = wedge_up(y, -x);
-    let wedges = d_up.min(d_dn).min(d_lt).min(d_rt);
+/// Unified single sculpted classic-meets-PS5 4-way cross D-Pad SDF.
+/// Returns `(cross_body_d, center_dish_d, chevrons_d)` so the D-Pad reads as ONE cohesive
+/// sculpted pad with clean PS5 directional chevron engravings and a concave Twilight center dish.
+fn sdf_unified_dpad(x: f32, y: f32) -> (f32, f32, f32) {
+    // Cohesive classic cross silhouette (vertical + horizontal rounded bars)
+    let v_bar = sdf_rounded_box(x, y, 0.285, 0.84, 0.115);
+    let h_bar = sdf_rounded_box(x, y, 0.84, 0.285, 0.115);
+    let cross_body = v_bar.min(h_bar);
+
+    // Subtle concave circular center pivot dish
     let rad = (x * x + y * y).sqrt();
-    let pivot_disc = rad - 0.17;
-    let pivot_ring = (rad - 0.19).abs() - 0.04;
-    (wedges, pivot_disc, pivot_ring)
+    let center_dish = rad - 0.175;
+
+    // Minimalist PS5 directional chevron ticks etched into each arm
+    let chev_up = dist_segment(x, y, -0.11, -0.52, 0.0, -0.65)
+        .min(dist_segment(x, y, 0.0, -0.65, 0.11, -0.52))
+        - 0.032;
+    let chev_dn = dist_segment(x, y, -0.11, 0.52, 0.0, 0.65)
+        .min(dist_segment(x, y, 0.0, 0.65, 0.11, 0.52))
+        - 0.032;
+    let chev_lt = dist_segment(x, y, -0.52, -0.11, -0.65, 0.0)
+        .min(dist_segment(x, y, -0.65, 0.0, -0.52, 0.11))
+        - 0.032;
+    let chev_rt = dist_segment(x, y, 0.52, -0.11, 0.65, 0.0)
+        .min(dist_segment(x, y, 0.65, 0.0, 0.52, 0.11))
+        - 0.032;
+    let chevrons = chev_up.min(chev_dn).min(chev_lt).min(chev_rt);
+
+    (cross_body, center_dish, chevrons)
 }
 
-// Authentic PlayStation / Sony PSP face-button accent palette (vivid, high-contrast at 480x272)
-const PSP_BLUE: [f32; 3] = [0.36, 0.69, 1.00];  // Cross (✕)
-const PSP_RED: [f32; 3] = [1.00, 0.38, 0.42];   // Circle (○)
-const PSP_PINK: [f32; 3] = [0.97, 0.48, 0.79];  // Square (□)
-const PSP_GREEN: [f32; 3] = [0.24, 0.89, 0.64]; // Triangle (△)
-const PSP_SILVER: [f32; 3] = [0.88, 0.92, 0.98];
+// Refined Twilight Princess × PS5 palette:
+// - Muted twilight-bronze/champagne-gold outer rim (honoring original TP HUD medallions)
+// - Smoked obsidian-graphite matte PS5 button face
+// - Subtle muted PlayStation accent halos behind crisp PS5 alabaster-white symbols
+const TP_GOLD_RIM: [f32; 3] = [0.79, 0.72, 0.54];    // Antique champagne-gold trim
+const PS5_ALABASTER: [f32; 3] = [0.95, 0.96, 0.98];  // Crisp PS5 console symbol white
+const ACCENT_CROSS: [f32; 3] = [0.43, 0.66, 0.87];   // Muted twilight sapphire (✕)
+const ACCENT_CIRCLE: [f32; 3] = [0.82, 0.41, 0.43];  // Muted twilight garnet-crimson (○)
+const ACCENT_SQUARE: [f32; 3] = [0.78, 0.52, 0.70];  // Muted dusk rose-quartz (□)
+const ACCENT_TRIANGLE: [f32; 3] = [0.41, 0.74, 0.60];// Muted forest-jade (△)
+const ACCENT_SILVER: [f32; 3] = [0.78, 0.82, 0.88];  // Brushed DualSense platinum
 
 fn sample_prompt_pixel(kind: PspPromptKind, nx: f32, ny: f32) -> [f32; 4] {
     // nx, ny in [-1, 1]
-    // Clean, bold Sony PSP 480x272 design:
-    // - Crisp dark piano-black circular button dome with high-contrast PlayStation colored ring
-    // - Subtle top acrylic specular sheen (kept restrained so glyphs pop cleanly at small sizes!)
-    // - Thick, unmistakable PlayStation symbols with dark backing halo for instant glance readability
     let rad = (nx * nx + ny * ny).sqrt();
-    let soft = 0.036f32;
+    let soft = 0.034f32;
     let cov = |d: f32| -> f32 { ((soft - d) / (2.0 * soft)).clamp(0.0, 1.0) };
 
     let blend_over = |bg: [f32; 4], fg: [f32; 4]| -> [f32; 4] {
@@ -344,188 +353,221 @@ fn sample_prompt_pixel(kind: PspPromptKind, nx: f32, ny: f32) -> [f32; 4] {
         ]
     };
 
-    let glass_crescent = |gx: f32, gy: f32, rx: f32, ry: f32| -> f32 {
+    // Subtle PS5 matte spherical top-edge sheen (restrained, refined — no plastic bubble)
+    let subtle_top_sheen = |gx: f32, gy: f32, rx: f32, ry: f32| -> f32 {
         let ex = gx / rx;
-        let ey = (gy + ry * 0.45) / (ry * 0.48);
+        let ey = (gy + ry * 0.54) / (ry * 0.40);
         let d = (ex * ex + ey * ey).sqrt() - 1.0;
         let mask = cov(d * rx.min(ry) * 0.5);
-        let fade = (0.35 - gy).clamp(0.0, 1.0);
-        mask * fade * 0.34
+        let fade = (0.15 - gy).clamp(0.0, 1.0);
+        mask * fade * 0.16
     };
 
-    // High-contrast PSP Face Button disc (optional glyph_d < 1.0 draws the symbol inside)
-    let draw_circle_body = |accent: [f32; 3], glyph_d: f32| -> [f32; 4] {
-        let drop_shadow = cov(((nx * nx + (ny - 0.05) * (ny - 0.05)).sqrt()) - 0.94) * 0.55;
+    // Twilight-meets-PS5 circular button medallion (optional crisp PS5 glyph inside)
+    let draw_hybrid_disc = |accent: [f32; 3], glyph_d: f32| -> [f32; 4] {
+        let drop_shadow = cov(((nx * nx + (ny - 0.055) * (ny - 0.055)).sqrt()) - 0.94) * 0.58;
         let outer = cov(rad - 0.90);
-        let dark_border = cov((rad - 0.87).abs() - 0.04);
-        let accent_rim = cov((rad - 0.79).abs() - 0.068);
-        let sheen = glass_crescent(nx, ny, 0.66, 0.66) * cov(rad - 0.72);
-        let glyph_halo = cov(glyph_d - 0.08) * 0.55;
-        let glyph_core = cov(glyph_d);
-        let glyph_hot = cov(glyph_d + 0.052) * 0.45;
+        let dark_edge = cov((rad - 0.89).abs() - 0.032);
+        let gold_hairline = cov((rad - 0.835).abs() - 0.036);
+        let inner_accent = cov((rad - 0.765).abs() - 0.030);
+        let sheen = subtle_top_sheen(nx, ny, 0.70, 0.70) * cov(rad - 0.74);
 
         let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
-        let radial = (1.0 - (rad / 0.82)).clamp(0.0, 1.0) * 0.14;
+        let center_glow = (1.0 - (rad / 0.78)).clamp(0.0, 1.0).powi(2) * 0.16;
+
         let mut c = [0.0, 0.0, 0.0, drop_shadow];
-        // Deep glossy PSP piano-black disc
+        // Matte smoked obsidian-charcoal DualSense face with whisper of twilight color depth
         let body = [
-            0.05 + 0.07 * top_t + accent[0] * radial,
-            0.06 + 0.07 * top_t + accent[1] * radial,
-            0.09 + 0.09 * top_t + accent[2] * radial,
-            outer * 0.98,
+            0.075 + 0.065 * top_t + accent[0] * center_glow,
+            0.085 + 0.068 * top_t + accent[1] * center_glow,
+            0.110 + 0.080 * top_t + accent[2] * center_glow,
+            outer * 0.97,
         ];
         c = blend_over(c, body);
-        c = blend_over(c, [0.02, 0.02, 0.04, dark_border * 0.92]);
-        // Bright PlayStation accent rim (instant color recognition at 480x272!)
+        c = blend_over(c, [0.02, 0.02, 0.03, dark_edge * 0.92]);
+        // Refined antique champagne-gold outer ring (Twilight Princess craft)
+        let rim_lit = 0.76 + 0.24 * top_t;
         c = blend_over(
             c,
             [
-                (accent[0] * 0.82 + 0.18 * top_t).min(1.0),
-                (accent[1] * 0.82 + 0.18 * top_t).min(1.0),
-                (accent[2] * 0.82 + 0.18 * top_t).min(1.0),
-                accent_rim * 0.98,
+                (TP_GOLD_RIM[0] * rim_lit).min(1.0),
+                (TP_GOLD_RIM[1] * rim_lit).min(1.0),
+                (TP_GOLD_RIM[2] * rim_lit).min(1.0),
+                gold_hairline * 0.92,
             ],
         );
-        c = blend_over(c, [0.95, 0.98, 1.0, sheen]);
+        // Subtle muted PlayStation accent inner hairline
+        c = blend_over(c, [accent[0], accent[1], accent[2], inner_accent * 0.80]);
+        c = blend_over(c, [0.95, 0.97, 1.0, sheen]);
+
         if glyph_d < 5.0 {
-            c = blend_over(c, [0.0, 0.0, 0.0, glyph_halo]);
-            c = blend_over(c, [accent[0], accent[1], accent[2], glyph_core]);
-            c = blend_over(c, [1.0, 1.0, 1.0, glyph_hot]);
+            // Subtle dark recess behind glyph + soft colored edge + crisp PS5 alabaster core
+            let shadow_g = cov(glyph_d - 0.055) * 0.50;
+            let tinted_edge = cov(glyph_d - 0.018) * 0.78;
+            let crisp_core = cov(glyph_d + 0.012);
+            c = blend_over(c, [0.02, 0.02, 0.04, shadow_g]);
+            c = blend_over(c, [accent[0], accent[1], accent[2], tinted_edge]);
+            c = blend_over(c, [PS5_ALABASTER[0], PS5_ALABASTER[1], PS5_ALABASTER[2], crisp_core]);
         }
         c
     };
 
-    // High-contrast PSP Shoulder Trigger / START / SELECT Pill
-    let draw_pill_body = |hx: f32, hy: f32, radius: f32, text_d: f32, accent: [f32; 3], is_trigger: bool| -> [f32; 4] {
-        let d_pill = sdf_rounded_box(nx, ny, hx, hy, radius);
-        let d_shadow = sdf_rounded_box(nx, ny - 0.05, hx + 0.02, hy + 0.02, radius);
+    // Twilight-meets-PS5 shoulder trigger / START / SELECT pill
+    let draw_hybrid_pill = |hx: f32, hy: f32, radius: f32, text_d: f32, is_trigger: bool| -> [f32; 4] {
+        // Subtle PS5 curved-top shoulder silhouette for L/R
+        let arch_y = if is_trigger { ny + 0.06 * (nx * nx) } else { ny };
+        let d_pill = sdf_rounded_box(nx, arch_y, hx, hy, radius);
+        let d_shadow = sdf_rounded_box(nx, arch_y - 0.05, hx + 0.02, hy + 0.02, radius);
         let outer = cov(d_pill);
-        let bezel = cov(d_pill.abs() - 0.062);
-        let sheen = glass_crescent(nx, ny, hx * 0.84, hy * 0.88) * outer;
-        let glyph_halo = cov(text_d - 0.05) * 0.55;
-        let glyph = cov(text_d);
+        let dark_edge = cov((d_pill + 0.01).abs() - 0.028);
+        let bezel = cov((d_pill + 0.055).abs() - 0.036);
+        let sheen = subtle_top_sheen(nx, arch_y, hx * 0.85, hy * 0.85) * outer;
 
-        let mut c = [0.0, 0.0, 0.0, cov(d_shadow) * 0.52];
         let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
+        let mut c = [0.0, 0.0, 0.0, cov(d_shadow) * 0.52];
         let body = if is_trigger {
-            [0.14 + 0.18 * top_t, 0.16 + 0.19 * top_t, 0.22 + 0.22 * top_t, outer * 0.97]
+            [0.10 + 0.10 * top_t, 0.115 + 0.105 * top_t, 0.15 + 0.12 * top_t, outer * 0.96]
         } else {
-            [0.06 + 0.09 * top_t, 0.07 + 0.09 * top_t, 0.11 + 0.12 * top_t, outer * 0.98]
+            [0.075 + 0.07 * top_t, 0.085 + 0.075 * top_t, 0.115 + 0.09 * top_t, outer * 0.97]
         };
         c = blend_over(c, body);
-        let rim = if is_trigger {
-            [0.84, 0.89, 0.96, bezel * 0.98]
+        c = blend_over(c, [0.02, 0.02, 0.03, dark_edge * 0.90]);
+        let rim_col = if is_trigger {
+            [0.78 + 0.14 * top_t, 0.80 + 0.12 * top_t, 0.85 + 0.10 * top_t]
         } else {
-            [0.84, 0.74, 0.44, bezel * 0.98] // Subtle Twilight Gold trim on START/SEL
+            [
+                (TP_GOLD_RIM[0] * (0.80 + 0.20 * top_t)).min(1.0),
+                (TP_GOLD_RIM[1] * (0.80 + 0.20 * top_t)).min(1.0),
+                (TP_GOLD_RIM[2] * (0.80 + 0.20 * top_t)).min(1.0),
+            ]
         };
-        c = blend_over(c, rim);
-        c = blend_over(c, [0.95, 0.98, 1.0, sheen]);
+        c = blend_over(c, [rim_col[0], rim_col[1], rim_col[2], bezel * 0.94]);
+        c = blend_over(c, [0.95, 0.97, 1.0, sheen]);
+
         if text_d < 5.0 {
-            c = blend_over(c, [0.0, 0.0, 0.0, glyph_halo]);
-            c = blend_over(c, [accent[0], accent[1], accent[2], glyph]);
+            c = blend_over(c, [0.02, 0.02, 0.04, cov(text_d - 0.04) * 0.55]);
+            c = blend_over(c, [PS5_ALABASTER[0], PS5_ALABASTER[1], PS5_ALABASTER[2], cov(text_d)]);
         }
         c
     };
 
-    // Crisp bold glyph overlay with subtle dark outline so it stays razor-sharp at 480x272
-    let draw_glyph_overlay = |d: f32, rgb: [f32; 3]| -> [f32; 4] {
-        let halo = cov(d - 0.07) * 0.72;
-        let core = cov(d);
-        let hot = cov(d + 0.045) * 0.55;
-        let mut c = [0.02, 0.03, 0.06, halo];
-        c = blend_over(c, [rgb[0], rgb[1], rgb[2], core]);
-        blend_over(c, [1.0, 1.0, 1.0, hot])
+    // Standalone PS5 alabaster glyph overlay (drawn over HUD medallions by .blo layouts)
+    let draw_hybrid_glyph = |d: f32, accent: [f32; 3]| -> [f32; 4] {
+        let shadow = cov(d - 0.065) * 0.62;
+        let edge = cov(d - 0.016) * 0.82;
+        let core = cov(d + 0.014);
+        let mut c = [0.02, 0.02, 0.04, shadow];
+        c = blend_over(c, [accent[0], accent[1], accent[2], edge]);
+        blend_over(c, [PS5_ALABASTER[0], PS5_ALABASTER[1], PS5_ALABASTER[2], core])
     };
 
     match kind {
-        PspPromptKind::CrossGlyph => draw_glyph_overlay(sdf_cross_glyph(nx, ny, 0.54, 0.145), PSP_BLUE),
-        PspPromptKind::CircleGlyph => draw_glyph_overlay(sdf_circle_glyph(nx, ny, 0.52, 0.14), PSP_RED),
-        PspPromptKind::SquareGlyph => draw_glyph_overlay(sdf_square_glyph(nx, ny, 0.48, 0.14), PSP_PINK),
-        PspPromptKind::TriangleGlyph => draw_glyph_overlay(sdf_triangle_glyph(nx, ny, 0.54, 0.135), PSP_GREEN),
+        PspPromptKind::CrossGlyph => draw_hybrid_glyph(sdf_cross_glyph(nx, ny, 0.48, 0.105), ACCENT_CROSS),
+        PspPromptKind::CircleGlyph => draw_hybrid_glyph(sdf_circle_glyph(nx, ny, 0.47, 0.100), ACCENT_CIRCLE),
+        PspPromptKind::SquareGlyph => draw_hybrid_glyph(sdf_square_glyph(nx, ny, 0.43, 0.100), ACCENT_SQUARE),
+        PspPromptKind::TriangleGlyph => draw_hybrid_glyph(sdf_triangle_glyph(nx, ny, 0.49, 0.098), ACCENT_TRIANGLE),
         PspPromptKind::LTriggerGlyph => {
-            draw_glyph_overlay(sdf_letter('L', nx / 0.64, ny / 0.64, 0.24) * 0.64, [1.0, 1.0, 1.0])
+            draw_hybrid_glyph(sdf_letter('L', nx / 0.60, ny / 0.60, 0.20) * 0.60, ACCENT_SILVER)
         }
         PspPromptKind::RTriggerGlyph => {
-            draw_glyph_overlay(sdf_letter('R', nx / 0.64, ny / 0.64, 0.24) * 0.64, [1.0, 1.0, 1.0])
+            draw_hybrid_glyph(sdf_letter('R', nx / 0.60, ny / 0.60, 0.20) * 0.60, ACCENT_SILVER)
         }
         PspPromptKind::SelectGlyph => {
-            draw_glyph_overlay(sdf_word("SEL", nx, ny, 0.80, 0.46, 0.26), [1.0, 0.96, 0.84])
+            draw_hybrid_glyph(sdf_word("SEL", nx, ny, 0.78, 0.42, 0.23), TP_GOLD_RIM)
         }
         PspPromptKind::StartGlyph => {
-            draw_glyph_overlay(sdf_word("START", nx, ny, 0.84, 0.34, 0.28), [1.0, 0.97, 0.88])
+            draw_hybrid_glyph(sdf_word("START", nx, ny, 0.82, 0.32, 0.24), TP_GOLD_RIM)
         }
-        PspPromptKind::CrossBase => draw_circle_body(PSP_BLUE, 10.0),
-        PspPromptKind::CircleBase => draw_circle_body(PSP_RED, 10.0),
-        PspPromptKind::SquareBase => draw_circle_body(PSP_PINK, 10.0),
-        PspPromptKind::TriangleBase => draw_circle_body(PSP_GREEN, 10.0),
-        PspPromptKind::RoundFaceBase => draw_circle_body(PSP_SILVER, 10.0),
-        PspPromptKind::ShoulderPillBase => draw_pill_body(0.90, 0.58, 0.28, 10.0, [1.0, 1.0, 1.0], true),
-        PspPromptKind::SelectBase => draw_pill_body(0.92, 0.46, 0.42, 10.0, [1.0, 1.0, 1.0], false),
+        PspPromptKind::CrossBase => draw_hybrid_disc(ACCENT_CROSS, 10.0),
+        PspPromptKind::CircleBase => draw_hybrid_disc(ACCENT_CIRCLE, 10.0),
+        PspPromptKind::SquareBase => draw_hybrid_disc(ACCENT_SQUARE, 10.0),
+        PspPromptKind::TriangleBase => draw_hybrid_disc(ACCENT_TRIANGLE, 10.0),
+        PspPromptKind::RoundFaceBase => draw_hybrid_disc(ACCENT_SILVER, 10.0),
+        PspPromptKind::ShoulderPillBase => draw_hybrid_pill(0.88, 0.54, 0.26, 10.0, true),
+        PspPromptKind::SelectBase => draw_hybrid_pill(0.90, 0.44, 0.40, 10.0, false),
         PspPromptKind::CrossBadge => {
-            draw_circle_body(PSP_BLUE, sdf_cross_glyph(nx, ny, 0.43, 0.12))
+            draw_hybrid_disc(ACCENT_CROSS, sdf_cross_glyph(nx, ny, 0.39, 0.088))
         }
         PspPromptKind::CircleBadge => {
-            draw_circle_body(PSP_RED, sdf_circle_glyph(nx, ny, 0.43, 0.115))
+            draw_hybrid_disc(ACCENT_CIRCLE, sdf_circle_glyph(nx, ny, 0.39, 0.084))
         }
         PspPromptKind::SquareBadge => {
-            draw_circle_body(PSP_PINK, sdf_square_glyph(nx, ny, 0.39, 0.115))
+            draw_hybrid_disc(ACCENT_SQUARE, sdf_square_glyph(nx, ny, 0.35, 0.084))
         }
         PspPromptKind::TriangleBadge => {
-            draw_circle_body(PSP_GREEN, sdf_triangle_glyph(nx, ny, 0.43, 0.11))
+            draw_hybrid_disc(ACCENT_TRIANGLE, sdf_triangle_glyph(nx, ny, 0.40, 0.082))
         }
         PspPromptKind::LTriggerBadge => {
-            let d = sdf_letter('L', nx / 0.35, ny / 0.34, 0.28) * 0.34;
-            draw_pill_body(0.90, 0.60, 0.28, d, [1.0, 1.0, 1.0], true)
+            let d = sdf_letter('L', nx / 0.32, ny / 0.31, 0.23) * 0.31;
+            draw_hybrid_pill(0.88, 0.56, 0.26, d, true)
         }
         PspPromptKind::RTriggerBadge => {
-            let d = sdf_letter('R', nx / 0.35, ny / 0.34, 0.28) * 0.34;
-            draw_pill_body(0.90, 0.60, 0.28, d, [1.0, 1.0, 1.0], true)
+            let d = sdf_letter('R', nx / 0.32, ny / 0.31, 0.23) * 0.31;
+            draw_hybrid_pill(0.88, 0.56, 0.26, d, true)
         }
         PspPromptKind::SelectBadge => {
-            let d = sdf_word("SEL", nx, ny, 0.66, 0.28, 0.28);
-            draw_pill_body(0.92, 0.48, 0.42, d, [1.0, 0.96, 0.85], false)
+            let d = sdf_word("SEL", nx, ny, 0.64, 0.26, 0.24);
+            draw_hybrid_pill(0.90, 0.46, 0.40, d, false)
         }
         PspPromptKind::StartBadge => {
-            let d = sdf_word("START", nx, ny, 0.78, 0.26, 0.29);
-            draw_pill_body(0.93, 0.48, 0.42, d, [1.0, 0.97, 0.88], false)
+            let d = sdf_word("START", nx, ny, 0.76, 0.24, 0.25);
+            draw_hybrid_pill(0.92, 0.46, 0.40, d, false)
         }
         PspPromptKind::DPadBadge => {
-            let (wedges_d, pivot_d, pivot_ring_d) = sdf_dpad(nx, ny);
-            let outer = cov(wedges_d);
-            let rim = cov(wedges_d.abs() - 0.06);
-            let pivot = cov(pivot_d);
-            let pivot_rim = cov(pivot_ring_d);
+            let (cross_d, dish_d, chev_d) = sdf_unified_dpad(nx, ny);
+            let (shadow_d, _, _) = sdf_unified_dpad(nx, ny - 0.05);
+            let outer = cov(cross_d);
+            let dark_edge = cov((cross_d + 0.01).abs() - 0.025);
+            let bevel = cov((cross_d + 0.05).abs() - 0.036);
+            let dish = cov(dish_d);
+            let dish_rim = cov(dish_d.abs() - 0.026);
+            let chev = cov(chev_d) * outer;
             let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
-            let mut c = [0.0, 0.0, 0.0, cov(wedges_d - 0.05) * 0.48];
-            c = blend_over(c, [0.10 + 0.14 * top_t, 0.12 + 0.15 * top_t, 0.17 + 0.18 * top_t, outer * 0.98]);
-            c = blend_over(c, [0.86, 0.91, 0.98, rim * 0.96]);
-            c = blend_over(c, [0.14, 0.12, 0.09, pivot * 0.96]);
-            blend_over(c, [0.92, 0.80, 0.44, pivot_rim * 0.98])
+
+            let mut c = [0.0, 0.0, 0.0, cov(shadow_d) * 0.55];
+            // Single cohesive dark obsidian-graphite cross body (classic TP form × PS5 finish)
+            c = blend_over(
+                c,
+                [0.09 + 0.11 * top_t, 0.10 + 0.115 * top_t, 0.135 + 0.13 * top_t, outer * 0.98],
+            );
+            c = blend_over(c, [0.02, 0.02, 0.03, dark_edge * 0.92]);
+            // Refined champagne-silver outer bevel rim
+            c = blend_over(
+                c,
+                [0.75 + 0.14 * top_t, 0.74 + 0.12 * top_t, 0.68 + 0.10 * top_t, bevel * 0.92],
+            );
+            // Concave circular center pivot dish with delicate warm-gold ring
+            c = blend_over(c, [0.05, 0.055, 0.075, dish * 0.92]);
+            c = blend_over(c, [TP_GOLD_RIM[0], TP_GOLD_RIM[1], TP_GOLD_RIM[2], dish_rim * 0.78]);
+            // Crisp PS5-style engraved directional chevrons on all 4 arms
+            blend_over(c, [0.88, 0.90, 0.94, chev * 0.88])
         }
         PspPromptKind::AnalogNubBadge => {
             let outer = cov(rad - 0.88);
-            let rim = cov((rad - 0.82).abs() - 0.06);
-            let inner = cov((rad - 0.58).abs() - 0.04);
+            let dark_edge = cov((rad - 0.87).abs() - 0.03);
+            let rim = cov((rad - 0.81).abs() - 0.042);
+            let inner = cov((rad - 0.54).abs() - 0.032);
             let mut dot = 0.0f32;
             for k in 0..8 {
                 let ang = (k as f32) * core::f32::consts::TAU / 8.0;
-                let dx = nx - 0.34 * ang.cos();
-                let dy = ny - 0.34 * ang.sin();
-                dot = dot.max(cov((dx * dx + dy * dy).sqrt() - 0.08));
+                let dx = nx - 0.30 * ang.cos();
+                let dy = ny - 0.30 * ang.sin();
+                dot = dot.max(cov((dx * dx + dy * dy).sqrt() - 0.055));
             }
-            let dots = dot.max(cov(rad - 0.095));
+            let dots = dot.max(cov(rad - 0.07));
             let top_t = (0.5 - ny * 0.5).clamp(0.0, 1.0);
-            let mut c = [0.0, 0.0, 0.0, cov(rad - 0.93) * 0.48];
-            c = blend_over(c, [0.08 + 0.10 * top_t, 0.09 + 0.11 * top_t, 0.13 + 0.13 * top_t, outer * 0.98]);
-            c = blend_over(c, [0.88, 0.78, 0.46, rim * 0.98]);
-            c = blend_over(c, [0.82, 0.88, 0.96, inner * 0.75]);
-            blend_over(c, [0.96, 0.94, 0.86, dots * 0.98])
+            let mut c = [0.0, 0.0, 0.0, cov(rad - 0.93) * 0.52];
+            c = blend_over(c, [0.08 + 0.09 * top_t, 0.09 + 0.095 * top_t, 0.12 + 0.11 * top_t, outer * 0.98]);
+            c = blend_over(c, [0.02, 0.02, 0.03, dark_edge * 0.90]);
+            c = blend_over(c, [TP_GOLD_RIM[0], TP_GOLD_RIM[1], TP_GOLD_RIM[2], rim * 0.92]);
+            c = blend_over(c, [0.76, 0.80, 0.86, inner * 0.65]);
+            blend_over(c, [PS5_ALABASTER[0], PS5_ALABASTER[1], PS5_ALABASTER[2], dots * 0.85])
         }
     }
 }
 
-/// Parse a GameCube `.bti` button prompt and, if recognized, synthesize its replacement Sony PSP
-/// prompt texture keyed under the ORIGINAL GameCube `.bti`'s exact `gx_hash`.
+/// Parse a GameCube `.bti` button prompt and, if recognized, synthesize its replacement
+/// Twilight-meets-PS5 PSP prompt texture keyed under the ORIGINAL GameCube `.bti`'s exact `gx_hash`.
 pub fn maybe_replace_button_bti(
     file_name: &str,
     bti: &[u8],
@@ -548,7 +590,6 @@ pub fn maybe_replace_button_bti(
         return None;
     }
     let tex_slice = &bti[img_off..bti.len().min(img_off + tex_sz)];
-    // Crucial: keep the EXACT original GameCube texture hash so runtime TPTX lookup matches 100%!
     let gx_hash = compute_gx_tex_hash(tex_slice, orig_w, orig_h, fmt);
 
     let pw = clamp_prompt_pow2(orig_w, max_dim);
@@ -641,7 +682,7 @@ mod tests {
             Some(PspPromptKind::StartBadge)
         );
         assert_eq!(
-            match_bti_prompt("font_09.bti"),
+            match_bti_prompt("cross_key_00.bti"),
             Some(PspPromptKind::DPadBadge)
         );
         assert_eq!(

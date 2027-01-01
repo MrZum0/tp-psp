@@ -62,7 +62,7 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 7, 6);
+PSP_MODULE_INFO("TP_PSP", 0, 7, 7);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
@@ -74,6 +74,7 @@ bool tp_psp_dvd_is_ready(void);
 void tp_psp_log_flush(void);
 void tp_psp_savedata_bind_main_thread(void);
 void tp_psp_gx_begin_frame(void);
+void tp_psp_gx_submit_async(void);
 void tp_psp_gx_finish_draw(void);
 void tp_psp_gx_present_frame(void);
 void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
@@ -176,6 +177,10 @@ extern "C" const char* tp_dusklight_stage_name(void) {
     return (s && s[0]) ? s : "BOOT/LOGO";
 }
 
+extern "C" bool tp_psp_is_dvd_busy(void) {
+    return mDoDvdThd::l_param.getFirstCommand() != nullptr;
+}
+
 void psp_terminate_handler() {
     const char* what = "(no active exception / direct std::terminate)";
     if (auto eptr = std::current_exception()) {
@@ -248,7 +253,7 @@ int main(int argc, char* argv[]) {
                   "VFPU=%s | COPYDATE=%s | Booting Twilight Princess Engine...",
                   vfpuOk ? "OK" : "ERR", mDoMain::COPYDATE_STRING);
     tp_psp_hud_show_boot_banner(banner);
-    sceKernelDelayThread(450000);
+    sceKernelDelayThread(50000);
 
     // Initialize Sony PSP Hardware GE/GU + TPTX texture cache
     GXInit(nullptr, 0);
@@ -319,6 +324,8 @@ int main(int argc, char* argv[]) {
 
         mDoCPd_c::read();
         fapGm_Execute();
+        // Submit the batched GU_SEND list now so PSP GE rasterizes in parallel with audio!
+        tp_psp_gx_submit_async();
         mDoAud_Execute();
 
         dusk::game_clock::commit_sim_tick();
@@ -332,7 +339,6 @@ int main(int argc, char* argv[]) {
             OSReport("[LOOP] frame=%u stage=%s audioInit=%d\n",
                      loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0);
             log_psp_heap_stats(lastStage);
-            tp_psp_log_flush();
         } else if (perfWindowFrames >= 150u) {
             const uint64_t nowUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
             const uint64_t dtUs = (nowUs > perfWindowStartUs) ? (nowUs - perfWindowStartUs) : 1ULL;
