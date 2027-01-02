@@ -155,6 +155,55 @@ void render_one_audio_frame() {
                         ? JASDriver::extMixCallback(DSP_SUBFRAME_SIZE)
                         : nullptr;
 
+                struct MeVoiceCand {
+                    int ch;
+                    bool isOsc;
+                    f32 effPrevL, lTarget, effPrevR, rTarget;
+                    f32 priority;
+                };
+                MeVoiceCand selected[TP_ME_MAX_AUDIO_VOICES];
+                uint32_t selectedCount = 0;
+
+                auto advance_dropped_voice = [&](int ch, bool isOsc, f32 lTarget, f32 rTarget) {
+                    auto& voice = JASDsp::CH_BUF[ch];
+                    auto& aux = ChannelAux[ch];
+                    if (voice.mResetFlag) {
+                        aux.resetCount += 1;
+                        voice.mSamplesLeft = (voice.mEndSample >= voice.mSamplePosition)
+                                                 ? (voice.mEndSample - voice.mSamplePosition)
+                                                 : 0;
+                        aux.hist0 = 0; aux.hist1 = 0; aux.decodeBufCount = 0;
+                        aux.resamplePos = 0.0f; aux.resamplePrev = 0; aux.oscPhase = 0;
+                        aux.prev_lp_out = 0.0f; aux.prev_lp_in = 0.0f;
+                        aux.biq_in1 = 0.0f; aux.biq_in2 = 0.0f; aux.biq_out1 = 0.0f; aux.biq_out2 = 0.0f;
+                        voice.mResetFlag = false;
+                    }
+                    if (!isOsc) {
+                        const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
+                        if (voice.mSamplesLeft <= stepSamples) {
+                            if (voice.mLoopFlag && voice.mEndSample > voice.mLoopStartSample) {
+                                const u32 loopLen = voice.mEndSample - voice.mLoopStartSample;
+                                const u32 over = (stepSamples - voice.mSamplesLeft) % loopLen;
+                                voice.mSamplePosition = voice.mLoopStartSample + over;
+                                voice.mSamplesLeft = loopLen - over;
+                                aux.hist1 = voice.mpPenult;
+                                aux.hist0 = voice.mpLast;
+                            } else {
+                                voice.mSamplesLeft = 0;
+                                voice.mIsFinished = true;
+                            }
+                        } else {
+                            voice.mSamplesLeft -= stepSamples;
+                            voice.mSamplePosition += stepSamples;
+                        }
+                        aux.decodeBufCount = 0;
+                        aux.resamplePrev = 0;
+                        aux.resamplePos = 0.0f;
+                    }
+                    aux.prevVolume[0] = lTarget;
+                    aux.prevVolume[1] = rTarget;
+                };
+
                 for (int ch = 0; ch < DSP_CHANNELS; ++ch) {
                     auto& voice = JASDsp::CH_BUF[ch];
                     auto& aux = ChannelAux[ch];
@@ -186,45 +235,12 @@ void render_one_audio_frame() {
 
                     const f32 effPrevL = (voice.mResetFlag || aux.prevVolume[0] < 0.0f) ? lInit : aux.prevVolume[0];
                     const f32 effPrevR = (voice.mResetFlag || aux.prevVolume[1] < 0.0f) ? rInit : aux.prevVolume[1];
-                    const bool isAudible = (effPrevL + lTarget + effPrevR + rTarget) > 0.0004f;
+                    const f32 loudness = effPrevL + lTarget + effPrevR + rTarget;
+                    const bool isAudible = loudness > 0.0004f;
                     const bool isOsc = (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress);
 
                     if (!isAudible) {
-                        if (voice.mResetFlag) {
-                            aux.resetCount += 1;
-                            voice.mSamplesLeft = (voice.mEndSample >= voice.mSamplePosition)
-                                                     ? (voice.mEndSample - voice.mSamplePosition)
-                                                     : 0;
-                            aux.hist0 = 0; aux.hist1 = 0; aux.decodeBufCount = 0;
-                            aux.resamplePos = 0.0f; aux.resamplePrev = 0; aux.oscPhase = 0;
-                            aux.prev_lp_out = 0.0f; aux.prev_lp_in = 0.0f;
-                            aux.biq_in1 = 0.0f; aux.biq_in2 = 0.0f; aux.biq_out1 = 0.0f; aux.biq_out2 = 0.0f;
-                            voice.mResetFlag = false;
-                        }
-                        if (!isOsc) {
-                            const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
-                            if (voice.mSamplesLeft <= stepSamples) {
-                                if (voice.mLoopFlag && voice.mEndSample > voice.mLoopStartSample) {
-                                    const u32 loopLen = voice.mEndSample - voice.mLoopStartSample;
-                                    const u32 over = (stepSamples - voice.mSamplesLeft) % loopLen;
-                                    voice.mSamplePosition = voice.mLoopStartSample + over;
-                                    voice.mSamplesLeft = loopLen - over;
-                                    aux.hist1 = voice.mpPenult;
-                                    aux.hist0 = voice.mpLast;
-                                } else {
-                                    voice.mSamplesLeft = 0;
-                                    voice.mIsFinished = true;
-                                }
-                            } else {
-                                voice.mSamplesLeft -= stepSamples;
-                                voice.mSamplePosition += stepSamples;
-                            }
-                            aux.decodeBufCount = 0;
-                            aux.resamplePrev = 0;
-                            aux.resamplePos = 0.0f;
-                        }
-                        aux.prevVolume[0] = 0.0f;
-                        aux.prevVolume[1] = 0.0f;
+                        advance_dropped_voice(ch, isOsc, 0.0f, 0.0f);
                         continue;
                     }
 
@@ -234,11 +250,36 @@ void render_one_audio_frame() {
                         voice.mIsFinished = true;
                         continue;
                     }
-                    if (activeCount >= TP_ME_MAX_AUDIO_VOICES) {
-                        aux.prevVolume[0] = lTarget;
-                        aux.prevVolume[1] = rTarget;
-                        continue;
+
+                    // Prioritize non-looping one-shot character dialogue/vocalizations/SFX over looping BGM stems!
+                    const f32 priority = loudness + (voice.mLoopFlag ? 0.0f : 2.0f);
+                    const MeVoiceCand cand{ch, isOsc, effPrevL, lTarget, effPrevR, rTarget, priority};
+                    if (selectedCount < TP_ME_MAX_AUDIO_VOICES) {
+                        selected[selectedCount++] = cand;
+                    } else {
+                        uint32_t worstIdx = 0;
+                        f32 worstPrio = selected[0].priority;
+                        for (uint32_t k = 1; k < TP_ME_MAX_AUDIO_VOICES; ++k) {
+                            if (selected[k].priority < worstPrio) {
+                                worstPrio = selected[k].priority;
+                                worstIdx = k;
+                            }
+                        }
+                        if (priority > worstPrio) {
+                            const MeVoiceCand dropped = selected[worstIdx];
+                            advance_dropped_voice(dropped.ch, dropped.isOsc, dropped.lTarget, dropped.rTarget);
+                            selected[worstIdx] = cand;
+                        } else {
+                            advance_dropped_voice(ch, isOsc, lTarget, rTarget);
+                        }
                     }
+                }
+
+                for (uint32_t si = 0; si < selectedCount; ++si) {
+                    const MeVoiceCand& sc = selected[si];
+                    const int ch = sc.ch;
+                    auto& voice = JASDsp::CH_BUF[ch];
+                    auto& aux = ChannelAux[ch];
 
                     TpMeAudioVoice& mv = g_meAudioJob.voices[activeCount++];
                     const bool useMainMem = (voice.mAramBaseAddress != nullptr);
@@ -257,7 +298,7 @@ void render_one_audio_frame() {
                     for (int k = 0; k < 4; ++k) mv.iirCoefs[k] = voice.iir_filter_params[k];
                     mv.loopPenult = voice.mpPenult;
                     mv.loopLast = voice.mpLast;
-                    mv.isOsc = isOsc ? 1u : 0u;
+                    mv.isOsc = sc.isOsc ? 1u : 0u;
                     mv.loopFlag = voice.mLoopFlag ? 1u : 0u;
                     mv.resetFlag = voice.mResetFlag ? 1u : 0u;
                     mv.isFinished = voice.mIsFinished ? 1u : 0u;
@@ -278,10 +319,10 @@ void render_one_audio_frame() {
                     mv.biqIn2 = aux.biq_in2;
                     mv.biqOut1 = aux.biq_out1;
                     mv.biqOut2 = aux.biq_out2;
-                    mv.startGainL = effPrevL;
-                    mv.endGainL = lTarget;
-                    mv.startGainR = effPrevR;
-                    mv.endGainR = rTarget;
+                    mv.startGainL = sc.effPrevL;
+                    mv.endGainL = sc.lTarget;
+                    mv.startGainR = sc.effPrevR;
+                    mv.endGainR = sc.rTarget;
                     if (mv.decodeBufCount > 0) {
                         std::memcpy(mv.decodeBuf, aux.decodeBuf,
                                     static_cast<size_t>(mv.decodeBufCount) * sizeof(int16_t));
@@ -509,11 +550,11 @@ psp_ar_calloc_with_headroom(size_t bytes, size_t headroomBytes) {
 /* --- Dolphin AR / ARQ (Virtual ARAM) --- */
 u32 ARInit(u32* /*stack_index_addr*/, u32 /*num_entries*/) {
     if (!g_arInited) {
-        // Probe calloc() for virtual ARAM while genuinely reserving >= 6.5 MiB headroom on 64 MiB PSP
-        // (for 2.25 MiB RAM texture spillover + 2.25 MiB 4-way static DL cache + TPTX index + DVD/STL),
+        // Probe calloc() for virtual ARAM while genuinely reserving >= 7.5 MiB headroom on 64 MiB PSP
+        // (for 2.75 MiB RAM texture spillover + 3.25 MiB 4-way static DL cache + 768 KiB skinned cache + TPTX/DVD),
         // falling back to 3.5 MiB headroom on 32 MiB PSP-1000.
         const size_t headroomPasses[] = {
-            6 * 1024 * 1024 + 512 * 1024,
+            7 * 1024 * 1024 + 512 * 1024,
             3 * 1024 * 1024 + 512 * 1024,
         };
         const uint32_t candidates[] = {

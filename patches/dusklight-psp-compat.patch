@@ -1924,7 +1924,7 @@ index 67b9ac9..01d1f14 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..0c61d87 100644
+index 92bfb74..10d31da 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -2332,7 +2332,7 @@ index 92bfb74..0c61d87 100644
              // Initialize previous volume to new volume on first render.
              prevVolume = volume.Init;
          }
-@@ -817,8 +957,130 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -817,8 +957,158 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
  
      GenerateEvolvingHarmonic();
  
@@ -2343,13 +2343,49 @@ index 92bfb74..0c61d87 100644
      std::span voices(JASDsp::CH_BUF, DSP_CHANNELS);
  
 +#if defined(TARGET_PSP) || defined(__PSP__)
-+    // Sony PSP fast stereo path:
++    // Sony PSP priority-aware fast stereo path:
 +    // - Uses negative volume sentinel (-1.0f) checked AFTER ResetChannel (zero NaN clicks!)
-+    // - Safely skips settled silent voices (ambient layers / muted BGM stems) before ADPCM decode
-+    //   and clears decodeBufCount so any future fade-in starts cleanly from 0.0f without popping.
-+    // - Caps AUDIBLE voices to 12 on Allegrex fallback (real PSP Media Engine runs full 16!)
-+    int activeRendered = 0;
-+    constexpr int kPspMaxAudibleVoices = 12;
++    // - Safely skips settled silent voices before ADPCM decode
++    // - Supports up to 24 simultaneous audible voices and PRIORITIZES non-looping one-shot voices
++    //   (character dialogue, Link/NPC vocalizations, sword/item SFX) over quiet looping BGM/ambient stems,
++    //   so character audio is NEVER starved on channels 12..63!
++    constexpr int kPspMaxAudibleVoices = 24;
++    struct PspAudibleCand {
++        int idx;
++        f32 lTarget, lInit, rTarget, rInit;
++        f32 priority;
++    };
++    PspAudibleCand cands[DSP_CHANNELS];
++    int candCount = 0;
++
++    auto advance_silent_cursor = [](JASDsp::TChannel& voice, ChannelAuxData& aux) {
++        if (voice.mResetFlag) {
++            ResetChannel(voice, aux);
++        }
++        const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
++        if (voice.mWaveAramAddress != 0 || voice.mAramBaseAddress != nullptr) {
++            if (voice.mSamplesLeft <= stepSamples) {
++                if (voice.mLoopFlag && voice.mEndSample > voice.mLoopStartSample) {
++                    const u32 loopLen = voice.mEndSample - voice.mLoopStartSample;
++                    const u32 over = (stepSamples - voice.mSamplesLeft) % loopLen;
++                    voice.mSamplePosition = voice.mLoopStartSample + over;
++                    voice.mSamplesLeft = loopLen - over;
++                    aux.hist1 = voice.mpPenult;
++                    aux.hist0 = voice.mpLast;
++                } else {
++                    voice.mSamplesLeft = 0;
++                    voice.mIsFinished = true;
++                }
++            } else {
++                voice.mSamplesLeft -= stepSamples;
++                voice.mSamplePosition += stepSamples;
++            }
++            aux.decodeBufCount = 0;
++            aux.resamplePrev = 0;
++            aux.resamplePos = 0.0f;
++        }
++    };
++
 +    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
 +        auto& voice = voices[i];
 +        auto& aux = ChannelAux[i];
@@ -2385,45 +2421,38 @@ index 92bfb74..0c61d87 100644
 +
 +        const f32 effPrevL = (voice.mResetFlag || aux.prevVolume[0] < 0.0f) ? lInit : aux.prevVolume[0];
 +        const f32 effPrevR = (voice.mResetFlag || aux.prevVolume[1] < 0.0f) ? rInit : aux.prevVolume[1];
-+        const bool isAudible = (effPrevL + lTarget + effPrevR + rTarget) > 0.0004f;
-+
-+        if (!isAudible) {
-+            if (voice.mResetFlag) {
-+                ResetChannel(voice, aux);
-+            }
-+            // Advance playback cursor cheaply without ADPCM decode, resample, or biquad
-+            const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
-+            if (voice.mWaveAramAddress != 0 || voice.mAramBaseAddress != nullptr) {
-+                if (voice.mSamplesLeft <= stepSamples) {
-+                    if (voice.mLoopFlag && voice.mEndSample > voice.mLoopStartSample) {
-+                        const u32 loopLen = voice.mEndSample - voice.mLoopStartSample;
-+                        const u32 over = (stepSamples - voice.mSamplesLeft) % loopLen;
-+                        voice.mSamplePosition = voice.mLoopStartSample + over;
-+                        voice.mSamplesLeft = loopLen - over;
-+                        aux.hist1 = voice.mpPenult;
-+                        aux.hist0 = voice.mpLast;
-+                    } else {
-+                        voice.mSamplesLeft = 0;
-+                        voice.mIsFinished = true;
-+                    }
-+                } else {
-+                    voice.mSamplesLeft -= stepSamples;
-+                    voice.mSamplePosition += stepSamples;
-+                }
-+                aux.decodeBufCount = 0;
-+                aux.resamplePrev = 0;
-+                aux.resamplePos = 0.0f;
-+            }
++        const f32 loudness = effPrevL + lTarget + effPrevR + rTarget;
++        if (loudness <= 0.0004f) {
++            advance_silent_cursor(voice, aux);
 +            aux.prevVolume[0] = 0.0f;
 +            aux.prevVolume[1] = 0.0f;
 +            continue;
 +        }
 +
-+        if (activeRendered >= kPspMaxAudibleVoices) {
-+            aux.prevVolume[0] = lTarget;
-+            aux.prevVolume[1] = rTarget;
-+            continue;
++        // Non-looping one-shot voices (character voices, speech, shouts, SFX) get a +2.0 priority boost
++        const f32 prio = loudness + (voice.mLoopFlag ? 0.0f : 2.0f);
++        cands[candCount++] = PspAudibleCand{i, lTarget, lInit, rTarget, rInit, prio};
++    }
++
++    if (candCount > kPspMaxAudibleVoices) {
++        std::partial_sort(cands, cands + kPspMaxAudibleVoices, cands + candCount,
++                          [](const PspAudibleCand& a, const PspAudibleCand& b) {
++                              return a.priority > b.priority;
++                          });
++        for (int k = kPspMaxAudibleVoices; k < candCount; ++k) {
++            auto& voice = voices[cands[k].idx];
++            auto& aux = ChannelAux[cands[k].idx];
++            advance_silent_cursor(voice, aux);
++            aux.prevVolume[0] = cands[k].lTarget;
++            aux.prevVolume[1] = cands[k].rTarget;
 +        }
++        candCount = kPspMaxAudibleVoices;
++    }
++
++    for (int ci = 0; ci < candCount; ++ci) {
++        const auto& c = cands[ci];
++        auto& voice = voices[c.idx];
++        auto& aux = ChannelAux[c.idx];
 +
 +        DspSubframe monoBuf = {};
 +        if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
@@ -2435,18 +2464,17 @@ index 92bfb74..0c61d87 100644
 +            }
 +            RenderChannel(voice, aux, monoBuf);
 +        }
-+        ++activeRendered;
 +
 +        // Read prevVolume AFTER RenderChannel (which may have called ResetChannel -> -1.0f!)
 +        f32& prevL = aux.prevVolume[0];
 +        f32& prevR = aux.prevVolume[1];
-+        if (prevL < 0.0f) prevL = lInit;
-+        if (prevR < 0.0f) prevR = rInit;
++        if (prevL < 0.0f) prevL = c.lInit;
++        if (prevR < 0.0f) prevR = c.rInit;
 +
 +        auto& dstL = subframe.channels[0];
 +        auto& dstR = subframe.channels[1];
-+        const f32 stepL = (lTarget - prevL) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
-+        const f32 stepR = (rTarget - prevR) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
++        const f32 stepL = (c.lTarget - prevL) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
++        const f32 stepR = (c.rTarget - prevR) * (1.0f / static_cast<f32>(DSP_SUBFRAME_SIZE));
 +        f32 gL = prevL;
 +        f32 gR = prevR;
 +        for (int j = 0; j < DSP_SUBFRAME_SIZE; ++j) {
@@ -2456,14 +2484,14 @@ index 92bfb74..0c61d87 100644
 +            gL += stepL;
 +            gR += stepR;
 +        }
-+        prevL = lTarget;
-+        prevR = rTarget;
++        prevL = c.lTarget;
++        prevR = c.rTarget;
 +    }
 +#else
      DspSubframe reverbInputL = {};
      DspSubframe reverbInputR = {};
      bool anyReverbInput = false;
-@@ -847,7 +1109,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -847,7 +1137,10 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
          if (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress) {
              RenderOscChannel(voice, aux, monoBuf);
          } else {
@@ -2475,7 +2503,7 @@ index 92bfb74..0c61d87 100644
              RenderChannel(voice, aux, monoBuf);
          }
  
-@@ -944,6 +1209,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
+@@ -944,6 +1237,7 @@ void dusk::audio::DspRender(OutputSubframe& subframe) {
              subframe.channels[1][j] += r * HrtfGain;
          }
      }
@@ -2597,6 +2625,68 @@ index 812c9ec..4ecc759 100644
  #if DEBUG
      if (!i_heap->check()) {
          // EXPHeap is corrupted %08x
+diff --git a/src/f_pc/f_pc_draw.cpp b/src/f_pc/f_pc_draw.cpp
+index 8c53618..06e8b4f 100644
+--- a/src/f_pc/f_pc_draw.cpp
++++ b/src/f_pc/f_pc_draw.cpp
+@@ -13,14 +13,26 @@
+ #include "dusk/logging.h"
+ #endif
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" bool tp_psp_is_sim_only_tick(void);
++#endif
++
+ int fpcDw_Execute(base_process_class* i_proc) {
+     if (!fpcPause_IsEnable(i_proc, 2)) {
+         layer_class* save_layer;
+         int ret;
+         process_method_func draw_func;
+-    
++
++        const bool isLeaf = fpcBs_Is_JustOfType(g_fpcLf_type, i_proc->subtype) != 0;
++#if defined(TARGET_PSP) || defined(__PSP__)
++        // On 1-in-3 Sim-Only ticks (20 FPS full-speed cadence), run scene node draw hooks
++        // (Ccsp, Bgsp, particles, counters) while skipping all 200+ leaf actor Draw() passes!
++        if (isLeaf && tp_psp_is_sim_only_tick()) {
++            return 1;
++        }
++#endif
+         save_layer = fpcLy_CurrentLayer();
+-        if (fpcBs_Is_JustOfType(g_fpcLf_type, i_proc->subtype)) {
++        if (isLeaf) {
+             draw_func = ((leafdraw_method_class*)i_proc->methods)->draw_method;
+         } else {
+             draw_func = ((nodedraw_method_class*)i_proc->methods)->draw_method;
+diff --git a/src/f_pc/f_pc_manager.cpp b/src/f_pc/f_pc_manager.cpp
+index b9952a2..2494b3c 100644
+--- a/src/f_pc/f_pc_manager.cpp
++++ b/src/f_pc/f_pc_manager.cpp
+@@ -29,6 +29,10 @@
+ #include <tracy/Tracy.hpp>
+ #endif
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" bool tp_psp_is_sim_only_tick(void);
++#endif
++
+ void fpcM_Draw(void* i_proc) {
+     fpcDw_Execute((base_process_class*)i_proc);
+ }
+@@ -108,7 +112,13 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
+                 fpcDw_Handler((fpcDw_HandlerFuncFunc)fpcM_DrawIterater, (fpcDw_HandlerFunc)fpcM_Draw);
+             }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++            if (!tp_psp_is_sim_only_tick()) {
++                dComIfGp_drawSimpleModel();
++            }
++#else
+             IF_DUSK(dComIfGp_drawSimpleModel());
++#endif
+ 
+             if (i_postExecuteFn != NULL) {
+                 i_postExecuteFn();
 diff --git a/src/f_pc/f_pc_profile.cpp b/src/f_pc/f_pc_profile.cpp
 index 34eafc1..cbe3f73 100644
 --- a/src/f_pc/f_pc_profile.cpp

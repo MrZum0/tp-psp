@@ -18,7 +18,7 @@ extern "C" {
 
 #define TP_HWBRIDGE_MAGIC 0x54504D45u /* "TPME" */
 #define TP_ME_SUBFRAME_SAMPLES 80
-#define TP_ME_MAX_AUDIO_VOICES 16
+#define TP_ME_MAX_AUDIO_VOICES 24
 #define TP_ME_DECODE_BUF_SIZE 512
 
 typedef struct TpHwBridgeStartArgs {

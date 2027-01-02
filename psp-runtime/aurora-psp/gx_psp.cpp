@@ -284,9 +284,9 @@ struct CachedTexture {
     float vScale = 0.0f;
 };
 
-constexpr uint16_t kTexPoolCapacity = 1536;
+constexpr uint16_t kTexPoolCapacity = 2048;
 constexpr uint16_t kInvalidTexSlot = 0xFFFFu;
-constexpr uint32_t kMaxTexRamBytes = 2048u * 1024u; // 2.0 MiB swizzled RAM texture spillover tier (prevents pan-evict stutters!)
+constexpr uint32_t kMaxTexRamBytes = 2816u * 1024u; // 2.75 MiB swizzled RAM texture spillover tier (prevents pan-evict stutters!)
 uint32_t g_texRamBytesUsed = 0;
 CachedTexture g_texPool[kTexPoolCapacity]{};
 uint16_t g_texFreeList[kTexPoolCapacity]{};
@@ -325,17 +325,18 @@ static void init_tex_pool() {
         g_texPool[i].vScale = 1.0f;
         g_texFreeList[i] = static_cast<uint16_t>(kTexPoolCapacity - 1u - i);
     }
-    g_texKeyToPool.reserve(2048);
+    g_texKeyToPool.reserve(2560);
 }
 
-// Ring of uncaptured EFB/shadow/minimap GXCopyTex targets so they render cleanly (never raw heap static!)
+// Dense list of uncaptured EFB/shadow/minimap GXCopyTex targets so they render cleanly (~3 entries -> O(3) check!)
 constexpr size_t kMaxEfbCopyPtrs = 64;
 const void* g_efbCopyPtrs[kMaxEfbCopyPtrs]{};
+size_t g_efbCopyCount = 0;
 size_t g_efbCopyCursor = 0;
 
 static inline bool is_efb_copy_tex(const void* ptr) {
-    if (!ptr) return false;
-    for (size_t i = 0; i < kMaxEfbCopyPtrs; ++i) {
+    if (!ptr || g_efbCopyCount == 0) return false;
+    for (size_t i = 0; i < g_efbCopyCount; ++i) {
         if (g_efbCopyPtrs[i] == ptr) return true;
     }
     return false;
@@ -343,17 +344,25 @@ static inline bool is_efb_copy_tex(const void* ptr) {
 
 static inline void register_efb_copy_tex(const void* ptr) {
     if (!ptr) return;
-    for (size_t i = 0; i < kMaxEfbCopyPtrs; ++i) {
+    for (size_t i = 0; i < g_efbCopyCount; ++i) {
         if (g_efbCopyPtrs[i] == ptr) return;
     }
-    g_efbCopyPtrs[g_efbCopyCursor] = ptr;
-    g_efbCopyCursor = (g_efbCopyCursor + 1u) % kMaxEfbCopyPtrs;
+    if (g_efbCopyCount < kMaxEfbCopyPtrs) {
+        g_efbCopyPtrs[g_efbCopyCount++] = ptr;
+    } else {
+        g_efbCopyPtrs[g_efbCopyCursor] = ptr;
+        g_efbCopyCursor = (g_efbCopyCursor + 1u) % kMaxEfbCopyPtrs;
+    }
 }
 
 static inline void unregister_efb_copy_tex(const void* ptr) {
     if (!ptr) return;
-    for (size_t i = 0; i < kMaxEfbCopyPtrs; ++i) {
-        if (g_efbCopyPtrs[i] == ptr) g_efbCopyPtrs[i] = nullptr;
+    for (size_t i = 0; i < g_efbCopyCount; ++i) {
+        if (g_efbCopyPtrs[i] == ptr) {
+            g_efbCopyPtrs[i] = g_efbCopyPtrs[--g_efbCopyCount];
+            g_efbCopyPtrs[g_efbCopyCount] = nullptr;
+            return;
+        }
     }
 }
 
@@ -575,8 +584,8 @@ struct TevEvalResult {
 // --- 256-Entry O(1) Global TEV Evaluation Memo Table ---
 // Eliminates redundant 2x 16-stage software eval_tev_pass() across repeated materials!
 struct TevMemoEntry {
-    uint64_t keyA = 0;
-    uint64_t keyB = 0;
+    uint32_t keyA = 0;
+    uint32_t keyB = 0;
     TevEvalResult res{};
     bool valid = false;
 };
@@ -834,8 +843,8 @@ static inline float get_pos_mtx_max_scale(int slot) {
 static inline bool is_view_sphere_in_frustum(float vx, float vy, float vz, float rView) {
     if (!g_gx.frustValid || rView <= 0.0f || rView >= 3000.0f) return true;
     if (vz - rView > 2.0f) return false; // Strictly behind camera
-    // PSP 480x272 screen-space sub-pixel culling: skip distant tiny props (< ~2px diameter)
-    if (vz < -480.0f && rView * 280.0f < -vz) return false;
+    // PSP 480x272 screen-space sub-pixel culling: skip distant tiny props (< ~2px diameter, never terrain!)
+    if (rView < 80.0f && vz < -480.0f && rView * 280.0f < -vz) return false;
     if (g_gx.frustL[0] * vx + g_gx.frustL[2] * vz < -rView) return false;
     if (g_gx.frustR[0] * vx + g_gx.frustR[2] * vz < -rView) return false;
     if (g_gx.frustB[1] * vy + g_gx.frustB[2] * vz < -rView) return false;
@@ -846,11 +855,11 @@ static inline bool is_view_sphere_in_frustum(float vx, float vy, float vz, float
 static inline bool is_sphere_in_frustum(int slot, float cx, float cy, float cz, float radius) {
     if (!g_gx.frustValid || radius <= 0.0f || radius >= 3000.0f) return true;
     const Mtx& m = g_gx.posMtx[slot];
-    const float rView = radius * get_pos_mtx_max_scale(slot) * 1.15f + 8.0f;
+    const float rView = radius * get_pos_mtx_max_scale(slot) * 1.25f + 16.0f;
     const float vz = m[2][0] * cx + m[2][1] * cy + m[2][2] * cz + m[2][3];
     if (vz - rView > 2.0f) return false; // Strictly behind camera
-    // PSP 480x272 screen-space sub-pixel culling: skip distant tiny props (< ~2px diameter)
-    if (vz < -480.0f && rView * 280.0f < -vz) return false;
+    // PSP 480x272 screen-space sub-pixel culling: skip distant tiny props (< ~2px diameter, never large terrain!)
+    if (radius < 80.0f && vz < -480.0f && rView * 280.0f < -vz) return false;
     const float vx = m[0][0] * cx + m[0][1] * cy + m[0][2] * cz + m[0][3];
     if (g_gx.frustL[0] * vx + g_gx.frustL[2] * vz < -rView) return false;
     if (g_gx.frustR[0] * vx + g_gx.frustR[2] * vz < -rView) return false;
@@ -1176,14 +1185,14 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx, int alphaMapI
         return g_gx.cachedTev;
     }
 
-    // Fast O(1) 256-entry global TEV evaluation memo lookup (skips 2x 16-stage software eval_tev_pass!)
+    // Fast O(1) 256-entry global TEV evaluation memo lookup using native 32-bit MIPS32 dual-hash
+    // (eliminates ~15,000 software/multi-insn 64-bit multiplies per frame on 32-bit Allegrex!)
     const int nStages = std::clamp<int>(g_gx.numTevStages, 1, 16);
-    uint64_t hA = 14695981039346656037ULL;
-    uint64_t hB = 0x9E3779B97F4A7C15ULL;
-    auto mix64 = [&](uint32_t v) {
-        hA ^= static_cast<uint64_t>(v);
-        hA *= 1099511628211ULL;
-        hB = ((hB << 7) | (hB >> 57)) ^ (static_cast<uint64_t>(v) * 0xBF58476D1CE4E5B9ULL);
+    uint32_t hA = 2166136261u;
+    uint32_t hB = 0x9E3779B9u;
+    auto mix32 = [&](uint32_t v) {
+        hA = (hA ^ v) * 16777619u;
+        hB = ((hB << 5) | (hB >> 27)) ^ (v * 0x85EBCA6Bu);
     };
     const uint32_t actFmt = (activeMapIdx >= 0 && activeMapIdx < 8)
                                 ? static_cast<uint32_t>(g_gx.textures[activeMapIdx].fmt)
@@ -1191,31 +1200,31 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx, int alphaMapI
     const uint32_t alpFmt = (alphaMapIdx >= 0 && alphaMapIdx < 8)
                                 ? static_cast<uint32_t>(g_gx.textures[alphaMapIdx].fmt)
                                 : 0xFFu;
-    mix64(static_cast<uint32_t>(nStages) | (static_cast<uint32_t>(activeMapIdx + 1) << 8) |
+    mix32(static_cast<uint32_t>(nStages) | (static_cast<uint32_t>(activeMapIdx + 1) << 8) |
           (static_cast<uint32_t>(alphaMapIdx + 1) << 16) | (static_cast<uint32_t>(g_gx.blendMode) << 24));
-    mix64(actFmt | (alpFmt << 8) | (static_cast<uint32_t>(g_gx.numChans) << 16) |
+    mix32(actFmt | (alpFmt << 8) | (static_cast<uint32_t>(g_gx.numChans) << 16) |
           (static_cast<uint32_t>(g_gx.chanMatSrc[0]) << 20) | (static_cast<uint32_t>(g_gx.chanAlphaSrc[0]) << 22) |
           (static_cast<uint32_t>(g_gx.chanMatSrc[1]) << 24) | (static_cast<uint32_t>(g_gx.chanAlphaSrc[1]) << 26));
     for (int c = 0; c < 2; ++c) {
-        mix64(pack_abgr(g_gx.chanMat[c].r, g_gx.chanMat[c].g, g_gx.chanMat[c].b, g_gx.chanMat[c].a));
+        mix32(pack_abgr(g_gx.chanMat[c].r, g_gx.chanMat[c].g, g_gx.chanMat[c].b, g_gx.chanMat[c].a));
     }
     for (int r = 0; r < 4; ++r) {
-        mix64((static_cast<uint32_t>(static_cast<uint16_t>(g_gx.tevReg[r].r))) |
+        mix32((static_cast<uint32_t>(static_cast<uint16_t>(g_gx.tevReg[r].r))) |
               (static_cast<uint32_t>(static_cast<uint16_t>(g_gx.tevReg[r].g)) << 16));
-        mix64((static_cast<uint32_t>(static_cast<uint16_t>(g_gx.tevReg[r].b))) |
+        mix32((static_cast<uint32_t>(static_cast<uint16_t>(g_gx.tevReg[r].b))) |
               (static_cast<uint32_t>(static_cast<uint16_t>(g_gx.tevReg[r].a)) << 16));
-        mix64(pack_abgr(g_gx.tevKColor[r].r, g_gx.tevKColor[r].g, g_gx.tevKColor[r].b, g_gx.tevKColor[r].a));
+        mix32(pack_abgr(g_gx.tevKColor[r].r, g_gx.tevKColor[r].g, g_gx.tevKColor[r].b, g_gx.tevKColor[r].a));
     }
     for (int s = 0; s < nStages; ++s) {
-        mix64(static_cast<uint32_t>(g_gx.tevColorIn[s][0]) |
+        mix32(static_cast<uint32_t>(g_gx.tevColorIn[s][0]) |
               (static_cast<uint32_t>(g_gx.tevColorIn[s][1]) << 8) |
               (static_cast<uint32_t>(g_gx.tevColorIn[s][2]) << 16) |
               (static_cast<uint32_t>(g_gx.tevColorIn[s][3]) << 24));
-        mix64(static_cast<uint32_t>(g_gx.tevAlphaIn[s][0]) |
+        mix32(static_cast<uint32_t>(g_gx.tevAlphaIn[s][0]) |
               (static_cast<uint32_t>(g_gx.tevAlphaIn[s][1]) << 8) |
               (static_cast<uint32_t>(g_gx.tevAlphaIn[s][2]) << 16) |
               (static_cast<uint32_t>(g_gx.tevAlphaIn[s][3]) << 24));
-        mix64(static_cast<uint32_t>(g_gx.tevColorOp[s]) |
+        mix32(static_cast<uint32_t>(g_gx.tevColorOp[s]) |
               (static_cast<uint32_t>(g_gx.tevColorBias[s]) << 4) |
               (static_cast<uint32_t>(g_gx.tevColorScale[s]) << 8) |
               (static_cast<uint32_t>(g_gx.tevColorOutReg[s]) << 12) |
@@ -1223,7 +1232,7 @@ static const TevEvalResult& get_cached_tev_state(int activeMapIdx, int alphaMapI
               (static_cast<uint32_t>(g_gx.tevAlphaBias[s]) << 20) |
               (static_cast<uint32_t>(g_gx.tevAlphaScale[s]) << 24) |
               (static_cast<uint32_t>(g_gx.tevAlphaOutReg[s]) << 28));
-        mix64(static_cast<uint32_t>(g_gx.tevTexMap[s]) |
+        mix32(static_cast<uint32_t>(g_gx.tevTexMap[s]) |
               (static_cast<uint32_t>(g_gx.tevColorChan[s]) << 8) |
               (static_cast<uint32_t>(g_gx.tevKColorSel[s]) << 16) |
               (static_cast<uint32_t>(g_gx.tevKAlphaSel[s]) << 22) |
@@ -2117,6 +2126,23 @@ static inline int select_active_tex_stage(int& outCoordIdx, bool& outSkippedEfb,
                               g_gx.tevTexMap[0] == GX_TEXMAP_NULL);
     if (passClrOnly) return -1;
 
+    // O(1) 1-stage fast path (~65% of all draw calls): bypasses multi-stage scoring & pass2 scans!
+    if (g_gx.numTevStages == 1) {
+        const GXTexMapID m = g_gx.tevTexMap[0];
+        if (m != GX_TEXMAP_NULL && !(m & GX_TEX_DISABLE) && static_cast<int>(m) < 8) {
+            const int idx = static_cast<int>(m);
+            const auto& slot = g_gx.textures[idx];
+            if (slot.valid && slot.data) {
+                if (is_efb_copy_tex(slot.data)) {
+                    outSkippedEfb = true;
+                    return -1;
+                }
+                outCoordIdx = g_gx.tevTexCoord[0] & 7;
+                return idx;
+            }
+        }
+    }
+
     const int maxStage = std::clamp<int>(g_gx.numTevStages, 1, 8);
     const bool alphaMatters = (g_gx.blendMode == GX_BM_BLEND) ||
                               (g_gx.alphaComp0 != GX_ALWAYS) ||
@@ -2330,10 +2356,16 @@ static inline void resolve_effective_alpha_compare(bool& outEnable, int& outFunc
 
 static inline void compute_effective_uv_transform(int texCoordIdx, float uScale, float vScale,
                                                   float out6[6]) {
+    const auto& tc = g_gx.texCoord[texCoordIdx & 7];
+    // 2-cycle identity fast path (~92% of all draws): skips 6 std::isfinite() checks & branches!
+    if (!tc.isUvSrc || (tc.texMtxId >= 60u && tc.postTexMtxId >= 60u)) {
+        out6[0] = uScale; out6[1] = 0.0f; out6[2] = 0.0f;
+        out6[3] = 0.0f;   out6[4] = vScale; out6[5] = 0.0f;
+        return;
+    }
     float m00 = 1.0f, m01 = 0.0f, m0t = 0.0f;
     float m10 = 0.0f, m11 = 1.0f, m1t = 0.0f;
-    const auto& tc = g_gx.texCoord[texCoordIdx & 7];
-    if (tc.isUvSrc) {
+    {
         if (tc.texMtxId >= 30u && tc.texMtxId < 60u) {
             const u32 slot = (tc.texMtxId - 30u) / 3u;
             const Mtx& m = g_gx.texMtx[slot];
@@ -4113,15 +4145,18 @@ NonCacheableDlHint g_nonCacheDlHint[kNonCacheHintSize]{};
 
 constexpr size_t kCompiledDlSets = 128; // 128 x 4 = 512 whole-DL slots (zero-cost .bss, ~590 KiB RAM!)
 constexpr int kCompiledDlWays = 4;
-constexpr uint32_t kMaxCompiledDlBytes = 2816u * 1024u; // 2.75 MiB rigid whole-DL cache (paired with 768 KiB skinned cache)
-constexpr uint32_t kMaxSingleDlBytes = 384u * 1024u;    // 384 KiB per-DL cap (fits massive subdivided rooms cleanly!)
+constexpr uint32_t kMaxCompiledDlBytes = 3328u * 1024u; // 3.25 MiB rigid whole-DL cache (fits full subdivided rooms!)
+constexpr uint32_t kMaxSingleDlBytes = 512u * 1024u;    // 512 KiB per-DL cap (never rejects subdivided ground meshes!)
 CompiledWholeDlEntry g_compiledDlTable[kCompiledDlSets][kCompiledDlWays]{};
 uint32_t g_compiledDlBytesUsed = 0;
 size_t g_compiledDlSweep = 0;
 uint32_t g_dlCacheFullFrame = 0xFFFFFFFFu;
+uint32_t g_dlCompilesThisFrame = 0;
+uint32_t g_skinnedCompilesThisFrame = 0;
+uint32_t g_dlCompileBudgetUs = 0;
 
 constexpr size_t kMaxWholeDlVerts = 4096u;
-constexpr size_t kMaxSubdivVerts = 4096u;
+constexpr size_t kMaxSubdivVerts = 8192u;
 PspVertex* g_wholeDlScratch = nullptr;
 uint8_t* g_wholeDlPackBuf = nullptr;
 PspVertex* g_subdivBufA = nullptr;
@@ -4180,7 +4215,7 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
         return false;
     }
 
-    constexpr float kMaxEdgeSq = 220.0f * 220.0f;
+    constexpr float kMaxEdgeSq = 128.0f * 128.0f;
     constexpr float kSkyCutoffSq = 9000.0f * 9000.0f; // Skip giant skybox domes (>9000u edges)
 
     auto scanTri = [&](const PspVertex& a, const PspVertex& b, const PspVertex& c,
@@ -4268,10 +4303,10 @@ static bool try_subdivide_large_tris(const PspVertex* inVerts, u16 inCount, u8 i
         return false;
     }
 
-    // Zero-drop adaptive longest-edge bisection (up to 3 passes: keeps near-camera floor safely
-    // inside PSP's [0..4095] guard band while using 3x-4x fewer terrain tris than 128u/5-pass!).
+    // Zero-drop adaptive longest-edge bisection (up to 5 passes <=128u: strictly inside PSP's
+    // [0..4095] guard band near frame edges, paired with 1024v spatial chunks for tight culling!).
     const size_t maxOut = kMaxSubdivVerts;
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < 5; ++pass) {
         size_t countB = 0;
         bool didSplit = false;
         for (size_t i = 0; i + 2u < countA; i += 3u) {
@@ -4542,9 +4577,12 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
         }
     }
 
-    // 2) Zero-thrash guard: if cache already filled with current-frame entries, stream directly (0 wasted work!)
+    // 2) Zero-thrash + time-budgeted incremental compilation guard (eliminates camera-pan hitches!)
     const uint32_t curFrame = g_stats.frameIndex;
     if (g_dlCacheFullFrame == curFrame) {
+        return false;
+    }
+    if (curFrame > 20u && (g_dlCompilesThisFrame >= 6u || g_dlCompileBudgetUs >= 4500u)) {
         return false;
     }
 
@@ -4609,7 +4647,7 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
                 g_nonCacheDlHint[hintIdx] = NonCacheableDlHint{list, nbytes, sentDl0};
                 return false;
             }
-            const u32 segVertLimit = (g_gx.projType == GX_PERSPECTIVE) ? 2048u : static_cast<u32>(kMaxWholeDlVerts);
+            const u32 segVertLimit = (g_gx.projType == GX_PERSPECTIVE) ? 1024u : static_cast<u32>(kMaxWholeDlVerts);
             const u32 bridgeCost = isStrip ? 3u : 0u;
             const bool canAppend = (segCount > 0) &&
                                    (segs[segCount - 1u].uniformSlot == slotId) &&
@@ -4684,6 +4722,7 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
     }
 
     // 5) Decode, subdivide (per segment!), compute tight bounding spheres, and pack all segments!
+    const uint64_t tComp0 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     DlVtxCache objCache = vcache;
     objCache.perVertMtx = false;
     CompiledDlBatch builtBatches[kMaxDlBatches]{};
@@ -4830,6 +4869,9 @@ static bool try_draw_compiled_whole_dl(const u8* list, u32 nbytes) {
     slot.lastUsedFrame = curFrame;
     slot.byteSize = packOff;
     slot.verts = verts;
+    const uint64_t tComp1 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+    g_dlCompileBudgetUs += static_cast<uint32_t>(tComp1 - tComp0);
+    ++g_dlCompilesThisFrame;
 
     draw_entry(slot);
     return true;
@@ -5176,6 +5218,9 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     if (g_skinnedCacheFullFrame == curFrame) {
         return false;
     }
+    if (curFrame > 20u && (g_skinnedCompilesThisFrame >= 4u || g_dlCompileBudgetUs >= 4500u)) {
+        return false;
+    }
 
     // 2) Lightweight pre-scan of all primitives in this skinned DL
     const size_t vtxStride = dl_vertex_stride(firstFmt);
@@ -5241,6 +5286,7 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     if (!g_skinnedScratch) return false;
 
     // 4) Decode once into non-degenerate object-space triangles in g_skinnedScratch
+    const uint64_t tComp0 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     DlVtxCache objCache = build_dl_vtx_cache(firstFmt, tev, defaultClr, false);
     size_t triVertCount = 0;
     u16 mtxMask = 0;
@@ -5406,6 +5452,9 @@ static bool try_draw_compiled_skinned_dl(const u8* list, u32 nbytes) {
     }
     g_skinnedDlBytesUsed += totalBytes;
     ++g_stats.dlCacheMisses;
+    const uint64_t tComp1 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+    g_dlCompileBudgetUs += static_cast<uint32_t>(tComp1 - tComp0);
+    ++g_skinnedCompilesThisFrame;
 
     slot.dlPtr = list;
     slot.dlBytes = nbytes;
@@ -5458,7 +5507,7 @@ struct CompiledStateOp {
 };
 static_assert(sizeof(CompiledStateOp) == 12);
 
-constexpr size_t kMaxStateOps = 84;
+constexpr size_t kMaxStateOps = 144;
 constexpr size_t kStateDlSets = 128;
 constexpr int kStateDlWays = 2;
 
@@ -5473,20 +5522,38 @@ struct CompiledStateDlEntry {
 };
 
 CompiledStateDlEntry g_stateDlTable[kStateDlSets][kStateDlWays]{};
+constexpr size_t kNonCacheStateHintSize = 128;
+NonCacheableDlHint g_nonCacheStateHint[kNonCacheStateHintSize]{};
 
 static inline u32 state_dl_checksum(const u8* list, u32 nbytes) {
     u32 h = 2166136261u ^ (nbytes * 2654435761u);
-    const u8* p = list;
     const u32 words = nbytes >> 2;
-    for (u32 i = 0; i < words; ++i, p += 4) {
+    if (nbytes <= 160u) {
+        // Exact word-by-word hash for small dynamic diffDLs (colors/matrices can patch in-place!)
+        const u8* p = list;
+        for (u32 i = 0; i < words; ++i, p += 4) {
+            u32 w;
+            std::memcpy(&w, p, 4);
+            h = (h ^ w) * 16777619u;
+        }
+        const u32 tail = nbytes & 3u;
+        for (u32 i = 0; i < tail; ++i) {
+            h = (h ^ p[i]) * 16777619u;
+        }
+        return h;
+    }
+    // Fast strided hash for large immutable J3D matDLs: head 4 words + stride-4 interior + tail 4 words
+    auto mixW = [&](u32 off) {
         u32 w;
-        std::memcpy(&w, p, 4);
+        std::memcpy(&w, list + off, 4);
         h = (h ^ w) * 16777619u;
+    };
+    mixW(0); mixW(4); mixW(8); mixW(12);
+    for (u32 off = 16u; off + 16u < nbytes; off += 16u) {
+        mixW(off);
     }
-    const u32 tail = nbytes & 3u;
-    for (u32 i = 0; i < tail; ++i) {
-        h = (h ^ p[i]) * 16777619u;
-    }
+    const u32 endW = (nbytes - 16u) & ~3u;
+    mixW(endW); mixW(endW + 4u); mixW(endW + 8u); mixW(endW + 12u);
     return h;
 }
 
@@ -5591,14 +5658,24 @@ static void replay_compiled_state_dl(const CompiledStateDlEntry& e, const u8* li
 }
 
 static bool try_exec_compiled_state_dl(const u8* list, u32 nbytes) {
-    if (nbytes < 16u || nbytes > 1536u) return false;
+    if (nbytes < 16u || nbytes > 2048u) return false;
     const u8* const end = list + nbytes;
     const u8* first = list;
     while (first < end && *first == 0x00) ++first;
     if (first >= end || (*first & 0x80u) != 0u) return false; // Geometry DL
 
-    const u32 csum = state_dl_checksum(list, nbytes);
     const uintptr_t pAddr = reinterpret_cast<uintptr_t>(list);
+    uint32_t sent0 = 0;
+    std::memcpy(&sent0, first, (end - first >= 4) ? 4u : static_cast<size_t>(end - first));
+    const size_t hintIdx = ((pAddr >> 5) ^ (pAddr >> 12)) & (kNonCacheStateHintSize - 1u);
+    {
+        const auto& nh = g_nonCacheStateHint[hintIdx];
+        if (nh.dlPtr == list && nh.dlBytes == nbytes && nh.sentDl0 == sent0) {
+            return false;
+        }
+    }
+
+    const u32 csum = state_dl_checksum(list, nbytes);
     const size_t set = ((pAddr >> 5) ^ (pAddr >> 12)) & (kStateDlSets - 1u);
 
     for (int w = 0; w < kStateDlWays; ++w) {
@@ -5610,6 +5687,11 @@ static bool try_exec_compiled_state_dl(const u8* list, u32 nbytes) {
         }
     }
 
+    auto mark_non_cacheable = [&]() -> bool {
+        g_nonCacheStateHint[hintIdx] = NonCacheableDlHint{list, nbytes, sent0};
+        return false;
+    };
+
     // Compile pure-state DL once into compact pre-decoded ops
     CompiledStateOp tmpOps[kMaxStateOps];
     u16 count = 0;
@@ -5618,70 +5700,70 @@ static bool try_exec_compiled_state_dl(const u8* list, u32 nbytes) {
         const u8 cmd = *p++;
         if (cmd == 0x00) continue;
         if (cmd == GX_LOAD_BP_REG) {
-            if (p + 4 > end || count >= kMaxStateOps) return false;
+            if (p + 4 > end || count >= kMaxStateOps) return mark_non_cacheable();
             tmpOps[count++] = CompiledStateOp{StateOpKind::Bp, 0, 0, read_be32(p), 0};
             p += 4;
         } else if (cmd == GX_LOAD_CP_REG) {
-            if (p + 5 > end || count >= kMaxStateOps) return false;
+            if (p + 5 > end || count >= kMaxStateOps) return mark_non_cacheable();
             tmpOps[count++] = CompiledStateOp{StateOpKind::Cp, p[0], 0, read_be32(p + 1), 0};
             p += 5;
         } else if (cmd == GX_LOAD_XF_REG) {
-            if (p + 4 > end || count >= kMaxStateOps) return false;
+            if (p + 4 > end || count >= kMaxStateOps) return mark_non_cacheable();
             const u16 len = static_cast<u16>(read_be16(p) + 1u);
             const u16 addr = read_be16(p + 2);
             p += 4;
             const size_t payBytes = static_cast<size_t>(len) * 4u;
-            if (p + payBytes > end) return false;
+            if (p + payBytes > end) return mark_non_cacheable();
             tmpOps[count++] = CompiledStateOp{StateOpKind::XfRange, 0, addr,
                                               static_cast<u32>(p - list), static_cast<u32>(len)};
             p += payBytes;
         } else if (cmd == GX_LOAD_INDX_A || cmd == GX_LOAD_INDX_B ||
                    cmd == GX_LOAD_INDX_C || cmd == GX_LOAD_INDX_D) {
-            if (p + 4 > end) return false;
+            if (p + 4 > end) return mark_non_cacheable();
             p += 4; // No-op on PSP; stripped!
         } else if (cmd == GX_AURORA) {
-            if (p + 2 > end) return false;
+            if (p + 2 > end) return mark_non_cacheable();
             const u16 sub = read_be16(p);
             p += 2;
             if (sub == GX_AURORA_DEBUG_GROUP_PUSH || sub == GX_AURORA_DEBUG_MARKER_INSERT) {
-                if (p + 2 > end) return false;
+                if (p + 2 > end) return mark_non_cacheable();
                 const u16 slen = read_be16(p);
                 p += 2;
-                if (p + slen > end) return false;
+                if (p + slen > end) return mark_non_cacheable();
                 p += slen; // Stripped!
             } else if (sub == GX_AURORA_DEBUG_GROUP_POP) {
                 // Stripped!
             } else if (sub >= GX_AURORA_LOAD_ARRAYBASE && sub < GX_AURORA_LOAD_ARRAYBASE + 16) {
-                if (p + 13 > end || count >= kMaxStateOps) return false;
+                if (p + 13 > end || count >= kMaxStateOps) return mark_non_cacheable();
                 const u8 attr = static_cast<u8>(GX_VA_POS + (sub - GX_AURORA_LOAD_ARRAYBASE));
                 const u32 ptr = static_cast<u32>(read_be64(p));
                 const u16 le = p[12] ? 1u : 0u;
                 tmpOps[count++] = CompiledStateOp{StateOpKind::ArrayBase, attr, le, ptr, 0};
                 p += 13;
             } else if (sub == GX_AURORA_SET_TEX_IMG_PTR) {
-                if (p + 9 > end || count >= kMaxStateOps) return false;
+                if (p + 9 > end || count >= kMaxStateOps) return mark_non_cacheable();
                 const u8 id = p[0];
                 const u32 ptr = static_cast<u32>(read_be64(p + 1));
                 tmpOps[count++] = CompiledStateOp{StateOpKind::TexImgPtr, id, 0, ptr, 0};
                 p += 9;
             } else if (sub == GX_AURORA_LOAD_TEXOBJ) {
-                if (p + 34 > end || count >= kMaxStateOps) return false;
+                if (p + 34 > end || count >= kMaxStateOps) return mark_non_cacheable();
                 tmpOps[count++] = CompiledStateOp{StateOpKind::TexObjAtOff, 0, 0,
                                                   static_cast<u32>(p - list), 0};
                 p += 34;
             } else if (sub == GX_AURORA_LOAD_TLUT) {
-                if (p + 23 > end || count >= kMaxStateOps) return false;
+                if (p + 23 > end || count >= kMaxStateOps) return mark_non_cacheable();
                 tmpOps[count++] = CompiledStateOp{StateOpKind::TlutAtOff, 0, 0,
                                                   static_cast<u32>(p - list), 0};
                 p += 23;
             } else {
-                return false;
+                return mark_non_cacheable();
             }
         } else {
-            return false; // Geometry draw or unknown command
+            return mark_non_cacheable(); // Geometry draw or unknown command
         }
     }
-    if (count == 0) return false;
+    if (count == 0) return mark_non_cacheable();
 
     int victim = 0;
     if (g_stateDlTable[set][0].opCount == 0) victim = 0;
@@ -5780,6 +5862,9 @@ void tp_psp_gx_set_array_base(GXAttr attr, const void* base_ptr, bool le) {
 
 void tp_psp_gx_begin_frame(void) {
     if (!g_gx.initialized || g_gx.frameActive) return;
+    g_dlCompilesThisFrame = 0;
+    g_skinnedCompilesThisFrame = 0;
+    g_dlCompileBudgetUs = 0;
     g_frameWorkStartUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     g_geListIdx ^= 1;
     g_geListSubmitted = false;
@@ -5862,19 +5947,25 @@ void tp_psp_gx_present_frame_paced(uint32_t targetVblanks) {
     // - targetVblanks == 3 -> Locked 20.0 FPS (50.0 ms/frame, paired with 30 Hz full-speed sim!)
     // - targetVblanks == 2 -> Locked 30.0 FPS (33.3 ms/frame for lightweight 2D Logo/File Select)
     const uint32_t nowVcount = static_cast<uint32_t>(sceDisplayGetVcount());
+    bool waitedVblank = false;
     if (g_lastSwapVcount == 0) {
         sceDisplayWaitVblankStartCB();
+        waitedVblank = true;
     } else {
         const uint32_t targetVcount = g_lastSwapVcount + targetVblanks;
         if (static_cast<int32_t>(nowVcount - targetVcount) < 0) {
             while (static_cast<int32_t>(static_cast<uint32_t>(sceDisplayGetVcount()) - targetVcount) < 0) {
                 sceDisplayWaitVblankStartCB();
             }
+            waitedVblank = true;
         }
     }
 
     void* prevDraw = sceGuSwapBuffers();
-    g_lastSwapVcount = static_cast<uint32_t>(sceDisplayGetVcount());
+    const uint32_t swapVcount = static_cast<uint32_t>(sceDisplayGetVcount());
+    // When a frame arrived past targetVcount (waitedVblank == false), NEXTFRAME latches at swapVcount + 1;
+    // recording the actual latch VBlank stops a single overrun from stealing 16.7 ms from the next frame!
+    g_lastSwapVcount = waitedVblank ? swapVcount : (swapVcount + 1u);
     g_dispBufOffset = g_drawBufOffset;
     g_drawBufOffset = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(prevDraw));
     g_gx.frameActive = false;

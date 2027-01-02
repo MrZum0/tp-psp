@@ -845,7 +845,7 @@ impl PorterApp {
                 } else {
                     self.rebuild_from_source = false;
                     ui.label(
-                        RichText::new("✓ Bundled v0.8.0 PSP Runtime Ready (Real Media Engine 2nd-CPU Offload + Locked 20 FPS Full-Speed Pipelined Engine + GX State/TEV Cache)")
+                        RichText::new("✓ Bundled v0.8.1 PSP Runtime Ready (Locked 20 FPS + Incremental DL Budget + 24-Voice Character Audio Priority + ME Offload)")
                             .small()
                             .color(GREEN_OK),
                     );
@@ -1610,7 +1610,7 @@ impl PorterApp {
                 .color(Color32::WHITE),
         );
         ui.label(
-            RichText::new("v0.8.0 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
+            RichText::new("v0.8.1 • Cross-Platform Desktop GUI (Linux, Windows, macOS) • MIT License")
                 .color(GOLD),
         );
         ui.add_space(14.0);
