@@ -99,12 +99,18 @@ add_library(aurora_psp STATIC
     aurora-psp/gx_psp.cpp
     aurora-psp/gd_psp.cpp
     aurora-psp/me_psp.cpp
+    aurora-psp/me_worker_psp.cpp
     aurora-psp/aurora_psp.cpp
     aurora-psp/psp_hud.cpp
 )
 target_include_directories(aurora_psp PUBLIC ${TP_PSP_INCLUDE_DIRS})
 target_compile_definitions(aurora_psp PUBLIC ${TP_PSP_COMPILE_DEFS})
 target_compile_options(aurora_psp PRIVATE ${TP_PSP_COMMON_FLAGS} -O3 -fno-math-errno -fno-trapping-math -fomit-frame-pointer -funroll-loops)
+# Bare-metal Media Engine worker MUST be strictly free of C++ exceptions/RTTI and VFPU instructions!
+set_source_files_properties(
+    aurora-psp/me_worker_psp.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2;-G0;-mhard-float;-fno-exceptions;-fno-rtti;-fno-math-errno;-fno-trapping-math;-fomit-frame-pointer"
+)
 
 # -------------------------------------------------------------------------
 # 2. Full Upstream TwilitRealm/dusklight Engine (JSYSTEM + SSYSTEM + DOLZEL + Z2AudioLib)
@@ -245,7 +251,7 @@ if (TP_PSP_LINK_FULL_DUSKLIGHT AND EXISTS "${DUSKLIGHT_ROOT}/files.cmake")
     )
     set(TP_PSP_HOT_DOLZEL_FILES "")
     foreach(_f ${DUSKLIGHT_DOLZEL_SOURCES} ${DUSKLIGHT_Z2AUDIO_SOURCES} "${DUSKLIGHT_ROOT}/src/d/actor/d_a_alink_dusk.cpp")
-        if(_f MATCHES "/m_Do_mtx\\.cpp$|/d_drawlist\\.cpp$|/d_kankyo\\.cpp$|/d_bg_s|/d_cc_s\\.cpp$|/d_cam_param|/d_camera\\.cpp$|/d_s_play\\.cpp$|/d_stage\\.cpp$|/d_a_alink|/d_a_npc\\.cpp$|/d_meter2_draw\\.cpp$|/d_msg_object\\.cpp$|/d_particle\\.cpp$|/f_pc/|/Z2AudioLib/")
+        if(_f MATCHES "/m_Do_mtx\\.cpp$|/m_Do_graphic\\.cpp$|/m_Do_ext\\.cpp$|/m_Do_lib\\.cpp$|/d_drawlist\\.cpp$|/d_com_inf_game\\.cpp$|/d_kankyo\\.cpp$|/d_kankyo_wether\\.cpp$|/d_kankyo_rain\\.cpp$|/d_bg_s|/d_bg_w|/d_cc_s\\.cpp$|/d_cc_d\\.cpp$|/d_cc_mass_s\\.cpp$|/d_cam_param|/d_camera\\.cpp$|/d_s_play\\.cpp$|/d_stage\\.cpp$|/d_a_alink|/d_a_npc\\.cpp$|/d_meter2_draw\\.cpp$|/d_msg_object\\.cpp$|/d_particle\\.cpp$|/f_pc/|/f_op/|/f_ap/|/Z2AudioLib/")
             list(APPEND TP_PSP_HOT_DOLZEL_FILES "${_f}")
         endif()
     endforeach()
@@ -322,9 +328,48 @@ if (COMMAND create_pbp_file)
     create_pbp_file(
         TARGET tp_psp
         TITLE "Twilight Princess PSP"
-        VERSION "00.78"
+        VERSION "00.80"
         MEMSIZE 1
         OUTPUT_DIR "${CMAKE_BINARY_DIR}"
         BUILD_PRX
     )
+endif ()
+
+# -------------------------------------------------------------------------
+# 4. Kernel Hardware Bridge PRX (`tp_hwbridge.prx`: 4 MiB eDRAM + Media Engine)
+#    Built alongside EBOOT.PBP for physical PSP-1000/2000/3000/Go CFW hardware.
+# -------------------------------------------------------------------------
+find_program(PSP_GCC_EXECUTABLE psp-gcc)
+find_program(PSP_PRXGEN_EXECUTABLE psp-prxgen)
+find_program(PSP_FIXUP_IMPORTS_EXECUTABLE psp-fixup-imports)
+if (PSP_GCC_EXECUTABLE AND PSP_PRXGEN_EXECUTABLE AND PSP_FIXUP_IMPORTS_EXECUTABLE)
+    get_filename_component(_PSPDEV_BIN_DIR "${PSP_GCC_EXECUTABLE}" DIRECTORY)
+    get_filename_component(_PSPDEV_ROOT "${_PSPDEV_BIN_DIR}" DIRECTORY)
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/tp_hwbridge.prx"
+        COMMAND "${PSP_GCC_EXECUTABLE}"
+            -Os -G0 -Wall -D_PSP_FW_VERSION=600
+            -I"${_PSPDEV_ROOT}/psp/sdk/include"
+            -I"${CMAKE_CURRENT_LIST_DIR}/hwbridge"
+            -c "${CMAKE_CURRENT_LIST_DIR}/hwbridge/tp_hwbridge.c"
+            -o "${CMAKE_BINARY_DIR}/tp_hwbridge.o"
+        COMMAND "${PSP_GCC_EXECUTABLE}"
+            -nostartfiles -Wl,-q
+            -Wl,-T"${_PSPDEV_ROOT}/psp/sdk/lib/linkfile.prx"
+            -Wl,-zmax-page-size=128
+            -L"${_PSPDEV_ROOT}/psp/sdk/lib"
+            "${CMAKE_BINARY_DIR}/tp_hwbridge.o"
+            -lpspge -lpspkernel
+            -o "${CMAKE_BINARY_DIR}/tp_hwbridge.elf"
+        COMMAND "${PSP_PRXGEN_EXECUTABLE}"
+            "${CMAKE_BINARY_DIR}/tp_hwbridge.elf"
+            "${CMAKE_BINARY_DIR}/tp_hwbridge.prx"
+        COMMAND "${PSP_FIXUP_IMPORTS_EXECUTABLE}"
+            "${CMAKE_BINARY_DIR}/tp_hwbridge.prx"
+        DEPENDS
+            "${CMAKE_CURRENT_LIST_DIR}/hwbridge/tp_hwbridge.c"
+            "${CMAKE_CURRENT_LIST_DIR}/hwbridge/tp_hwbridge_abi.h"
+        COMMENT "Building Sony PSP kernel bridge PRX (tp_hwbridge.prx: 4 MiB eDRAM + Media Engine)"
+    )
+    add_custom_target(tp_hwbridge_prx ALL DEPENDS "${CMAKE_BINARY_DIR}/tp_hwbridge.prx")
 endif ()

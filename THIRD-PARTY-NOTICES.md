@@ -27,7 +27,12 @@ backend inspired by and integrating with the following open-source projects:
      RAM fallback, deterministic host-side texture format/swizzle conversion,
      applied GU-state caching, and runtime telemetry counters. No source code
      from `shim80/dusklight-psp` was copied into this repository.
-6. **Desktop GUI Dependencies (`egui` / `eframe` / `rfd`)** (MIT / Apache-2.0)
+6. **mcidclan/psp-media-engine-custom-core** (`https://github.com/mcidclan/psp-media-engine-custom-core`, MIT, Copyright (c) 2025-2026 m-c/d / mcidclan)
+   - Sony PSP Media Engine (ME) reset vector, bus-clock, memory-unlock, and
+     2-way cache-invalidation sequence adapted in `psp-runtime/hwbridge/tp_hwbridge.c`
+     and `psp-runtime/aurora-psp/me_worker_psp.cpp` (full MIT license preserved in
+     `psp-runtime/hwbridge/LICENSE_ME_CORE.md`).
+7. **Desktop GUI Dependencies (`egui` / `eframe` / `rfd`)** (MIT / Apache-2.0)
    - Used by `desktop-gui` to provide native graphical installers/converters
      for Linux and Windows (macOS uses native Apple SwiftUI + AppKit).
 

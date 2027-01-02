@@ -63,9 +63,32 @@ bool g_srcReserved = false;
 AIDCallback g_aiDmaCb = nullptr;
 
 OutputSubframe g_subframeBuf{};
+alignas(64) TpMeAudioJob g_meAudioJob{};
+int16_t g_meEvolvingHarmonic[64]{};
+bool g_meHarmonicInit = false;
+
+static void step_evolving_harmonic() {
+    if (!g_meHarmonicInit) {
+        g_meEvolvingHarmonic[62] = 8191;
+        g_meEvolvingHarmonic[63] = 16383;
+        g_meHarmonicInit = true;
+    }
+    uint32_t prev2 = static_cast<uint32_t>(g_meEvolvingHarmonic[62]);
+    uint32_t prev1 = static_cast<uint32_t>(g_meEvolvingHarmonic[63]);
+    for (int i = 0; i < 64; i += 2) {
+        uint32_t cur = static_cast<uint32_t>(g_meEvolvingHarmonic[i]);
+        g_meEvolvingHarmonic[i] = static_cast<int16_t>(static_cast<int32_t>(prev2 * prev1 - (cur << 16)) >> 16);
+        prev2 = prev1;
+        prev1 = cur;
+
+        cur = static_cast<uint32_t>(g_meEvolvingHarmonic[i + 1]);
+        g_meEvolvingHarmonic[i + 1] = static_cast<int16_t>(static_cast<int32_t>(2u * (prev2 * prev1 + (cur << 16))) >> 16);
+        prev2 = prev1;
+        prev1 = cur;
+    }
+}
 
 static inline int16_t float_to_s16(f32 s) {
-    // Bitwise IEEE-754 finite guard: immune to -ffinite-math-only, guarantees zero NaN/-32768 rail blasts!
     uint32_t bits = 0;
     std::memcpy(&bits, &s, sizeof(bits));
     if ((bits & 0x7F800000u) == 0x7F800000u) return 0;
@@ -90,6 +113,16 @@ void push_stereo_subframe(const f32* left, const f32* right, const s16* extS16) 
     }
 }
 
+static inline void push_s16_subframe(const int16_t* interleaved) {
+    for (int i = 0; i < DSP_SUBFRAME_SIZE; ++i) {
+        if ((g_ringWrite - g_ringRead) >= kRingFrames) break;
+        const uint32_t idx = (g_ringWrite & (kRingFrames - 1)) * 2;
+        g_ring[idx + 0] = interleaved[i * 2 + 0];
+        g_ring[idx + 1] = interleaved[i * 2 + 1];
+        ++g_ringWrite;
+    }
+}
+
 void render_one_audio_frame() {
     u32 countSubframes = 0;
     {
@@ -98,27 +131,223 @@ void render_one_audio_frame() {
         if (countSubframes == 0 || countSubframes > 32 || !JASDsp::CH_BUF) return;
         JASAudioThread::setDSPSyncCount(countSubframes);
     }
-    // Lock JASCriticalSection per-subframe (~0.25 ms) instead of across all 7 subframes (2-5 ms)
-    // so main-thread mDoAud_Execute() never stalls waiting on audio synthesis!
+
+    const bool useMe = tp_psp_me_is_active();
+    const u8* aramStorage = static_cast<const u8*>(ARGetStorageAddress());
+    const uint32_t aramSize = ARGetSize();
+
+    // Lock JASCriticalSection per-subframe only during snapshot/commit, releasing it while
+    // the 333 MHz Media Engine synthesizes all ADPCM4/PCM16/biquad audio in true parallel!
     for (u32 i = 0; i < countSubframes; ++i) {
-        JASCriticalSection section;
-        if (!JASDsp::CH_BUF) return;
-        // Only clear active stereo channels (0..1) instead of all 8 surround channels
-        g_subframeBuf.channels[0].fill(0.0f);
-        g_subframeBuf.channels[1].fill(0.0f);
-        JASDriver::updateDSP();
-        DspRender(g_subframeBuf);
+        if (useMe) {
+            uint32_t activeCount = 0;
+            {
+                JASCriticalSection section;
+                if (!JASDsp::CH_BUF) return;
+                JASDriver::updateDSP();
+                step_evolving_harmonic();
+                std::memcpy(g_meAudioJob.evolvingHarmonic, g_meEvolvingHarmonic, sizeof(g_meEvolvingHarmonic));
+                g_meAudioJob.prevMasterVol = PrevMasterVolume;
+                g_meAudioJob.masterVol = MasterVolume;
+                PrevMasterVolume = MasterVolume;
+                g_meAudioJob.extInterleaved =
+                    (JASDriver::extMixCallback != nullptr && JASDriver::sMixMode == MIX_MODE_INTERLEAVE)
+                        ? JASDriver::extMixCallback(DSP_SUBFRAME_SIZE)
+                        : nullptr;
 
-        const s16* extPtr = nullptr;
-        if (JASDriver::extMixCallback != nullptr && JASDriver::sMixMode == MIX_MODE_INTERLEAVE) {
-            // Native 32 kHz 1:1 direct mix — zero software resampling!
-            extPtr = JASDriver::extMixCallback(DSP_SUBFRAME_SIZE);
+                for (int ch = 0; ch < DSP_CHANNELS; ++ch) {
+                    auto& voice = JASDsp::CH_BUF[ch];
+                    auto& aux = ChannelAux[ch];
+                    if (!voice.mIsActive || voice.mPauseFlag) continue;
+                    if (voice.mForcedStop) {
+                        voice.mIsFinished = true;
+                        continue;
+                    }
+
+                    f32 lTarget = 0.0f, lInit = 0.0f, rTarget = 0.0f, rInit = 0.0f;
+                    if (voice.mAutoMixerBeenSet) {
+                        const f32 vol = VolumeFromU16(voice.mAutoMixerVolume);
+                        const f32 initVol = VolumeFromU16(voice.mAutoMixerInitVolume);
+                        const f32 right = static_cast<f32>(voice.mAutoMixerPanDolby >> 8) * (1.0f / 127.0f);
+                        const f32 left = 1.0f - right;
+                        lTarget = left * vol; lInit = left * initVol;
+                        rTarget = right * vol; rInit = right * initVol;
+                    } else {
+                        for (const auto& outChannel : voice.mOutputChannels) {
+                            if (outChannel.mBusConnect == 0x0D00) {
+                                lTarget = VolumeFromU16(outChannel.mTargetVolume);
+                                lInit = VolumeFromU16(outChannel.mCurrentVolume);
+                            } else if (outChannel.mBusConnect == 0x0D60) {
+                                rTarget = VolumeFromU16(outChannel.mTargetVolume);
+                                rInit = VolumeFromU16(outChannel.mCurrentVolume);
+                            }
+                        }
+                    }
+
+                    const f32 effPrevL = (voice.mResetFlag || aux.prevVolume[0] < 0.0f) ? lInit : aux.prevVolume[0];
+                    const f32 effPrevR = (voice.mResetFlag || aux.prevVolume[1] < 0.0f) ? rInit : aux.prevVolume[1];
+                    const bool isAudible = (effPrevL + lTarget + effPrevR + rTarget) > 0.0004f;
+                    const bool isOsc = (voice.mWaveAramAddress == 0 && !voice.mAramBaseAddress);
+
+                    if (!isAudible) {
+                        if (voice.mResetFlag) {
+                            aux.resetCount += 1;
+                            voice.mSamplesLeft = (voice.mEndSample >= voice.mSamplePosition)
+                                                     ? (voice.mEndSample - voice.mSamplePosition)
+                                                     : 0;
+                            aux.hist0 = 0; aux.hist1 = 0; aux.decodeBufCount = 0;
+                            aux.resamplePos = 0.0f; aux.resamplePrev = 0; aux.oscPhase = 0;
+                            aux.prev_lp_out = 0.0f; aux.prev_lp_in = 0.0f;
+                            aux.biq_in1 = 0.0f; aux.biq_in2 = 0.0f; aux.biq_out1 = 0.0f; aux.biq_out2 = 0.0f;
+                            voice.mResetFlag = false;
+                        }
+                        if (!isOsc) {
+                            const u32 stepSamples = static_cast<u32>((static_cast<u32>(voice.mPitch) * DSP_SUBFRAME_SIZE) >> 12);
+                            if (voice.mSamplesLeft <= stepSamples) {
+                                if (voice.mLoopFlag && voice.mEndSample > voice.mLoopStartSample) {
+                                    const u32 loopLen = voice.mEndSample - voice.mLoopStartSample;
+                                    const u32 over = (stepSamples - voice.mSamplesLeft) % loopLen;
+                                    voice.mSamplePosition = voice.mLoopStartSample + over;
+                                    voice.mSamplesLeft = loopLen - over;
+                                    aux.hist1 = voice.mpPenult;
+                                    aux.hist0 = voice.mpLast;
+                                } else {
+                                    voice.mSamplesLeft = 0;
+                                    voice.mIsFinished = true;
+                                }
+                            } else {
+                                voice.mSamplesLeft -= stepSamples;
+                                voice.mSamplePosition += stepSamples;
+                            }
+                            aux.decodeBufCount = 0;
+                            aux.resamplePrev = 0;
+                            aux.resamplePos = 0.0f;
+                        }
+                        aux.prevVolume[0] = 0.0f;
+                        aux.prevVolume[1] = 0.0f;
+                        continue;
+                    }
+
+                    if (!isOsc &&
+                        !((voice.mSamplesPerBlock == 16 && voice.mBytesPerBlock == 9) ||
+                          (voice.mSamplesPerBlock == 1 && voice.mBytesPerBlock == 16))) {
+                        voice.mIsFinished = true;
+                        continue;
+                    }
+                    if (activeCount >= TP_ME_MAX_AUDIO_VOICES) {
+                        aux.prevVolume[0] = lTarget;
+                        aux.prevVolume[1] = rTarget;
+                        continue;
+                    }
+
+                    TpMeAudioVoice& mv = g_meAudioJob.voices[activeCount++];
+                    const bool useMainMem = (voice.mAramBaseAddress != nullptr);
+                    mv.baseStorage = useMainMem ? static_cast<const uint8_t*>(voice.mAramBaseAddress) : aramStorage;
+                    mv.waveOffset = useMainMem ? 0u : voice.mWaveAramAddress;
+                    mv.aramLimit = useMainMem ? 0x04000000u : aramSize;
+                    mv.samplePos = voice.mSamplePosition;
+                    mv.samplesLeft = voice.mSamplesLeft;
+                    mv.endSample = voice.mEndSample;
+                    mv.loopStartSample = voice.mLoopStartSample;
+                    mv.pitch = voice.mPitch;
+                    mv.samplesPerBlock = voice.mSamplesPerBlock;
+                    mv.bytesPerBlock = voice.mBytesPerBlock;
+                    mv.filterMode = voice.mFilterMode;
+                    mv.iirCutoff = 0;
+                    for (int k = 0; k < 4; ++k) mv.iirCoefs[k] = voice.iir_filter_params[k];
+                    mv.loopPenult = voice.mpPenult;
+                    mv.loopLast = voice.mpLast;
+                    mv.isOsc = isOsc ? 1u : 0u;
+                    mv.loopFlag = voice.mLoopFlag ? 1u : 0u;
+                    mv.resetFlag = voice.mResetFlag ? 1u : 0u;
+                    mv.isFinished = voice.mIsFinished ? 1u : 0u;
+                    mv.voiceIndex = static_cast<uint8_t>(ch);
+
+                    if (voice.mResetFlag) {
+                        aux.resetCount += 1;
+                    }
+                    mv.hist0 = aux.hist0;
+                    mv.hist1 = aux.hist1;
+                    mv.resamplePrev = aux.resamplePrev;
+                    mv.oscPhase = aux.oscPhase;
+                    mv.decodeBufCount = (aux.decodeBufCount <= TP_ME_DECODE_BUF_SIZE) ? aux.decodeBufCount : 0;
+                    mv.resamplePos = aux.resamplePos;
+                    mv.prevLpOut = aux.prev_lp_out;
+                    mv.prevLpIn = aux.prev_lp_in;
+                    mv.biqIn1 = aux.biq_in1;
+                    mv.biqIn2 = aux.biq_in2;
+                    mv.biqOut1 = aux.biq_out1;
+                    mv.biqOut2 = aux.biq_out2;
+                    mv.startGainL = effPrevL;
+                    mv.endGainL = lTarget;
+                    mv.startGainR = effPrevR;
+                    mv.endGainR = rTarget;
+                    if (mv.decodeBufCount > 0) {
+                        std::memcpy(mv.decodeBuf, aux.decodeBuf,
+                                    static_cast<size_t>(mv.decodeBufCount) * sizeof(int16_t));
+                    }
+                }
+                g_meAudioJob.voiceCount = activeCount;
+            }
+
+            // Execute full DSP decode + resample + filter + mix on the 333 MHz Media Engine!
+            // JASCriticalSection is NOT held here so main-thread mDoAud_Execute() runs freely!
+            tp_psp_me_run_audio_job(&g_meAudioJob);
+
+            {
+                JASCriticalSection section;
+                if (JASDsp::CH_BUF) {
+                    for (uint32_t vi = 0; vi < activeCount; ++vi) {
+                        const TpMeAudioVoice& mv = g_meAudioJob.voices[vi];
+                        auto& voice = JASDsp::CH_BUF[mv.voiceIndex];
+                        auto& aux = ChannelAux[mv.voiceIndex];
+                        voice.mSamplePosition = mv.samplePos;
+                        voice.mSamplesLeft = mv.samplesLeft;
+                        voice.mResetFlag = (mv.resetFlag != 0);
+                        voice.mIsFinished = (mv.isFinished != 0);
+                        aux.hist0 = mv.hist0;
+                        aux.hist1 = mv.hist1;
+                        aux.resamplePrev = mv.resamplePrev;
+                        aux.oscPhase = mv.oscPhase;
+                        aux.decodeBufCount = mv.decodeBufCount;
+                        aux.resamplePos = mv.resamplePos;
+                        aux.prev_lp_out = mv.prevLpOut;
+                        aux.prev_lp_in = mv.prevLpIn;
+                        aux.biq_in1 = mv.biqIn1;
+                        aux.biq_in2 = mv.biqIn2;
+                        aux.biq_out1 = mv.biqOut1;
+                        aux.biq_out2 = mv.biqOut2;
+                        aux.prevVolume[0] = mv.endGainL;
+                        aux.prevVolume[1] = mv.endGainR;
+                        if (mv.decodeBufCount > 0 && mv.decodeBufCount <= ChannelAuxData::DECODE_BUF_SIZE) {
+                            std::memcpy(aux.decodeBuf, mv.decodeBuf,
+                                        static_cast<size_t>(mv.decodeBufCount) * sizeof(int16_t));
+                        }
+                    }
+                    JASAudioThread::snIntCount -= 1;
+                }
+            }
+            push_s16_subframe(g_meAudioJob.outInterleaved);
+        } else {
+            JASCriticalSection section;
+            if (!JASDsp::CH_BUF) return;
+            // Only clear active stereo channels (0..1) instead of all 8 surround channels
+            g_subframeBuf.channels[0].fill(0.0f);
+            g_subframeBuf.channels[1].fill(0.0f);
+            JASDriver::updateDSP();
+            DspRender(g_subframeBuf);
+
+            const s16* extPtr = nullptr;
+            if (JASDriver::extMixCallback != nullptr && JASDriver::sMixMode == MIX_MODE_INTERLEAVE) {
+                // Native 32 kHz 1:1 direct mix — zero software resampling!
+                extPtr = JASDriver::extMixCallback(DSP_SUBFRAME_SIZE);
+            }
+
+            push_stereo_subframe(g_subframeBuf.channels[0].data(),
+                                 g_subframeBuf.channels[1].data(),
+                                 extPtr);
+            JASAudioThread::snIntCount -= 1;
         }
-
-        push_stereo_subframe(g_subframeBuf.channels[0].data(),
-                             g_subframeBuf.channels[1].data(),
-                             extPtr);
-        JASAudioThread::snIntCount -= 1;
     }
 }
 
@@ -352,6 +581,9 @@ void ARStartDMA(u32 type, u32 mainmem_addr, u32 aram_addr, u32 length) {
     void* mmem = reinterpret_cast<void*>(static_cast<uintptr_t>(mainmem_addr));
     if (type == ARAM_DIR_MRAM_TO_ARAM) {
         tp_rust_memcpy_vfpu(g_aramBuf + aram_addr, mmem, length);
+        if (tp_psp_me_is_active()) {
+            sceKernelDcacheWritebackRange(g_aramBuf + aram_addr, length);
+        }
     } else {
         tp_rust_memcpy_vfpu(mmem, g_aramBuf + aram_addr, length);
     }

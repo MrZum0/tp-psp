@@ -58,6 +58,12 @@ else
     echo "    Note: EBOOT.PBP not found locally; app will invoke PSPDEV when rebuilding from source."
 fi
 
+HWBRIDGE_SRC="${ROOT_DIR}/psp-runtime/build/tp_hwbridge.prx"
+if [[ -f "${HWBRIDGE_SRC}" ]]; then
+    cp "${HWBRIDGE_SRC}" "${APP_DIR}/Contents/Resources/runtime/tp_hwbridge.prx"
+    echo "    Bundled tp_hwbridge.prx ($(wc -c < "${HWBRIDGE_SRC}") bytes)"
+fi
+
 echo "[5/6] Compiling native Apple Silicon SwiftUI binary..."
 swiftc -O \
     -parse-as-library \

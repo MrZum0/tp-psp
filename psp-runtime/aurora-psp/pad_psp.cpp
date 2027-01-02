@@ -111,6 +111,8 @@ void load_controls_ini() {
 
 extern "C" {
 
+extern void tp_psp_log_flush(void);
+
 bool tp_psp_hud_is_visible(void) { return g_hudVisible; }
 
 BOOL PADInit(void) {
@@ -135,11 +137,12 @@ u32 PADRead(PADStatus* status) {
     SceCtrlData pad{};
     sceCtrlPeekBufferPositive(&pad, 1);
 
-    // Toggle PSP overlay with Start + Select
+    // Toggle PSP overlay with Start + Select (and flush tp_psp.log snapshot to disk!)
     const bool combo = (pad.Buttons & (PSP_CTRL_START | PSP_CTRL_SELECT)) == (PSP_CTRL_START | PSP_CTRL_SELECT);
     if (combo && !g_hudToggleLatched) {
         g_hudVisible = !g_hudVisible;
         g_hudToggleLatched = true;
+        tp_psp_log_flush();
     } else if (!combo) {
         g_hudToggleLatched = false;
     }

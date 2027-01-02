@@ -39,10 +39,10 @@ impl ModelOptProfile {
     pub const SLIM_64MB: Self = Self {
         strip_tex1_mipmaps: true,
         max_tex1_dim: 128,
-        target_static_ratio: 0.48,
-        target_skinned_ratio: 0.58,
-        min_tris_static: 32,
-        min_tris_skinned: 80,
+        target_static_ratio: 0.42,
+        target_skinned_ratio: 0.52,
+        min_tris_static: 28,
+        min_tris_skinned: 64,
     };
 
     pub const FAT_32MB: Self = Self {

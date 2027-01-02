@@ -35,7 +35,18 @@ const char* tp_dusklight_stage_name(void);
 
 static uint64_t s_lastFpsTimeUs = 0;
 static uint32_t s_framesInWindow = 0;
-static float s_measuredFps = 30.0f;
+static float s_measuredFps = 20.0f;
+static uint32_t s_profPaintUs = 0;
+static uint32_t s_profSimUs = 0;
+static uint32_t s_profGeWaitUs = 0;
+static uint32_t s_profTargetFps = 20;
+
+void tp_psp_hud_set_phase_timings(uint32_t paintUs, uint32_t simUs, uint32_t geWaitUs, uint32_t targetFps) {
+    s_profPaintUs = paintUs;
+    s_profSimUs = simUs;
+    s_profGeWaitUs = geWaitUs;
+    s_profTargetFps = targetFps;
+}
 
 static void format_gc_buttons(uint16_t btns, char* out, size_t cap) {
     out[0] = '\0';
@@ -155,25 +166,30 @@ void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stic
     char btnStr[48];
     format_gc_buttons(gcButtons, btnStr, sizeof(btnStr));
 
-    const float workMs = static_cast<float>(tp_psp_gx_get_last_work_us()) * 0.001f;
+    const float paintMs = static_cast<float>(s_profPaintUs) * 0.001f;
+    const float simMs = static_cast<float>(s_profSimUs) * 0.001f;
+    const float waitMs = static_cast<float>(s_profGeWaitUs) * 0.001f;
     const float audMs = static_cast<float>(tp_psp_audio_get_last_work_us()) * 0.001f;
 
     pspDebugScreenSetTextColor(0x0060D8FFu);
     pspDebugScreenSetXY(1, 0);
-    pspDebugScreenPrintf("TP-PSP v0.7.8 [%s | %s | %uM] %.1f/30 FPS (%.1fms A:%.1fms)",
+    pspDebugScreenPrintf("TP-PSP v0.8.0 [%s|%s|%uM|ME:%s] %.1f/%u FPS",
                          gameId, stageName ? stageName : "BOOT",
                          tp_psp_hw_get_edram_size() / (1024u * 1024u),
-                         s_measuredFps, workMs, audMs);
+                         tp_psp_me_is_active() ? "ON" : "OFF",
+                         s_measuredFps, s_profTargetFps);
 
     pspDebugScreenSetTextColor(0x0090FF90u);
     pspDebugScreenSetXY(1, 1);
-    pspDebugScreenPrintf("Drw:%u Vtx:%u Fl:%u Ev:%u DL:%u/%u eDRAM:%uK",
-                         draws, verts, flushes, evictions, dlHits, dlMisses, vramFree / 1024);
+    pspDebugScreenPrintf("G:%.1f S:%.1f W:%.1f A:%.1fms Drw:%u DL:%u/%u eDRAM:%uK",
+                         paintMs, simMs, waitMs, audMs,
+                         draws, dlHits, dlMisses, vramFree / 1024);
 
     pspDebugScreenSetTextColor(0x00D0E0F0u);
     pspDebugScreenSetXY(1, 32);
-    pspDebugScreenPrintf("Stick(%d,%d) GC:%s | Start+Select: Hide HUD",
-                         static_cast<int>(stickX), static_cast<int>(stickY), btnStr);
+    pspDebugScreenPrintf("Stick(%d,%d) ME:%u GC:%s | Start+Select: HUD",
+                         static_cast<int>(stickX), static_cast<int>(stickY),
+                         tp_psp_me_get_jobs_done(), btnStr);
 }
 
 void tp_psp_hud_tick_frame(void) {

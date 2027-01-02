@@ -71,6 +71,34 @@ pub fn has_pspdev_toolchain() -> bool {
     find_pspdev_bin().is_ok()
 }
 
+/// Locate an optional prebuilt `tp_hwbridge.prx` (4 MiB eDRAM + Media Engine kernel bridge
+/// for physical PSP-1000/2000/3000/Go CFW) shipped next to the bundled or built `EBOOT.PBP`.
+pub fn find_bundled_hwbridge(eboot_hint: Option<&Path>) -> Option<PathBuf> {
+    if let Some(ep) = eboot_hint {
+        if let Some(dir) = ep.parent() {
+            let sib = dir.join("tp_hwbridge.prx");
+            if sib.is_file() {
+                return Some(sib);
+            }
+        }
+    }
+    if let Some(bundled_eboot) = find_bundled_eboot() {
+        if let Some(dir) = bundled_eboot.parent() {
+            let sib = dir.join("tp_hwbridge.prx");
+            if sib.is_file() {
+                return Some(sib);
+            }
+        }
+    }
+    if let Ok(root) = locate_repo_root(None) {
+        let built = root.join("psp-runtime/build/tp_hwbridge.prx");
+        if built.is_file() {
+            return Some(built);
+        }
+    }
+    None
+}
+
 /// Locate a prebuilt `EBOOT.PBP` shipped inside the macOS .app bundle, Linux/Windows app folder,
 /// or local `psp-runtime/build/EBOOT.PBP`.
 pub fn find_bundled_eboot() -> Option<PathBuf> {
@@ -286,7 +314,7 @@ pub fn build_psp_runtime(
             "-s",
             "DISC_ID=TPPSP0001",
             "-s",
-            "APP_VER=00.78",
+            "APP_VER=00.80",
             title,
             sfo_path.to_str().unwrap(),
         ])
@@ -302,6 +330,11 @@ pub fn build_psp_runtime(
         .unwrap_or_else(|| build_dir.join("EBOOT.PBP"));
     if let Some(parent) = final_eboot.parent() {
         fs::create_dir_all(parent)?;
+        let built_bridge = build_dir.join("tp_hwbridge.prx");
+        let dest_bridge = parent.join("tp_hwbridge.prx");
+        if built_bridge.is_file() && built_bridge != dest_bridge {
+            let _ = fs::copy(&built_bridge, &dest_bridge);
+        }
     }
 
     let pbp_status = Command::new(psp_bin.join(format!("pack-pbp{EXE_EXT}")))

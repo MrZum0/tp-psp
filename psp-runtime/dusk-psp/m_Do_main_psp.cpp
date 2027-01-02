@@ -37,6 +37,7 @@
 #include <JSystem/JKernel/JKRHeap.h>
 #include <JSystem/JKernel/JKRSolidHeap.h>
 #include <JSystem/JUtility/JUTConsole.h>
+#include <SSystem/SComponent/c_API_graphic.h>
 #include <c/c_dylink.h>
 #include <d/d_com_inf_game.h>
 #include <f_ap/f_ap_game.h>
@@ -62,13 +63,14 @@
 #include <pspkernel.h>
 #include <psppower.h>
 
-PSP_MODULE_INFO("TP_PSP", 0, 7, 8);
+PSP_MODULE_INFO("TP_PSP", 0, 8, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-3072);
 
 extern "C" {
 void tp_psp_hud_show_boot_banner(const char* statusLine);
 bool tp_psp_hud_is_visible(void);
+void tp_psp_hud_set_phase_timings(uint32_t paintUs, uint32_t simUs, uint32_t geWaitUs, uint32_t targetFps);
 void tp_psp_hud_render_on_drawbuf(uint16_t gcButtons, int8_t stickX, int8_t stickY,
                                   int8_t cstickX, int8_t cstickY);
 bool tp_psp_dvd_is_ready(void);
@@ -77,15 +79,27 @@ void tp_psp_savedata_bind_main_thread(void);
 void tp_psp_gx_begin_frame(void);
 void tp_psp_gx_submit_async(void);
 void tp_psp_gx_finish_draw(void);
-void tp_psp_gx_present_frame(void);
+void tp_psp_gx_present_frame_paced(uint32_t targetVblanks);
 void tp_psp_gx_get_telemetry(uint32_t* drawCalls, uint32_t* verts, uint32_t* stateSkips,
                              uint32_t* texHits, uint32_t* texMisses, uint32_t* tptxHits);
 void tp_psp_gx_get_perf_counters(uint32_t* flushes, uint32_t* evictions,
                                  uint32_t* dlHits, uint32_t* dlMisses);
 uint32_t tp_psp_gx_get_culled_draws(void);
+uint32_t tp_psp_gx_get_current_draws(void);
 uint32_t tp_psp_gx_get_last_work_us(void);
+uint32_t tp_psp_gx_get_last_sync_us(void);
 uint32_t tp_psp_audio_get_last_work_us(void);
+uint32_t tp_psp_me_get_jobs_done(void);
+bool tp_psp_me_is_active(void);
+void tp_psp_me_shutdown(void);
 }
+
+namespace {
+bool g_pspSimOnlyTick = false;
+}
+
+extern "C" bool tp_psp_is_sim_only_tick(void) { return g_pspSimOnlyTick; }
+extern "C" void tp_psp_set_sim_only_tick(bool v) { g_pspSimOnlyTick = v; }
 
 namespace {
 
@@ -303,10 +317,11 @@ int main(int argc, char* argv[]) {
         mDoAud_zelAudio_c::onInitFlag();
     }
 
-    OSReport("[BOOT] Entering real Twilight Princess main01 loop!\n");
+    OSReport("[BOOT] Entering pipelined 20 FPS full-speed Twilight Princess loop!\n");
     dusk::game_clock::initialize();
 
     u32 loopFrames = 0;
+    u32 render3dPhase = 0;
     u32 perfWindowFrames = 0;
     uint64_t perfWindowStartUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
     char lastStage[16]{};
@@ -318,18 +333,50 @@ int main(int argc, char* argv[]) {
 
         VIWaitForRetrace();
         mDoGph_gInf_c::updateRenderSize();
-
         dusk::game_clock::advance();
         dusk::interp::begin_frame(0.0f);
-        dusk::game_clock::begin_sim_tick();
 
+        // PHASE 1: Paint the scene queued at the end of the previous frame and IMMEDIATELY
+        // submit the batched GU_SEND list so Sony PSP GE rasterizes in hardware IN PARALLEL
+        // with all simulation, physics, AI, animation, and audio below!
+        const uint64_t tPaint0 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+        cAPIGph_Painter();
+        tp_psp_gx_submit_async();
+        const uint64_t tPaint1 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+        const uint32_t paintUs = static_cast<uint32_t>(tPaint1 - tPaint0);
+
+        const uint32_t curDraws = tp_psp_gx_get_current_draws();
+        const bool is3dScene = (dComIfGp_getWindowNum() != 0);
+        const bool isLoadingFastFwd =
+            (curDraws <= 1u) || (tp_psp_is_dvd_busy() && curDraws <= 24u);
+        const bool use20FpsFullSpeed = is3dScene && !isLoadingFastFwd;
+        const uint32_t targetVblanks = isLoadingFastFwd ? 0u : (use20FpsFullSpeed ? 3u : 2u);
+
+        // PHASE 2 (OVERLAPPED WITH PSP GE RASTERIZATION):
+        // True 20 FPS Full-Speed Cadence in 3D scenes:
+        //   Every 2 displayed frames (6 VBlanks = 100 ms) execute 3 simulation ticks (30.0 Hz exact speed!)
+        //   and only 2 full renders (20.0 FPS locked, 50 ms frame budget!).
+        //   On the 1-in-3 Sim-Only tick, model diff/entry/viewCalc/skinning & foliage updates are skipped
+        //   while physics, AI, particles, fader, joint calc, and audio stay 100% real-time!
+        const uint64_t tSim0 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+        if (use20FpsFullSpeed && ((render3dPhase++ & 1u) == 0u)) {
+            g_pspSimOnlyTick = true;
+            dusk::game_clock::begin_sim_tick();
+            mDoCPd_c::read();
+            fapGm_Execute();
+            mDoAud_Execute();
+            dusk::game_clock::commit_sim_tick();
+            g_pspSimOnlyTick = false;
+        }
+
+        // Full Sim + Draw-List Queue tick for the NEXT displayed frame
+        dusk::game_clock::begin_sim_tick();
         mDoCPd_c::read();
         fapGm_Execute();
-        // Submit the batched GU_SEND list now so PSP GE rasterizes in parallel with audio!
-        tp_psp_gx_submit_async();
         mDoAud_Execute();
-
         dusk::game_clock::commit_sim_tick();
+        const uint64_t tSim1 = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
+        const uint32_t simUs = static_cast<uint32_t>(tSim1 - tSim0);
 
         ++loopFrames;
         ++perfWindowFrames;
@@ -337,10 +384,11 @@ int main(int argc, char* argv[]) {
         if (loopFrames == 1 || (curStage && std::strncmp(curStage, lastStage, sizeof(lastStage) - 1) != 0)) {
             std::strncpy(lastStage, curStage ? curStage : "", sizeof(lastStage) - 1);
             lastStage[sizeof(lastStage) - 1] = '\0';
-            OSReport("[LOOP] frame=%u stage=%s audioInit=%d\n",
-                     loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0);
+            OSReport("[LOOP] frame=%u stage=%s audioInit=%d ME=%s\n",
+                     loopFrames, lastStage, mDoAud_zelAudio_c::isInitFlag() ? 1 : 0,
+                     tp_psp_me_is_active() ? "ON" : "OFF");
             log_psp_heap_stats(lastStage);
-        } else if (perfWindowFrames >= 150u) {
+        } else if (perfWindowFrames >= 100u) {
             const uint64_t nowUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
             const uint64_t dtUs = (nowUs > perfWindowStartUs) ? (nowUs - perfWindowStartUs) : 1ULL;
             const float avgFps = (static_cast<float>(perfWindowFrames) * 1000000.0f) / static_cast<float>(dtUs);
@@ -348,18 +396,21 @@ int main(int argc, char* argv[]) {
             uint32_t flushes = 0, evictions = 0, dlHits = 0, dlMisses = 0;
             tp_psp_gx_get_telemetry(&draws, &verts, &skips, &texHits, &texMisses, &tptxHits);
             tp_psp_gx_get_perf_counters(&flushes, &evictions, &dlHits, &dlMisses);
-            OSReport("[PERF] stg=%s fps=%.1f work=%.1fms aud=%.1fms drw=%u cull=%u vtx=%u fl=%u ev=%u tex=%u/%u dl=%u/%u\n",
-                     lastStage, avgFps,
-                     static_cast<float>(tp_psp_gx_get_last_work_us()) * 0.001f,
+            OSReport("[PERF] stg=%s fps=%.1f/%u gph=%.1fms sim=%.1fms wait=%.1fms aud=%.1fms drw=%u cull=%u vtx=%u fl=%u ev=%u tex=%u/%u dl=%u/%u me=%u\n",
+                     lastStage, avgFps, use20FpsFullSpeed ? 20u : 30u,
+                     static_cast<float>(paintUs) * 0.001f,
+                     static_cast<float>(simUs) * 0.001f,
+                     static_cast<float>(tp_psp_gx_get_last_sync_us()) * 0.001f,
                      static_cast<float>(tp_psp_audio_get_last_work_us()) * 0.001f,
                      draws, tp_psp_gx_get_culled_draws(), verts, flushes, evictions,
-                     texHits, texMisses, dlHits, dlMisses);
+                     texHits, texMisses, dlHits, dlMisses, tp_psp_me_get_jobs_done());
             perfWindowFrames = 0;
             perfWindowStartUs = nowUs;
         }
 
-        // Sync GE early only when the Start+Select debug HUD is toggled on; otherwise
-        // tp_psp_gx_present_frame() performs a single sceGuSync right before buffer swap!
+        // PHASE 3: Finish GE (likely already complete after overlapped sim!) + HUD + paced swap
+        tp_psp_hud_set_phase_timings(paintUs, simUs, tp_psp_gx_get_last_sync_us(),
+                                     use20FpsFullSpeed ? 20u : 30u);
         if (tp_psp_hud_is_visible()) {
             tp_psp_gx_finish_draw();
             const auto& pad0 = mDoCPd_c::getCpadInfo(PAD_1);
@@ -370,9 +421,10 @@ int main(int argc, char* argv[]) {
                 static_cast<int8_t>(pad0.mCStickPosX * 96.0f),
                 static_cast<int8_t>(pad0.mCStickPosY * 96.0f));
         }
-        tp_psp_gx_present_frame();
+        tp_psp_gx_present_frame_paced(targetVblanks);
     }
 
+    tp_psp_me_shutdown();
     tp_psp_log_flush();
     aurora_shutdown();
     sceKernelExitGame();

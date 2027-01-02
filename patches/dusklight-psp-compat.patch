@@ -104,6 +104,26 @@ index a2c0a7f..12341f4 100644
              }
          }
      }
+diff --git a/libs/JSystem/src/J3DGraphAnimator/J3DSkinDeform.cpp b/libs/JSystem/src/J3DGraphAnimator/J3DSkinDeform.cpp
+index e262797..0519a54 100644
+--- a/libs/JSystem/src/J3DGraphAnimator/J3DSkinDeform.cpp
++++ b/libs/JSystem/src/J3DGraphAnimator/J3DSkinDeform.cpp
+@@ -664,6 +664,7 @@ void J3DSkinDeform::deform(J3DVertexBuffer* pVtxBuffer, J3DMtxBuffer* pMtxBuffer
+         }
+     }
+ 
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+     if (checkFlag(1)) {
+         if (pMtxBuffer->getJointTree()->checkFlag(0x100)) {
+             deformFastVtxNrm_F32(pVtxBuffer, pMtxBuffer);
+@@ -676,6 +677,7 @@ void J3DSkinDeform::deform(J3DVertexBuffer* pVtxBuffer, J3DMtxBuffer* pMtxBuffer
+             }
+         }
+     }
++#endif
+ }
+ 
+ void J3DVtxColorCalc::calc(J3DModel* pModel) {
 diff --git a/libs/JSystem/src/J3DGraphBase/J3DGD.cpp b/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
 index 74e5c2c..d2542e5 100644
 --- a/libs/JSystem/src/J3DGraphBase/J3DGD.cpp
@@ -204,6 +224,20 @@ index 74e5c2c..d2542e5 100644
      }
 +#endif
  }
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DPacket.cpp b/libs/JSystem/src/J3DGraphBase/J3DPacket.cpp
+index fb82b82..5e82c5f 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DPacket.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DPacket.cpp
+@@ -242,7 +242,9 @@ void J3DMatPacket::draw() {
+         packet = (J3DShapePacket*)packet->getNextPacket();
+     }
+ 
++#if !defined(TARGET_PSP) && !defined(__PSP__)
+     J3DShape::resetVcdVatCache();
++#endif
+ 
+ #if DEBUG && TARGET_PC
+     if (mpMaterial->mMaterialName != nullptr) {
 diff --git a/libs/JSystem/src/J3DGraphBase/J3DShape.cpp b/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
 index 07ed23e..10f4d09 100644
 --- a/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
@@ -924,80 +958,153 @@ index 982bda1..ba7ecbc 100644
  
      if (mIsDispLogo) {
 diff --git a/src/d/actor/d_flower.inc b/src/d/actor/d_flower.inc
-index 752389d..b3b8cc6 100644
+index 752389d..cdf321b 100644
 --- a/src/d/actor/d_flower.inc
 +++ b/src/d/actor/d_flower.inc
-@@ -950,6 +950,10 @@ void dFlower_packet_c::draw() {
- 
-             bool open = false;
-             u32 emitted = 0;
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+            u32 pspFlowerIndex = 0;
-+            const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
-+#endif
-             for (dFlower_data_c* flower = first; flower != nullptr; flower = flower->mp_next) {
-                 if ((!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(flower->m_state, 4)) ||
-                     cLib_checkBit<u8>(flower->m_state, 0x40))
-@@ -959,6 +963,19 @@ void dFlower_packet_c::draw() {
-                 if ((cLib_checkBit<u8>(flower->m_state, 8) != 0) != cut) {
-                     continue;
-                 }
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Distance-cull distant flowers (>920u, sub-2px on PSP 480x272) & thin tufts 2-of-3
-+                if (pspCamEye != NULL) {
-+                    const f32 dx = flower->m_pos.x - pspCamEye->x;
-+                    const f32 dz = flower->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (920.0f * 920.0f)) {
-+                        continue;
-+                    }
-+                }
-+                if ((pspFlowerIndex++ % 3u) != 0u) {
-+                    continue;
-+                }
-+#endif
- 
-                 if (!open) {
-                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
-@@ -1033,6 +1050,10 @@ void dFlower_packet_c::draw() {
-             bool open = false;
-             u32 emitted = 0;
-             int idx = 0;
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+            u32 pspFlowerIndex = 0;
-+            const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
-+#endif
-             for (dFlower_data_c* flower = first; flower != NULL; flower = flower->mp_next, idx++) {
-                 if ((!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(flower->m_state, 4)) ||
-                     !cLib_checkBit<u8>(flower->m_state, 0x40))
-@@ -1045,6 +1066,18 @@ void dFlower_packet_c::draw() {
-                 if (flowerBucket != bucket) {
-                     continue;
-                 }
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+                if (pspCamEye != NULL) {
-+                    const f32 dx = flower->m_pos.x - pspCamEye->x;
-+                    const f32 dz = flower->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (1150.0f * 1150.0f)) {
-+                        continue;
-+                    }
-+                }
-+                if ((pspFlowerIndex++ % 3u) != 0u) {
-+                    continue;
-+                }
-+#endif
- 
-                 if (!open) {
-                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
-diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
-index c47cd17..72fcb65 100644
---- a/src/d/actor/d_grass.inc
-+++ b/src/d/actor/d_grass.inc
-@@ -694,14 +694,18 @@ static GXColor blade_amb_color(const dGrass_data_c* blade, const dKy_tevstr_c* t
+@@ -851,6 +851,43 @@ static GXColor hana01_amb_color(int idx, const dKy_tevstr_c* tevstr) {
+     return amb;
  }
  
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" bool tp_psp_is_sim_only_tick(void);
++extern "C" void tp_psp_gx_emit_foliage_verts(const float* pos3, const float* uv2, const uint32_t* abgr, uint32_t count);
++
++static void flower_emit_psp(const batch::LeafTemplate& tpl, const Vec* xformedPos,
++                            const f32* texCoords, GXColor amb) {
++    if (tpl.vtxCount <= 128u) {
++        float pos3[128 * 3];
++        float uv2[128 * 2];
++        uint32_t abgr[128];
++        const uint32_t clr = static_cast<uint32_t>(amb.r) |
++                             (static_cast<uint32_t>(amb.g) << 8) |
++                             (static_cast<uint32_t>(amb.b) << 16) |
++                             (static_cast<uint32_t>(amb.a) << 24);
++        for (u32 i = 0; i < tpl.vtxCount; ++i) {
++            const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
++            const Vec& p = xformedPos[v.pos];
++            pos3[i * 3u + 0u] = p.x;
++            pos3[i * 3u + 1u] = p.y;
++            pos3[i * 3u + 2u] = p.z;
++            uv2[i * 2u + 0u] = texCoords[v.tex * 2];
++            uv2[i * 2u + 1u] = texCoords[v.tex * 2 + 1];
++            abgr[i] = clr;
++        }
++        tp_psp_gx_emit_foliage_verts(pos3, uv2, abgr, tpl.vtxCount);
++        return;
++    }
++    for (u32 i = 0; i < tpl.vtxCount; i++) {
++        const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
++        const Vec& p = xformedPos[v.pos];
++        GXPosition3f32(p.x, p.y, p.z);
++        GXColor4u8(amb.r, amb.g, amb.b, amb.a);
++        GXTexCoord2f32(texCoords[v.tex * 2], texCoords[v.tex * 2 + 1]);
++    }
++}
++#endif
++
+ static void flower_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos, GXColor amb) {
+     for (u32 i = 0; i < tpl.vtxCount; i++) {
+         const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
+@@ -969,7 +1006,12 @@ void dFlower_packet_c::draw() {
+                 Mtx interpMtx;
+                 MtxP mtx = get_model_mtx(flower->m_modelMtx, interpMtx);
+                 transform_positions(tpl, reinterpret_cast<Vec*>(l_flowerPos), mtx, xfPos);
++#if defined(TARGET_PSP) || defined(__PSP__)
++                flower_emit_psp(tpl, xfPos, reinterpret_cast<const f32*>(l_flowerTexCoord),
++                                hana00_amb_color(flower, tevstr));
++#else
+                 flower_emit(tpl, xfPos, hana00_amb_color(flower, tevstr));
++#endif
+             }
+             if (open) {
+                 GXEnd();
+@@ -1055,7 +1097,12 @@ void dFlower_packet_c::draw() {
+                 Mtx interpMtx;
+                 MtxP mtx = get_model_mtx(flower->m_modelMtx, interpMtx);
+                 transform_positions(tpl, mp_pos, mtx, xfPos);
++#if defined(TARGET_PSP) || defined(__PSP__)
++                flower_emit_psp(tpl, xfPos, reinterpret_cast<const f32*>(mp_texCoords),
++                                hana01_amb_color(idx, tevstr));
++#else
+                 flower_emit(tpl, xfPos, hana01_amb_color(idx, tevstr));
++#endif
+             }
+             if (open) {
+                 GXEnd();
+@@ -1412,6 +1459,12 @@ static f32 flowerCheckGroundY(cXyz& param_0) {
+ }
+ 
+ void dFlower_packet_c::update() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (tp_psp_is_sim_only_tick()) {
++        return;
++    }
++    const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
++#endif
+     dFlower_anm_c* var_r29 = getAnm();
+ 
+     for (int i = 0; i < 72; i++) {
+@@ -1431,6 +1484,22 @@ void dFlower_packet_c::update() {
+     for (int i = 0; i < 1000; i++) {
+         if (cLib_checkBit<u8>(data_p->m_state, 2)) {
+             cLib_calcTimer<u8>(&data_p->field_0x03);
++#if defined(TARGET_PSP) || defined(__PSP__)
++            if ((i % 3) != 0) {
++                cLib_onBit<u8>(data_p->m_state, 4);
++                data_p++;
++                continue;
++            }
++            if (pspCamEye != NULL) {
++                const f32 dx = data_p->m_pos.x - pspCamEye->x;
++                const f32 dz = data_p->m_pos.z - pspCamEye->z;
++                if (dx * dx + dz * dz > (760.0f * 760.0f)) {
++                    cLib_onBit<u8>(data_p->m_state, 4);
++                    data_p++;
++                    continue;
++                }
++            }
++#endif
+ 
+             if (cLib_checkBit<u8>(data_p->m_state, 0x20) && sp14 < 8) {
+                 data_p->m_pos.y = flowerCheckGroundY(data_p->m_pos);
+diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
+index c47cd17..f9222c3 100644
+--- a/src/d/actor/d_grass.inc
++++ b/src/d/actor/d_grass.inc
+@@ -693,15 +693,46 @@ static GXColor blade_amb_color(const dGrass_data_c* blade, const dKy_tevstr_c* t
+     return amb;
+ }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" bool tp_psp_is_sim_only_tick(void);
++extern "C" void tp_psp_gx_emit_foliage_verts(const float* pos3, const float* uv2, const uint32_t* abgr, uint32_t count);
++#endif
++
  static void blade_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos,
 -                             const GXColor* colors, GXColor amb) {
 +                             const GXColor* colors, const f32* texCoords, GXColor amb) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (tpl.vtxCount <= 128u) {
++        float pos3[128 * 3];
++        float uv2[128 * 2];
++        uint32_t abgr[128];
++        const uint32_t rgbBase = static_cast<uint32_t>(amb.r) |
++                                 (static_cast<uint32_t>(amb.g) << 8) |
++                                 (static_cast<uint32_t>(amb.b) << 16);
++        for (u32 i = 0; i < tpl.vtxCount; ++i) {
++            const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
++            const Vec& p = xformedPos[v.pos];
++            pos3[i * 3u + 0u] = p.x;
++            pos3[i * 3u + 1u] = p.y;
++            pos3[i * 3u + 2u] = p.z;
++            uv2[i * 2u + 0u] = texCoords[v.tex * 2];
++            uv2[i * 2u + 1u] = texCoords[v.tex * 2 + 1];
++            abgr[i] = rgbBase | (static_cast<uint32_t>(colors[v.clr].a) << 24);
++        }
++        tp_psp_gx_emit_foliage_verts(pos3, uv2, abgr, tpl.vtxCount);
++        return;
++    }
++#endif
      for (u32 i = 0; i < tpl.vtxCount; i++) {
          const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
          const Vec& p = xformedPos[v.pos];
@@ -1012,39 +1119,16 @@ index c47cd17..72fcb65 100644
      }
  }
  
-@@ -854,6 +858,10 @@ void dGrass_packet_c::draw() {
- 
-             bool open = false;
+@@ -856,7 +887,7 @@ void dGrass_packet_c::draw() {
              u32 emitted = 0;
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+            u32 pspBladeIndex = 0;
-+            const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
-+#endif
              for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
                  if (!dusk::getSettings().game.noActorDistanceCull && cLib_checkBit<u8>(blade->field_0x01, 2)) {
-                     continue;  // clipped
-@@ -866,6 +874,20 @@ void dGrass_packet_c::draw() {
-                 if (bladeKusaTex != kusaTex || (blade->field_0x02 < 0) != cut) {
-                     continue;
+-                    continue;  // clipped
++                    continue;  // clipped (on PSP, update() already distance-culled & 1-of-3 thinned!)
                  }
-+#if defined(TARGET_PSP) || defined(__PSP__)
-+                // Distance-cull distant grass (>820u, sub-2px on PSP 480x272) & thin tufts 2-of-3
-+                // to slash outdoor CPU/GE foliage load while keeping lush grass near Link!
-+                if (pspCamEye != NULL) {
-+                    const f32 dx = blade->m_pos.x - pspCamEye->x;
-+                    const f32 dz = blade->m_pos.z - pspCamEye->z;
-+                    if (dx * dx + dz * dz > (820.0f * 820.0f)) {
-+                        continue;
-+                    }
-+                }
-+                if ((pspBladeIndex++ % 3u) != 0u) {
-+                    continue;
-+                }
-+#endif
- 
-                 if (!open) {
-                     if (kusaTex) {
-@@ -898,7 +920,8 @@ void dGrass_packet_c::draw() {
+                 if (blade->field_0x02 < -1) {
+                     hasRegrowing = true;
+@@ -898,7 +929,8 @@ void dGrass_packet_c::draw() {
                  Mtx interpMtx;
                  MtxP mtx = get_model_mtx(blade->m_modelMtx, interpMtx);
                  transform_positions(tpl, mp_pos, mtx, xfPos);
@@ -1054,6 +1138,43 @@ index c47cd17..72fcb65 100644
              }
              if (open) {
                  GXEnd();
+@@ -1350,6 +1382,12 @@ static f32 checkGroundY(cXyz& param_0) {
+ }
+ 
+ void dGrass_packet_c::update() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (tp_psp_is_sim_only_tick()) {
++        return;
++    }
++    const cXyz* pspCamEye = dComIfGp_getCamera(0) ? &dComIfGp_getCamera(0)->view.lookat.eye : NULL;
++#endif
+     static s16 mAngleZ[1500];
+ 
+     dGrass_anm_c* anm_p = getAnm();
+@@ -1372,6 +1410,23 @@ void dGrass_packet_c::update() {
+ 
+     for (int i = 0; i < 1500; i++) {
+         if (data_p->m_state != 0) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++            // Pre-thin 2-of-3 blades and distance-cull >620u BEFORE clipper, matrix math, AND calc() collision!
++            if ((i % 3) != 0) {
++                cLib_onBit<u8>(data_p->field_0x01, 2);
++                data_p++;
++                continue;
++            }
++            if (pspCamEye != NULL) {
++                const f32 dx = data_p->m_pos.x - pspCamEye->x;
++                const f32 dz = data_p->m_pos.z - pspCamEye->z;
++                if (dx * dx + dz * dz > (620.0f * 620.0f)) {
++                    cLib_onBit<u8>(data_p->field_0x01, 2);
++                    data_p++;
++                    continue;
++                }
++            }
++#endif
+             if (data_p->m_state == 1 && var_r26 < 30) {
+                 data_p->m_pos.y = checkGroundY(data_p->m_pos);
+                 data_p->m_state = 2;
 diff --git a/src/d/d_drawlist.cpp b/src/d/d_drawlist.cpp
 index d50c050..4a805ab 100644
 --- a/src/d/d_drawlist.cpp
@@ -1151,6 +1272,54 @@ index d50c050..4a805ab 100644
      static Mtx mtx_adj = {
          {0.5f, 0.0f, 0.0f, 0.5f},
          {0.0f, -0.5f, 0.0f, 0.5f},
+diff --git a/src/d/d_kankyo.cpp b/src/d/d_kankyo.cpp
+index 3b7f4d9..4618ab1 100644
+--- a/src/d/d_kankyo.cpp
++++ b/src/d/d_kankyo.cpp
+@@ -8385,6 +8385,10 @@ void dKy_setLight() {
+ }
+ 
+ void dKy_GlobalLight_set() {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP GE uses TEV/ambient/hemisphere shading with GU_LIGHTING disabled (GXLoadLightObjImm is a no-op).
++    return;
++#endif
+     MtxP view_mtx = j3dSys.getViewMtx();
+ 
+     for (int i = 0; i < 8; i++) {
+@@ -8773,6 +8777,21 @@ f32 dKy_move_room_ratio(dKy_tevstr_c* tevstr_p, s8* room_no_p) {
+ }
+ 
+ void dKy_setLight_nowroom_actor(dKy_tevstr_c* tevstr_p) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // PSP GE has GU_LIGHTING disabled: skip per-actor 6-light trig/spot/dist-attn/matrix transforms!
++    // Only preserve room-transition mLightObj color scaling when Type is 9 or 10.
++    if (tevstr_p && (tevstr_p->Type == 9 || tevstr_p->Type == 10)) {
++        s8 room_no = tevstr_p->room_no;
++        const f32 light_ratio = dKy_move_room_ratio(tevstr_p, &room_no);
++        if (light_ratio != 1.0f) {
++            J3DLightInfo* light = tevstr_p->mLightObj.getLightInfo();
++            light->mColor.r = static_cast<u8>(light->mColor.r * light_ratio);
++            light->mColor.g = static_cast<u8>(light->mColor.g * light_ratio);
++            light->mColor.b = static_cast<u8>(light->mColor.b * light_ratio);
++        }
++    }
++    return;
++#endif
+     dScnKy_env_light_c* kankyo = dKy_getEnvlight();
+     Vec light_pos;
+     Vec sp3C;
+@@ -9487,6 +9506,10 @@ void dKy_custom_colset(u8 prevGather, u8 curGather, f32 blend) {
+ }
+ 
+ void dKy_setLight_mine(dKy_tevstr_c* tevstr_p) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    (void)tevstr_p;
++    return;
++#endif
+     GXLightObj light;
+     J3DLightInfo& info = *tevstr_p->mLightObj.getLightInfo();
+ 
 diff --git a/src/d/d_map_path.cpp b/src/d/d_map_path.cpp
 index 41d5108..81a6d88 100644
 --- a/src/d/d_map_path.cpp
@@ -1677,10 +1846,10 @@ index 1416772..0a71156 100644
      #endif
  
 diff --git a/src/dusk/audio/Adpcm.cpp b/src/dusk/audio/Adpcm.cpp
-index 67b9ac9..91297a3 100644
+index 67b9ac9..01d1f14 100644
 --- a/src/dusk/audio/Adpcm.cpp
 +++ b/src/dusk/audio/Adpcm.cpp
-@@ -31,11 +31,13 @@ static s16 Clamp16(s32 value) {
+@@ -31,11 +31,71 @@ static s16 Clamp16(s32 value) {
  }
  
  void dusk::audio::Adpcm4ToPcm16(const u8* adpcm, size_t adpcmLength, s16* pcm, size_t pcmLength, s16& hist2, s16& hist1) {
@@ -1688,6 +1857,64 @@ index 67b9ac9..91297a3 100644
 +    if (!adpcm || !pcm || adpcmLength < static_cast<size_t>(AdpcmFrameSize) || pcmLength == 0) {
 +        return;
 +    }
++
++#if defined(TARGET_PSP) || defined(__PSP__)
++    // Unrolled 2-samples-per-byte fast path for Sony PSP Allegrex (zero inner %2 /2 endPtr checks!)
++    s32 h1 = hist1;
++    s32 h2 = hist2;
++    const size_t fullByIn = adpcmLength / static_cast<size_t>(AdpcmFrameSize);
++    const size_t fullByOut = pcmLength >> 4;
++    const size_t fullFrames = (fullByIn < fullByOut) ? fullByIn : fullByOut;
++    const u8* __restrict src = adpcm;
++    s16* __restrict dst = pcm;
++
++    for (size_t f = 0; f < fullFrames; ++f) {
++        const u8 header = *src++;
++        const s32 scaleShift = 11 + (header >> 4);
++        const s32 coef0 = static_cast<s16>(Coefficient0[header & 0x0Fu]);
++        const s32 coef1 = static_cast<s16>(Coefficient1[header & 0x0Fu]);
++        for (int b = 0; b < 8; ++b) {
++            const u8 byte = *src++;
++            const s32 hiNib = static_cast<s8>(byte) >> 4;
++            const s32 loNib = static_cast<s8>(byte << 4) >> 4;
++
++            const s32 s0 = Clamp16(((hiNib << scaleShift) + (coef0 * h1 + coef1 * h2)) >> 11);
++            h2 = h1;
++            h1 = s0;
++            *dst++ = static_cast<s16>(s0);
++
++            const s32 s1 = Clamp16(((loNib << scaleShift) + (coef0 * h1 + coef1 * h2)) >> 11);
++            h2 = h1;
++            h1 = s1;
++            *dst++ = static_cast<s16>(s1);
++        }
++    }
++
++    size_t rem = pcmLength - (fullFrames << 4);
++    if (rem > 0 && fullFrames < fullByIn) {
++        const u8 header = *src++;
++        const s32 scaleShift = 11 + (header >> 4);
++        const s32 coef0 = static_cast<s16>(Coefficient0[header & 0x0Fu]);
++        const s32 coef1 = static_cast<s16>(Coefficient1[header & 0x0Fu]);
++        for (int b = 0; b < 8 && rem > 0; ++b) {
++            const u8 byte = *src++;
++            const s32 hiNib = static_cast<s8>(byte) >> 4;
++            const s32 s0 = Clamp16(((hiNib << scaleShift) + (coef0 * h1 + coef1 * h2)) >> 11);
++            h2 = h1; h1 = s0;
++            *dst++ = static_cast<s16>(s0);
++            if (--rem == 0) break;
++
++            const s32 loNib = static_cast<s8>(byte << 4) >> 4;
++            const s32 s1 = Clamp16(((loNib << scaleShift) + (coef0 * h1 + coef1 * h2)) >> 11);
++            h2 = h1; h1 = s1;
++            *dst++ = static_cast<s16>(s1);
++            --rem;
++        }
++    }
++    hist1 = static_cast<s16>(h1);
++    hist2 = static_cast<s16>(h2);
++    return;
++#endif
  
      auto endPtr = pcm + pcmLength;
  
@@ -1697,7 +1924,7 @@ index 67b9ac9..91297a3 100644
  
          s32 scale = 1 << (header >> 4);
 diff --git a/src/dusk/audio/DuskDsp.cpp b/src/dusk/audio/DuskDsp.cpp
-index 92bfb74..ff528be 100644
+index 92bfb74..0c61d87 100644
 --- a/src/dusk/audio/DuskDsp.cpp
 +++ b/src/dusk/audio/DuskDsp.cpp
 @@ -94,13 +94,12 @@ static void ValidateChannel(const JASDsp::TChannel& channel) {
@@ -2120,9 +2347,9 @@ index 92bfb74..ff528be 100644
 +    // - Uses negative volume sentinel (-1.0f) checked AFTER ResetChannel (zero NaN clicks!)
 +    // - Safely skips settled silent voices (ambient layers / muted BGM stems) before ADPCM decode
 +    //   and clears decodeBufCount so any future fade-in starts cleanly from 0.0f without popping.
-+    // - Caps AUDIBLE voices to 16 so audio stays <7% of 333 MHz Allegrex CPU budget!
++    // - Caps AUDIBLE voices to 12 on Allegrex fallback (real PSP Media Engine runs full 16!)
 +    int activeRendered = 0;
-+    constexpr int kPspMaxAudibleVoices = 16;
++    constexpr int kPspMaxAudibleVoices = 12;
 +    for (int i = 0; i < static_cast<int>(voices.size()); i++) {
 +        auto& voice = voices[i];
 +        auto& aux = ChannelAux[i];
@@ -2449,10 +2676,53 @@ index 35f918a..2913683 100644
              OSReport_Error("mDoDvdThd_mountArchive_c::execute J2Dヒープで再チャレンジ！\n");
              heap = mDoExt_getJ2dHeap();
 diff --git a/src/m_Do/m_Do_ext.cpp b/src/m_Do/m_Do_ext.cpp
-index f2f4216..afb3c37 100644
+index f2f4216..be5593e 100644
 --- a/src/m_Do/m_Do_ext.cpp
 +++ b/src/m_Do/m_Do_ext.cpp
-@@ -1084,6 +1084,11 @@ u32 mDoExt_adjustSolidHeapToSystem(JKRSolidHeap* i_heap) {
+@@ -340,7 +340,17 @@ static void mDoExt_modelDiff(J3DModel* i_model) {
+     i_model->entry();
+ }
+ 
++#if defined(TARGET_PSP) || defined(__PSP__)
++extern "C" bool tp_psp_is_sim_only_tick(void);
++#endif
++
+ void mDoExt_modelUpdate(J3DModel* i_model) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (tp_psp_is_sim_only_tick()) {
++        i_model->calc();
++        return;
++    }
++#endif
+     modelMtxErrorCheck(i_model);
+ 
+     J3DModelData* model_data = i_model->getModelData();
+@@ -359,6 +369,12 @@ void mDoExt_modelUpdate(J3DModel* i_model) {
+ }
+ 
+ void mDoExt_modelUpdateDL(J3DModel* i_model) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (tp_psp_is_sim_only_tick()) {
++        i_model->calc();
++        return;
++    }
++#endif
+     modelMtxErrorCheck(i_model);
+ 
+     J3DModelData* model_data = i_model->getModelData();
+@@ -378,6 +394,11 @@ void mDoExt_modelUpdateDL(J3DModel* i_model) {
+ }
+ 
+ void mDoExt_modelEntryDL(J3DModel* i_model) {
++#if defined(TARGET_PSP) || defined(__PSP__)
++    if (tp_psp_is_sim_only_tick()) {
++        return;
++    }
++#endif
+ #if TARGET_PC
+     if (!dusk::game_clock::is_sim_frame()) {
+         // FRAME INTERP NOTE: This fixes issue #355 where some lights would flicker.
+@@ -1084,6 +1105,11 @@ u32 mDoExt_adjustSolidHeapToSystem(JKRSolidHeap* i_heap) {
  }
  
  void mDoExt_destroySolidHeap(JKRSolidHeap* i_heap) {
@@ -2464,7 +2734,7 @@ index f2f4216..afb3c37 100644
      JKRDestroySolidHeap(i_heap);
      if (g_printOtherHeapDebug) {
          // "Solid heap destruction"
-@@ -1092,6 +1097,11 @@ void mDoExt_destroySolidHeap(JKRSolidHeap* i_heap) {
+@@ -1092,6 +1118,11 @@ void mDoExt_destroySolidHeap(JKRSolidHeap* i_heap) {
  }
  
  void mDoExt_destroyExpHeap(JKRExpHeap* i_heap) {
@@ -2476,7 +2746,7 @@ index f2f4216..afb3c37 100644
      ASSERTLINE(2576, i_heap != mDoExt_getCurrentHeap());
      JKRDestroyExpHeap(i_heap);
  #if DEBUG
-@@ -1102,6 +1112,11 @@ void mDoExt_destroyExpHeap(JKRExpHeap* i_heap) {
+@@ -1102,6 +1133,11 @@ void mDoExt_destroyExpHeap(JKRExpHeap* i_heap) {
  }
  
  JKRHeap* mDoExt_setCurrentHeap(JKRHeap* heap) {

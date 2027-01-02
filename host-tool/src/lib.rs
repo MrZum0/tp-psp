@@ -579,28 +579,41 @@ where
     write_psp_readme(&port_dir, &stats)?;
 
     let dest_eboot = port_dir.join("EBOOT.PBP");
+    let eboot_source_hint: Option<PathBuf>;
     if let Some(prebuilt) = &opts.prebuilt_eboot {
         log(&format!("Installing prebuilt EBOOT.PBP from {}", prebuilt.display()));
         fs::copy(prebuilt, &dest_eboot).with_context(|| {
             format!("failed to copy prebuilt EBOOT from {}", prebuilt.display())
         })?;
+        eboot_source_hint = Some(prebuilt.clone());
     } else if let Some(bundled) = builder::find_bundled_eboot() {
         // If PSPDEV is not installed, automatically use bundled EBOOT.PBP inside app resources!
         if builder::has_pspdev_toolchain() {
             let root = locate_repo_root(opts.repo_root.as_deref())?;
             log("PSPDEV detected: building fresh EBOOT.PBP from Dusklight + Rust VFPU...");
             build_psp_runtime(&root, Some(&dest_eboot), "Twilight Princess PSP", opts.jobs)?;
+            eboot_source_hint = Some(root.join("psp-runtime/build/EBOOT.PBP"));
         } else {
             log(&format!(
                 "Using bundled EBOOT.PBP ({}) — no PSPDEV installation required.",
                 bundled.display()
             ));
             fs::copy(&bundled, &dest_eboot)?;
+            eboot_source_hint = Some(bundled);
         }
     } else {
         let root = locate_repo_root(opts.repo_root.as_deref())?;
         log("Building EBOOT.PBP from Dusklight + Rust VFPU...");
         build_psp_runtime(&root, Some(&dest_eboot), "Twilight Princess PSP", opts.jobs)?;
+        eboot_source_hint = Some(root.join("psp-runtime/build/EBOOT.PBP"));
+    }
+
+    // Install optional tp_hwbridge.prx (4 MiB eDRAM + 333 MHz Media Engine co-processor bridge for real PSP CFW)
+    if let Some(hwbridge) = builder::find_bundled_hwbridge(eboot_source_hint.as_deref()) {
+        let dest_bridge = port_dir.join("tp_hwbridge.prx");
+        if fs::copy(&hwbridge, &dest_bridge).is_ok() {
+            log("Installed tp_hwbridge.prx (4 MiB eDRAM + Media Engine co-processor for real PSP CFW).");
+        }
     }
 
     log("Verifying EBOOT.PBP (PARAM.SFO MEMSIZE=1, PRX) and TPPK/TPDL/TPTX packs...");

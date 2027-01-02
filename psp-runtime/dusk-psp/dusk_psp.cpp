@@ -150,7 +150,7 @@ bool LoadArchivedRelAsset(void* dst, u32 memType, const char* relFileName,
 
 /* --- dusk::game_clock --- */
 namespace game_clock {
-FrameTiming g_frameTiming{kSimPeriod, false, false, 1, 0};
+FrameTiming g_frameTiming{kSimPeriod, false, true, 1, 0};
 static float s_simRate = 30.0f;
 static uint64_t s_lastUs = 0;
 
@@ -158,7 +158,7 @@ float original_frames() { return 1.0f; }
 
 void initialize() {
     s_lastUs = static_cast<uint64_t>(sceKernelGetSystemTimeWide());
-    g_frameTiming = FrameTiming{kSimPeriod, false, false, 1, 0};
+    g_frameTiming = FrameTiming{kSimPeriod, false, true, 1, 0};
 }
 
 void reset() { initialize(); }
@@ -169,7 +169,7 @@ const FrameTiming& advance() {
     s_lastUs = now;
     g_frameTiming.dt = (dt > 0.0f && dt < 0.2f) ? dt : kSimPeriod;
     g_frameTiming.interpolating = false;
-    g_frameTiming.separatePresentation = false;
+    g_frameTiming.separatePresentation = true;
     g_frameTiming.numSimTicks = 1;
     return g_frameTiming;
 }
